@@ -238,8 +238,11 @@ export class ApiFacadeImpl implements ApiFacade {
     return decodeActionReceipt(await this.client.postJsonAction<unknown>('SubmitInteraction', { ...params }, opts));
   }
 
-  async getAgentStatus(opts?: { signal?: AbortSignal }) {
-    return this.client.postJsonAction('GetAgentStatus', {}, opts);
+  async getAgentStatus(opts?: { agentId?: string; sessionId?: string; signal?: AbortSignal }) {
+    return this.client.postJsonAction('GetAgentStatus', {
+      AgentId: opts?.agentId,
+      SessionId: opts?.sessionId,
+    }, opts);
   }
 
   async subscribeSessionEvents(sessionId: string, afterSeq: number, opts?: { signal?: AbortSignal; commandId?: string }) {

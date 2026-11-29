@@ -11,17 +11,18 @@ import type { UiCapabilities } from '../types/capabilities.js';
 
 const caps = { KernelSessionEventsByCommand: true,
   RunLifecycle: { Enabled: true, Resume: true, Checkpoints: false } } as UiCapabilities;
-function lifecycle(overrides: Partial<ApiFacade>) {
+function lifecycle(overrides: Partial<ApiFacade>, capabilities = caps) {
   const api = {
     listSessionMessages: vi.fn().mockResolvedValue({ Messages: [], LatestSeqId: 0, HasMore: false }),
     listSessionEvents: vi.fn().mockResolvedValue({ Events: [], Total: 0 }),
     subscribeRunEvents: vi.fn(),
+    runAgent: vi.fn(),
     ...overrides,
   };
   let actions!: ReturnType<typeof useSessionLifecycle>;
   function Probe() {
     actions = useSessionLifecycle({ agentId: 'agent', currentSessionId: 'a', isMobile: false,
-      uiCapabilities: caps, api: api as unknown as ApiFacade, restoreSession: false, resetCompaction: () => {} });
+      uiCapabilities: capabilities, api: api as unknown as ApiFacade, restoreSession: false, resetCompaction: () => {} });
     return null;
   }
   renderToString(createElement(Probe));
@@ -118,5 +119,107 @@ describe('trailing feedback reconciles with durable session state', () => {
       expect(useStreamingStore.getState().getSessionActivity('a')?.phase).toBe('正在确认任务状态');
       expect(useStreamingStore.getState().isSessionStreaming('a')).toBe(true);
     } finally { warning.mockRestore(); }
+  });
+});
+
+const aguiCaps = {
+  ...caps,
+  HostedChat: {
+    Enabled: true,
+    PreferredTransport: 'ag-ui',
+    Transports: [{ Protocol: 'ag-ui', Runtime: 'copilotkit', Endpoint: '/agentengine/agui',
+      Version: 'v1', Capabilities: { SessionEventReplay: true } }],
+  },
+} as UiCapabilities;
+
+function kernelStatus(fields: Record<string, unknown>) {
+  return {
+    schema_version: 1,
+    agent_instance_id: 'instance',
+    instance_state: 'ready',
+    session_id: 'a',
+    inbox_depth: 0,
+    capability: {
+      schema_version: 1, ...Object.fromEntries([
+        'cancel', 'pause', 'resume', 'submit_interaction', 'attach',
+        'steer', 'inject', 'checkpoint', 'durable_restore',
+      ].map(key => [key, { supported: true, mode: 'native' }])),
+    },
+    ...fields,
+  };
+}
+
+function terminalStream() {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: [DONE]\n\n'));
+      controller.close();
+    },
+  });
+}
+
+describe('Kernel AG-UI restore after a page reload', () => {
+  beforeEach(() => {
+    useBootstrapStore.getState().setAgentId('agent');
+    useBootstrapStore.getState().setCapabilities(aguiCaps);
+    useSessionStore.getState().setCurrentSessionId('a');
+    useMessageStore.getState().setMessages([]);
+    useStreamingStore.getState().resetRun();
+  });
+
+  it('subscribes to the original Kernel Run even when GetSession has no active invocation', async () => {
+    const getSession = vi.fn().mockResolvedValue({});
+    const getAgentStatus = vi.fn().mockResolvedValue(kernelStatus({
+      active_run_state: 'running', active_run_id: 'kernel-run', session_event_seq: 20,
+    }));
+    const { actions, api } = lifecycle({ getSession, getAgentStatus,
+      subscribeRunEvents: vi.fn().mockImplementation(async () => terminalStream()) }, aguiCaps);
+    await actions.loadSession('a');
+    expect(getAgentStatus).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ agentId: 'agent', sessionId: 'a' }));
+    expect(api.subscribeRunEvents).toHaveBeenCalledExactlyOnceWith({
+      sessionId: 'a', invocationId: 'kernel-run', afterSeqId: 0,
+    }, expect.anything());
+    expect(getSession).not.toHaveBeenCalled();
+    expect(api.runAgent).not.toHaveBeenCalled();
+  });
+
+  it('waits for a queued AG-UI command to acquire its Run identity', async () => {
+    const getAgentStatus = vi.fn()
+      .mockResolvedValueOnce(kernelStatus({ active_run_state: 'pending', inbox_depth: 1 }))
+      .mockResolvedValue(kernelStatus({ active_run_state: 'running', active_run_id: 'kernel-run' }));
+    const { actions, api } = lifecycle({ getAgentStatus,
+      subscribeRunEvents: vi.fn().mockImplementation(async () => terminalStream()) }, aguiCaps);
+    await actions.loadSession('a');
+    expect(getAgentStatus).toHaveBeenCalledTimes(2);
+    expect(api.subscribeRunEvents).toHaveBeenCalledExactlyOnceWith({
+      sessionId: 'a', invocationId: 'kernel-run', afterSeqId: 0,
+    }, expect.anything());
+    expect(api.runAgent).not.toHaveBeenCalled();
+  });
+
+  it('rereads the history head once when the Run finished during hydration', async () => {
+    const answer = { MessageId: 'assistant', Role: 'assistant', Content: { text: 'The answer' }, SeqId: 22 };
+    const user = { MessageId: 'user', Role: 'user', Content: { text: 'The question' }, SeqId: 20 };
+    const history = { CursorSource: 'runtime', HasMore: false };
+    const listSessionMessages = vi.fn()
+      .mockResolvedValueOnce({ ...history, Messages: [user], LatestSeqId: 20, SnapshotSeqId: 20 })
+      .mockResolvedValue({ ...history, Messages: [user, answer], LatestSeqId: 22, SnapshotSeqId: 22 });
+    const { actions, api } = lifecycle({ listSessionMessages,
+      getAgentStatus: vi.fn().mockResolvedValue(kernelStatus({ session_event_seq: 23 })) }, aguiCaps);
+    await actions.loadSession('a');
+    expect(listSessionMessages).toHaveBeenCalledTimes(2);
+    expect(useMessageStore.getState().messages.map(message => message.id)).toEqual(['user', 'assistant']);
+    expect(api.subscribeRunEvents).not.toHaveBeenCalled();
+    expect(api.runAgent).not.toHaveBeenCalled();
+  });
+
+  it('does not open a second stream when the original browser run still owns the session', async () => {
+    start('agui-wire-run', 'run');
+    const { actions, api } = lifecycle({
+      getAgentStatus: vi.fn().mockResolvedValue(kernelStatus({ active_run_state: 'running', active_run_id: 'kernel-run' })),
+    }, aguiCaps);
+    await actions.loadSession('a');
+    expect(api.subscribeRunEvents).not.toHaveBeenCalled();
+    expect(useStreamingStore.getState().getSessionActivity('a')?.runId).toBe('agui-wire-run');
   });
 });

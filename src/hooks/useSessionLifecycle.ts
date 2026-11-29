@@ -46,8 +46,10 @@ import {
 } from '../utils/session-event-history.js';
 import { ingestLegacyApprovalHistory, ingestSessionEventRecord } from '../core/interaction/index.js';
 import type { Interaction } from '../core/interaction/types.js';
+import { decodeAgentStatusSnapshot } from '../types/agent-control.js';
 
 const RESTORE_RECONNECT_DELAY_MS = 500;
+const AGUI_PENDING_STATUS_RETRIES = 6;
 const SESSION_LIST_PAGE_SIZE = 30;
 const SESSION_MESSAGES_PAGE_SIZE = 50;
 // An item can be one model delta or tool argument fragment. Keep cold loads
@@ -219,17 +221,19 @@ function rememberSessionCache<T>(
   }
 }
 
-function waitForRestoreRetry(signal: AbortSignal): Promise<void> {
+function waitForRestoreRetry(signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
-    if (signal.aborted) {
+    if (signal?.aborted) {
       resolve();
       return;
     }
-    const timer = globalThis.setTimeout(resolve, RESTORE_RECONNECT_DELAY_MS);
-    signal.addEventListener('abort', () => {
+    const finish = () => {
       globalThis.clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
       resolve();
-    }, { once: true });
+    };
+    const timer = globalThis.setTimeout(finish, RESTORE_RECONNECT_DELAY_MS);
+    signal?.addEventListener('abort', finish, { once: true });
   });
 }
 
@@ -652,7 +656,8 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
   }, [agentId, subscribeRunEvents]);
 
   const loadSession = useCallback(
-    async (sessionId: string, historyReload = false, signal?: AbortSignal, recoveredInvocationId?: string) => {
+    async function loadSession(sessionId: string, historyReload = false, signal?: AbortSignal, recoveredInvocationId?: string,
+      refreshAfterKernelAdvance = true) {
       if (signal?.aborted) return;
       localDraftAgentRef.current = null;
       // Bootstrap can invoke the initial list callback before React replaces
@@ -708,7 +713,10 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       let visibleBaseline = useMessageStore.getState().messages;
       runSubscriptionAbortRef.current?.abort();
       const canResume = capabilities.RunLifecycle.Enabled && capabilities.RunLifecycle.Resume;
-      const dshReplay = isReplayableDshTransport(resolveHostedChatTransport(capabilities));
+      const transport = resolveHostedChatTransport(capabilities);
+      const dshReplay = isReplayableDshTransport(transport);
+      const kernelAgui = capabilities.KernelSessionEventsByCommand === true && transport?.Protocol === 'ag-ui'
+        && transport.Capabilities.SessionEventReplay === true;
       type SessionRunState = Partial<Awaited<ReturnType<ApiFacade['getSession']>>>;
       const settleCurrentRun = (session: SessionRunState) => {
         if (!isStillCurrentSession() || !session.ActiveInvocationId) return;
@@ -752,7 +760,42 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         // history page stays pinned while its optional event details load.
         const freshDshStatus = dshReplay && messagesData.CursorSource === 'runtime'
           && !!messagesData.HistoryEpoch && messagesData.HistoryEpochSource !== 'server-event-anchor';
-        const liveRunState = (dshReplay || canResume) ? (async (): Promise<SessionRunState> => {
+        const liveRunState = (dshReplay || canResume || kernelAgui) ? (async (): Promise<{
+          session: SessionRunState; kernelSeq?: number;
+        }> => {
+          if (kernelAgui) {
+            try {
+              const readStatus = async () => {
+                const status = decodeAgentStatusSnapshot(await api.getAgentStatus({
+                  agentId: agentIdRef.current, sessionId, signal,
+                }));
+                if (status.session_id !== sessionId || status.instance_state === 'unavailable') {
+                  throw new Error('Kernel status is unavailable for this session');
+                }
+                return status;
+              };
+              let status = await readStatus();
+              // A refresh can land between command admission and Run creation.
+              for (let retry = 0; retry < AGUI_PENDING_STATUS_RETRIES && isStillCurrentSession()
+                && !status.active_run_id && (status.active_run_state === 'pending' || status.inbox_depth > 0); retry++) {
+                await waitForRestoreRetry(signal);
+                if (!isStillCurrentSession()) return { session: {} };
+                status = await readStatus();
+              }
+              const state = status.active_run_state;
+              const active = state === 'running' || state === 'pending';
+              const seq = status.extensions.session_event_seq;
+              return {
+                session: active && status.active_run_id ? {
+                  ActiveInvocationId: status.active_run_id,
+                  ActiveRunStatus: state === 'pending' ? 'starting' : 'running',
+                } : {},
+                kernelSeq: typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 ? seq : undefined,
+              };
+            } catch (error) {
+              if (!canResume || !isStillCurrentSession() || error instanceof CancelledError) throw error;
+            }
+          }
           let session: SessionRunState = canResume ? await api.getSession(sessionId) : {};
           settleCurrentRun(session);
           if (freshDshStatus && isStillCurrentSession()) {
@@ -762,8 +805,8 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
               settleCurrentRun(session);
             }
           }
-          return session;
-        })().then(session => ({ session }), error => ({ error })) : undefined;
+          return { session };
+        })().catch(error => ({ error })) : undefined;
         const items = messagesData.HistoryView === 'items-v1'
           ? itemPageRecords(messagesData, sessionId) : undefined;
         const itemTranscript = items && prependItemHistory(items, api, sessionId, messagesData, profile);
@@ -957,6 +1000,15 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
               ACTIVE_RUN_STATUSES.has(status)
               || (status === '' && isRecentlyUpdatedSession(session))
             );
+            if (!isActive && refreshAfterKernelAdvance && result.kernelSeq !== undefined
+              && messagesData.CursorSource === 'runtime' && messagesData.CursorCompatibleWithRuntime !== false
+              && messagesData.HistoryEpochSource !== 'server-event-anchor'
+              && result.kernelSeq > (messagesData.SnapshotSeqId ?? lastSeqId)) {
+              // The Run can finish between the first history page and the
+              // status read. Re-read the head once to show its durable output.
+              await loadSession(sessionId, historyReload, signal, recoveredInvocationId, false);
+              return;
+            }
             if (isActive && session.ActiveInvocationId !== recoveredInvocationId) {
               const store = useStreamingStore.getState();
               const activity = store.getSessionActivity(sessionId);
