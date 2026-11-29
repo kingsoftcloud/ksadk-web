@@ -353,6 +353,21 @@ describe('ApiFacadeImpl agent-kernel/v1 control surface', () => {
     // gateway 统一读取 after_seq（app/lifecycle.py resolve_after_seq），web 侧必须对齐。
     expect(urls[0]).toBe('/agentengine/api/v1/SubscribeSessionEvents?SessionId=s1&after_seq=42');
   });
+
+  it('requests Kernel status for the authorized agent and restored session', async () => {
+    const facade = new ApiFacadeImpl();
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const restore = stubFetch(calls);
+    try {
+      await facade.getAgentStatus({ agentId: 'agent-1', sessionId: 'session-1' });
+      expect(calls).toEqual([{
+        url: '/agentengine/api/v1/GetAgentStatus',
+        body: { AgentId: 'agent-1', SessionId: 'session-1' },
+      }]);
+    } finally {
+      restore();
+    }
+  });
 });
 
 

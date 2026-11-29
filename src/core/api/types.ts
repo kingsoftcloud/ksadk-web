@@ -81,7 +81,7 @@ export interface ApiFacade {
     Response: JsonValue;
     IdempotencyKey: string;
   }, opts?: { signal?: AbortSignal }): Promise<import('../../types/agent-control.js').AgentControlReceipt>;
-  getAgentStatus(opts?: { signal?: AbortSignal }): Promise<unknown>;
+  getAgentStatus(opts?: { agentId?: string; sessionId?: string; signal?: AbortSignal }): Promise<unknown>;
   subscribeSessionEvents(sessionId: string, afterSeq: number, opts?: { signal?: AbortSignal; commandId?: string }): Promise<ReadableStream<Uint8Array>>;
 
   // Feedback

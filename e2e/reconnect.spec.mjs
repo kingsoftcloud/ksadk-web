@@ -16,7 +16,7 @@ function envelope(data) {
   return { Code: 0, Message: 'Success', Data: data };
 }
 
-function bootstrap() {
+function bootstrap(kernelAgui) {
   return {
     Agent: { AgentId: 'fixture-agent', Name: 'Reconnect Fixture', Framework: 'langgraph' },
     ApiFormats: ['responses'],
@@ -24,8 +24,15 @@ function bootstrap() {
       HostedChat: {
         Enabled: true,
         ApiFormats: ['responses'],
-        PreferredTransport: 'responses',
+        PreferredTransport: kernelAgui ? 'ag-ui' : 'responses',
         Transports: [
+          ...(kernelAgui ? [{
+            Protocol: 'ag-ui',
+            Runtime: 'copilotkit',
+            Endpoint: '/agentengine/agui',
+            Version: 'v1',
+            Capabilities: { A2UI: true, Interrupt: true, Cancel: true, SessionEventReplay: true },
+          }] : []),
           {
             Protocol: 'responses',
             Runtime: 'ksadk',
@@ -44,6 +51,7 @@ function bootstrap() {
         CheckpointResumePreview: false,
       },
       Thinking: true,
+      ...(kernelAgui ? { KernelSessionEventsByCommand: true } : {}),
       StopRun: true,
       ResumeRun: true,
     },
@@ -188,7 +196,7 @@ async function installReconnectFixture(page, options = {}) {
 
     const body = request.method() === 'POST' ? request.postDataJSON() : {};
     const payloadByAction = {
-      GetAgentUiBootstrap: bootstrap(),
+      GetAgentUiBootstrap: bootstrap(options.kernelAgui),
       ListSessions: {
         Sessions: [
           {
@@ -313,6 +321,82 @@ test('continues a LangGraph RuntimeEvent run after reload', async ({ page }) => 
   await expect(page.getByText('这是一段已经恢复并继续增长的完整回复。')).toBeVisible();
   await expect(page.getByText('连接断开或生成出错，请重试')).toHaveCount(0);
   await expect.poll(() => fixture.subscriptionRequests.length).toBeGreaterThanOrEqual(3);
+});
+
+test('reloads an admitted AG-UI run through Kernel status when GetSession has no active pointer', async ({ page }) => {
+  const question = 'Keep this AG-UI turn after reload';
+  const answer = 'The original Kernel run finished.';
+  const fixture = await installReconnectFixture(page, {
+    kernelAgui: true,
+    completedSession: true,
+    holdSubscription: true,
+    subscriptionEvents: [
+      runtimeEvent('text.delta', { text: answer }, 3),
+      runtimeEvent('run.completed', { status: 'completed' }, 4),
+    ],
+  });
+  const admissions = [];
+  const legacySubmissions = [];
+  page.on('request', request => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/RunAgent')) {
+      legacySubmissions.push(request.url());
+    }
+  });
+  let releaseAgui;
+  const aguiGate = new Promise(resolve => { releaseAgui = resolve; });
+  await page.route('**/agentengine/agui', async route => {
+    admissions.push(route.request().postDataJSON());
+    await aguiGate;
+    await route.abort().catch(() => {});
+  });
+  await page.route('**/GetAgentStatus', async route => {
+    const { SessionId } = route.request().postDataJSON();
+    const running = SessionId === SESSION_ID && admissions.length === 1 && !fixture.subscriptionRequests.length;
+    await route.fulfill({ json: envelope({
+      schema_version: 1,
+      agent_instance_id: 'fixture-instance',
+      instance_state: 'ready',
+      session_id: SessionId,
+      active_run_id: running ? INVOCATION_ID : null,
+      active_run_state: running ? 'running' : null,
+      session_event_seq: fixture.subscriptionRequests.length ? 4 : admissions.length,
+      inbox_depth: 0,
+      capability: {
+        schema_version: 1,
+        ...Object.fromEntries(['cancel', 'pause', 'resume', 'submit_interaction', 'attach',
+          'steer', 'inject', 'checkpoint', 'durable_restore'].map(key => [key, { supported: true, mode: 'native' }])),
+      },
+    }) });
+  });
+  await page.route('**/ListSessionMessages', async route => {
+    const messages = admissions.length ? [{
+      MessageId: 'persisted-user', Role: 'user', SeqId: 1, InvocationId: INVOCATION_ID, Content: { text: question },
+    }] : [];
+    if (fixture.subscriptionRequests.length) messages.push({
+      MessageId: 'persisted-assistant', Role: 'assistant', SeqId: 3, InvocationId: INVOCATION_ID, Content: { text: answer },
+    });
+    await route.fulfill({ json: envelope({ Messages: messages, LatestSeqId: messages.at(-1)?.SeqId ?? 0, HasMore: false }) });
+  });
+
+  try {
+    await page.goto('/');
+    await page.getByRole('textbox', { name: '发送消息…' }).fill(question);
+    await page.getByRole('button', { name: '发送消息', exact: true }).click();
+    await expect.poll(() => admissions.length).toBe(1);
+    await page.reload();
+    await expect.poll(() => fixture.subscriptionRequests).toEqual([
+      expect.objectContaining({ SessionId: SESSION_ID, InvocationId: INVOCATION_ID, AfterSeqId: '0' }),
+    ]);
+    fixture.releaseSubscription();
+    await expect(page.getByText(answer, { exact: true })).toHaveCount(1);
+    await expect(page.getByText(question, { exact: true })).toHaveCount(1);
+    await expect(page.getByTestId('run-progress-indicator')).toHaveCount(0);
+    expect(admissions).toHaveLength(1);
+    expect(legacySubmissions).toHaveLength(0);
+  } finally {
+    releaseAgui();
+    fixture.releaseSubscription();
+  }
 });
 
 test('Hosted chat reloads the original run history after its live Responses stream disconnects', async ({ page }) => {
