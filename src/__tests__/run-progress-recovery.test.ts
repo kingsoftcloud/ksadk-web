@@ -190,11 +190,48 @@ describe('Kernel AG-UI restore after a page reload', () => {
     const { actions, api } = lifecycle({ getAgentStatus,
       subscribeRunEvents: vi.fn().mockImplementation(async () => terminalStream()) }, aguiCaps);
     await actions.loadSession('a');
-    expect(getAgentStatus).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(getAgentStatus).toHaveBeenCalledTimes(2), { timeout: 2_000 });
     expect(api.subscribeRunEvents).toHaveBeenCalledExactlyOnceWith({
       sessionId: 'a', invocationId: 'kernel-run', afterSeqId: 0,
     }, expect.anything());
     expect(api.runAgent).not.toHaveBeenCalled();
+  });
+
+  it('returns the history while queued and stops polling when the session changes', async () => {
+    vi.useFakeTimers();
+    try {
+      const getAgentStatus = vi.fn(({ sessionId }: { sessionId?: string; signal?: AbortSignal }) => Promise.resolve(
+        kernelStatus(sessionId === 'a' ? { active_run_state: 'pending', inbox_depth: 1 } : { session_id: sessionId }),
+      ));
+      const { actions, api } = lifecycle({ getAgentStatus }, aguiCaps);
+      await actions.loadSession('a');
+      expect(getAgentStatus).toHaveBeenCalledTimes(1);
+      const [initialRequest] = getAgentStatus.mock.calls[0];
+      expect(useSessionStore.getState().messageHistory.a?.isLoadingInitial).toBe(false);
+      await actions.loadSession('b');
+      expect(initialRequest.signal?.aborted).toBe(true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(getAgentStatus.mock.calls.map(([request]) => request.sessionId)).toEqual(['a', 'b']);
+      expect(api.subscribeRunEvents).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops watching once Kernel reports that the queue is idle', async () => {
+    vi.useFakeTimers();
+    try {
+      const getAgentStatus = vi.fn()
+        .mockResolvedValueOnce(kernelStatus({ active_run_state: 'pending', inbox_depth: 1 }))
+        .mockResolvedValue(kernelStatus({ inbox_depth: 0 }));
+      const { actions, api } = lifecycle({ getAgentStatus }, aguiCaps);
+      await actions.loadSession('a');
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(getAgentStatus).toHaveBeenCalledTimes(2);
+      expect(api.subscribeRunEvents).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('rereads the history head once when the Run finished during hydration', async () => {

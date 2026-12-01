@@ -3,6 +3,7 @@ import { expect, test } from '@playwright/test';
 const SESSION_ID = 'session-active';
 const OTHER_SESSION_ID = 'session-other';
 const INVOCATION_ID = 'invocation-active';
+const RESTORED_ANSWER = '这是一段已经恢复并继续增长的完整回复。';
 const SKILL_TABLE_RESPONSE = [
   '当前 Skill Space 下共有 **4 个技能**：',
   '',
@@ -171,6 +172,7 @@ async function installReconnectFixture(page, options = {}) {
     releaseSubscription: () => releaseSubscription?.(),
   };
   const updatedAt = new Date().toISOString();
+  let finalSeq;
 
   await page.route('**/agentengine/api/v1/**', async (route) => {
     const request = route.request();
@@ -181,9 +183,10 @@ async function installReconnectFixture(page, options = {}) {
       state.subscriptionRequests.push(Object.fromEntries(url.searchParams.entries()));
       if (subscriptionGate) await subscriptionGate;
       const subscriptionEvents = options.subscriptionEvents ?? [
-        runtimeEvent('text.delta', { text: '这是一段已经恢复并继续增长的完整回复。' }, 3),
+        runtimeEvent('text.delta', { text: RESTORED_ANSWER }, 3),
         runtimeEvent('run.completed', { status: 'completed' }, 4),
       ];
+      if (options.finalAssistantText !== undefined) finalSeq = subscriptionEvents.at(-1).SeqId;
       await route.fulfill({
         status: 200,
         contentType: 'text/event-stream',
@@ -195,6 +198,7 @@ async function installReconnectFixture(page, options = {}) {
     }
 
     const body = request.method() === 'POST' ? request.postDataJSON() : {};
+    const completedSession = options.completedSession || finalSeq !== undefined;
     const payloadByAction = {
       GetAgentUiBootstrap: bootstrap(options.kernelAgui),
       ListSessions: {
@@ -204,8 +208,8 @@ async function installReconnectFixture(page, options = {}) {
             AgentId: 'fixture-agent',
             Title: '正在生成的会话',
             UpdatedAt: updatedAt,
-            ActiveRunStatus: options.completedSession ? 'completed' : '',
-            ActiveInvocationId: options.completedSession ? '' : INVOCATION_ID,
+            ActiveRunStatus: completedSession ? 'completed' : '',
+            ActiveInvocationId: completedSession ? '' : INVOCATION_ID,
           },
           {
             SessionId: OTHER_SESSION_ID,
@@ -228,8 +232,8 @@ async function installReconnectFixture(page, options = {}) {
           ? {
               SessionId: SESSION_ID,
               AgentId: 'fixture-agent',
-              ActiveRunStatus: options.completedSession ? 'completed' : '',
-              ActiveInvocationId: options.completedSession ? '' : INVOCATION_ID,
+              ActiveRunStatus: completedSession ? 'completed' : '',
+              ActiveInvocationId: completedSession ? '' : INVOCATION_ID,
               UpdatedAt: updatedAt,
             }
           : { SessionId: OTHER_SESSION_ID, AgentId: 'fixture-agent', ActiveRunStatus: 'completed' },
@@ -251,11 +255,11 @@ async function installReconnectFixture(page, options = {}) {
             Messages: [{
               MessageId: 'partial-runtime-message',
               Role: 'assistant',
-              Content: { text: options.initialAssistantText ?? '' },
-              SeqId: 1,
+              Content: { text: finalSeq === undefined ? options.initialAssistantText ?? '' : options.finalAssistantText },
+              SeqId: finalSeq === undefined ? 1 : finalSeq - 1,
               InvocationId: INVOCATION_ID,
             }],
-            LatestSeqId: 1,
+            LatestSeqId: finalSeq ?? 1,
             HasMore: false,
             NextCursor: null,
           }
@@ -297,13 +301,13 @@ async function installReconnectFixture(page, options = {}) {
 }
 
 test('continues a LangGraph RuntimeEvent run after reload', async ({ page }) => {
-  const fixture = await installReconnectFixture(page);
+  const fixture = await installReconnectFixture(page, { finalAssistantText: RESTORED_ANSWER });
 
   await page.goto('/');
 
-  await expect(page.getByText('这是一段已经恢复并继续增长的完整回复。')).toBeVisible();
+  await expect(page.getByText(RESTORED_ANSWER, { exact: true })).toBeVisible();
   await expect(page.getByText('连接断开或生成出错，请重试')).toHaveCount(0);
-  await expect.poll(() => fixture.subscriptionRequests.length).toBeGreaterThanOrEqual(1);
+  await expect.poll(() => fixture.subscriptionRequests.length).toBe(1);
   expect(fixture.subscriptionRequests[0]).toMatchObject({
     SessionId: SESSION_ID,
     InvocationId: INVOCATION_ID,
@@ -311,19 +315,19 @@ test('continues a LangGraph RuntimeEvent run after reload', async ({ page }) => 
   });
 
   await page.reload();
-  await expect(page.getByText('这是一段已经恢复并继续增长的完整回复。')).toBeVisible();
+  await expect(page.getByText(RESTORED_ANSWER, { exact: true })).toBeVisible();
   await expect(page.getByText('连接断开或生成出错，请重试')).toHaveCount(0);
-  await expect.poll(() => fixture.subscriptionRequests.length).toBeGreaterThanOrEqual(2);
+  expect(fixture.subscriptionRequests).toHaveLength(1);
 
   await page.getByText('另一个会话', { exact: true }).click();
   await expect(page.getByText('另一个会话的历史回复。')).toBeVisible();
   await page.getByText('正在生成的会话', { exact: true }).click();
-  await expect(page.getByText('这是一段已经恢复并继续增长的完整回复。')).toBeVisible();
+  await expect(page.getByText(RESTORED_ANSWER, { exact: true })).toBeVisible();
   await expect(page.getByText('连接断开或生成出错，请重试')).toHaveCount(0);
-  await expect.poll(() => fixture.subscriptionRequests.length).toBeGreaterThanOrEqual(3);
+  expect(fixture.subscriptionRequests).toHaveLength(1);
 });
 
-test('reloads an admitted AG-UI run through Kernel status when GetSession has no active pointer', async ({ page }) => {
+async function expectOriginalAguiRunAfterReload(page, queued) {
   const question = 'Keep this AG-UI turn after reload';
   const answer = 'The original Kernel run finished.';
   const fixture = await installReconnectFixture(page, {
@@ -349,18 +353,25 @@ test('reloads an admitted AG-UI run through Kernel status when GetSession has no
     await aguiGate;
     await route.abort().catch(() => {});
   });
+  let admissionStatusReads = 0;
   await page.route('**/GetAgentStatus', async route => {
     const { SessionId } = route.request().postDataJSON();
-    const running = SessionId === SESSION_ID && admissions.length === 1 && !fixture.subscriptionRequests.length;
+    const admitted = SessionId === SESSION_ID && admissions.length === 1 && !fixture.subscriptionRequests.length;
+    const pending = admitted && queued && ++admissionStatusReads <= 7;
+    const running = admitted && !pending;
+    if (pending && admissionStatusReads === 3) {
+      await route.abort('failed');
+      return;
+    }
     await route.fulfill({ json: envelope({
       schema_version: 1,
       agent_instance_id: 'fixture-instance',
       instance_state: 'ready',
       session_id: SessionId,
       active_run_id: running ? INVOCATION_ID : null,
-      active_run_state: running ? 'running' : null,
+      active_run_state: pending ? 'pending' : running ? 'running' : null,
       session_event_seq: fixture.subscriptionRequests.length ? 4 : admissions.length,
-      inbox_depth: 0,
+      inbox_depth: pending ? 1 : 0,
       capability: {
         schema_version: 1,
         ...Object.fromEntries(['cancel', 'pause', 'resume', 'submit_interaction', 'attach',
@@ -384,7 +395,8 @@ test('reloads an admitted AG-UI run through Kernel status when GetSession has no
     await page.getByRole('button', { name: '发送消息', exact: true }).click();
     await expect.poll(() => admissions.length).toBe(1);
     await page.reload();
-    await expect.poll(() => fixture.subscriptionRequests).toEqual([
+    await expect(page.getByText(question, { exact: true })).toBeVisible();
+    await expect.poll(() => fixture.subscriptionRequests, { timeout: 17_000 }).toEqual([
       expect.objectContaining({ SessionId: SESSION_ID, InvocationId: INVOCATION_ID, AfterSeqId: '0' }),
     ]);
     fixture.releaseSubscription();
@@ -397,6 +409,14 @@ test('reloads an admitted AG-UI run through Kernel status when GetSession has no
     releaseAgui();
     fixture.releaseSubscription();
   }
+}
+
+test('reloads an admitted AG-UI run through Kernel status when GetSession has no active pointer', async ({ page }) => {
+  await expectOriginalAguiRunAfterReload(page, false);
+});
+
+test('recovers an AG-UI run that stays queued past the first status checks', async ({ page }) => {
+  await expectOriginalAguiRunAfterReload(page, true);
 });
 
 test('Hosted chat reloads the original run history after its live Responses stream disconnects', async ({ page }) => {
@@ -466,6 +486,7 @@ test('keeps the recovered assistant snapshot visible until the next snapshot arr
   const fixture = await installReconnectFixture(page, {
     holdSubscription: true,
     initialAssistantText: '第一段正在生成。',
+    finalAssistantText: '第一段正在生成。第二段继续生成。',
     subscriptionEvents: [
       assistantSnapshot('第一段正在生成。第二段继续生成。', 4),
       runtimeEvent('run.completed', { status: 'completed' }, 5),
@@ -563,16 +584,12 @@ test('rebuilds persisted canonical history once instead of rendering every cumul
 });
 
 test('renders a recovered numbered skill table as GFM instead of raw pipe text', async ({ page }) => {
-  await installReconnectFixture(page);
-  await page.route('**/agentengine/api/v1/SubscribeRunEvents**', async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'text/event-stream',
-      body: [
-        `event: conversation.event\ndata: ${JSON.stringify(runtimeEvent('text.delta', { text: SKILL_TABLE_RESPONSE }, 3))}\n\n`,
-        `event: conversation.event\ndata: ${JSON.stringify(runtimeEvent('run.completed', { status: 'completed' }, 4))}\n\n`,
-      ].join(''),
-    });
+  await installReconnectFixture(page, {
+    finalAssistantText: SKILL_TABLE_RESPONSE,
+    subscriptionEvents: [
+      runtimeEvent('text.delta', { text: SKILL_TABLE_RESPONSE }, 3),
+      runtimeEvent('run.completed', { status: 'completed' }, 4),
+    ],
   });
 
   await page.goto('/');
