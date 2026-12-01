@@ -1,6 +1,7 @@
 import { createElement } from 'react';
 import { renderToString } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApiError } from '../api/client.js';
 import { useSessionLifecycle } from '../hooks/useSessionLifecycle.js';
 import { useBootstrapStore } from '../stores/bootstrap.js';
 import { useSessionStore } from '../stores/session.js';
@@ -232,6 +233,34 @@ describe('Kernel AG-UI restore after a page reload', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('falls back after a bounded number of transient errors before the first status', async () => {
+    vi.useFakeTimers();
+    try {
+      const getAgentStatus = vi.fn().mockRejectedValue(new ApiError(503, 'unavailable'));
+      const getSession = vi.fn().mockResolvedValue({});
+      const { actions, api } = lifecycle({ getAgentStatus, getSession }, aguiCaps);
+      await actions.loadSession('a');
+      expect(getAgentStatus).toHaveBeenCalledTimes(1);
+      expect(getSession).not.toHaveBeenCalled();
+      expect(useSessionStore.getState().messageHistory.a?.isLoadingInitial).toBe(false);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(getAgentStatus).toHaveBeenCalledTimes(4);
+      expect(getSession).toHaveBeenCalledExactlyOnceWith('a');
+      expect(api.subscribeRunEvents).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([403, 404, 409, 501])('uses the legacy session status without retrying HTTP %i', async code => {
+    const getAgentStatus = vi.fn().mockRejectedValue(new ApiError(code, 'Kernel status unavailable'));
+    const getSession = vi.fn().mockResolvedValue({});
+    const { actions } = lifecycle({ getAgentStatus, getSession }, aguiCaps);
+    await actions.loadSession('a');
+    expect(getAgentStatus).toHaveBeenCalledTimes(1);
+    expect(getSession).toHaveBeenCalledExactlyOnceWith('a');
   });
 
   it('rereads the history head once when the Run finished during hydration', async () => {

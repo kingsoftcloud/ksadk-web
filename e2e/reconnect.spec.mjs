@@ -327,7 +327,7 @@ test('continues a LangGraph RuntimeEvent run after reload', async ({ page }) => 
   expect(fixture.subscriptionRequests).toHaveLength(1);
 });
 
-async function expectOriginalAguiRunAfterReload(page, queued) {
+async function expectOriginalAguiRunAfterReload(page, { queued = false, firstStatusFails = false } = {}) {
   const question = 'Keep this AG-UI turn after reload';
   const answer = 'The original Kernel run finished.';
   const fixture = await installReconnectFixture(page, {
@@ -357,9 +357,14 @@ async function expectOriginalAguiRunAfterReload(page, queued) {
   await page.route('**/GetAgentStatus', async route => {
     const { SessionId } = route.request().postDataJSON();
     const admitted = SessionId === SESSION_ID && admissions.length === 1 && !fixture.subscriptionRequests.length;
-    const pending = admitted && queued && ++admissionStatusReads <= 7;
+    const attempt = admitted ? ++admissionStatusReads : 0;
+    if (firstStatusFails && attempt === 1) {
+      await route.fulfill({ status: 503, json: { Code: 503, Message: 'Temporary status failure' } });
+      return;
+    }
+    const pending = admitted && queued && attempt <= 7;
     const running = admitted && !pending;
-    if (pending && admissionStatusReads === 3) {
+    if (pending && attempt === 3) {
       await route.abort('failed');
       return;
     }
@@ -412,11 +417,15 @@ async function expectOriginalAguiRunAfterReload(page, queued) {
 }
 
 test('reloads an admitted AG-UI run through Kernel status when GetSession has no active pointer', async ({ page }) => {
-  await expectOriginalAguiRunAfterReload(page, false);
+  await expectOriginalAguiRunAfterReload(page);
 });
 
 test('recovers an AG-UI run that stays queued past the first status checks', async ({ page }) => {
-  await expectOriginalAguiRunAfterReload(page, true);
+  await expectOriginalAguiRunAfterReload(page, { queued: true });
+});
+
+test('recovers an AG-UI run after its first status read returns 503', async ({ page }) => {
+  await expectOriginalAguiRunAfterReload(page, { firstStatusFails: true });
 });
 
 test('Hosted chat reloads the original run history after its live Responses stream disconnects', async ({ page }) => {

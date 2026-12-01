@@ -50,6 +50,7 @@ import { decodeAgentStatusSnapshot } from '../types/agent-control.js';
 
 const RESTORE_RECONNECT_DELAY_MS = 500;
 const MAX_AGUI_STATUS_RETRY_DELAY_MS = 2_000;
+const MAX_AGUI_INITIAL_STATUS_RETRIES = 3;
 const SESSION_LIST_PAGE_SIZE = 30;
 const SESSION_MESSAGES_PAGE_SIZE = 50;
 // An item can be one model delta or tool argument fragment. Keep cold loads
@@ -766,8 +767,8 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         // history page stays pinned while its optional event details load.
         const freshDshStatus = dshReplay && messagesData.CursorSource === 'runtime'
           && !!messagesData.HistoryEpoch && messagesData.HistoryEpochSource !== 'server-event-anchor';
-        let onQueuedKernelStatus: (() => void) | undefined;
-        const queuedKernelStatus = kernelAgui ? new Promise<void>(resolve => { onQueuedKernelStatus = resolve; }) : undefined;
+        let onDeferredKernelStatus: (() => void) | undefined;
+        const deferredKernelStatus = kernelAgui ? new Promise<void>(resolve => { onDeferredKernelStatus = resolve; }) : undefined;
         const liveRunState = (dshReplay || canResume || kernelAgui) ? (async (): Promise<{
           session: SessionRunState; kernelSeq?: number;
         }> => {
@@ -786,26 +787,27 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
                 }
                 return status;
               };
-              let status = await readStatus();
-              // An admitted command can remain in the inbox until a worker is
-              // available. Keep watching while Kernel reports pending work.
+              let status: Awaited<ReturnType<typeof readStatus>> | undefined;
               let retryDelay = RESTORE_RECONNECT_DELAY_MS;
-              const isQueued = () => !status.active_run_id && (status.active_run_state === 'pending' || status.inbox_depth > 0);
-              if (isQueued()) onQueuedKernelStatus?.();
-              while (isQueued()) {
-                await waitForRestoreRetry(statusController.signal, retryDelay);
-                if (statusController.signal.aborted || !isStillCurrentSession()) return { session: {} };
-                retryDelay = Math.min(retryDelay * 2, MAX_AGUI_STATUS_RETRY_DELAY_MS);
+              let initialRetries = 0;
+              while (!statusController.signal.aborted && isStillCurrentSession()) {
                 try {
                   status = await readStatus();
+                  if (status.active_run_id || (status.active_run_state !== 'pending' && status.inbox_depth === 0)) break;
                 } catch (error) {
                   if (statusController.signal.aborted) return { session: {} };
                   const retryable = error instanceof TypeError || (error instanceof ApiError
-                    && (error.code === 408 || error.code === 429 || error.code >= 500));
-                  if (!retryable) throw error;
+                    && [408, 429, 500, 502, 503, 504].includes(error.code));
+                  if (!retryable || (!status && initialRetries >= MAX_AGUI_INITIAL_STATUS_RETRIES)) throw error;
+                  if (!status) initialRetries += 1;
                 }
+                // A known queued command may outlast a transient status failure.
+                // Before we see evidence of a queue, bound the initial retries.
+                onDeferredKernelStatus?.();
+                await waitForRestoreRetry(statusController.signal, retryDelay);
+                retryDelay = Math.min(retryDelay * 2, MAX_AGUI_STATUS_RETRY_DELAY_MS);
               }
-              if (statusController.signal.aborted || !isStillCurrentSession()) return { session: {} };
+              if (!status || statusController.signal.aborted || !isStillCurrentSession()) return { session: {} };
               const state = status.active_run_state;
               const active = state === 'running' || state === 'pending';
               const seq = status.extensions.session_event_seq;
@@ -1090,9 +1092,9 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
             }
           }
         })();
-        // Pending work remains observable without keeping a transcript
-        // refresh or an older-page recovery waiting on a worker slot.
-        if (reconciledRun) await (queuedKernelStatus ? Promise.race([reconciledRun, queuedKernelStatus]) : reconciledRun);
+        // Keep the transcript usable while status is briefly unavailable or
+        // a queued command is waiting for a worker.
+        if (reconciledRun) await (deferredKernelStatus ? Promise.race([reconciledRun, deferredKernelStatus]) : reconciledRun);
       } catch (error) {
         if (isHistoryReloadRequired(error) && !historyReload && isStillCurrentSession()) {
           useSessionStore.getState().setSessionMessageHistory(sessionId, {
