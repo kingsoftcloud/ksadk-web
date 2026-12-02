@@ -40,4 +40,5 @@ jobs:
       - run: npm run build:hosted
       - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e:interaction
+      - run: npm run test:e2e:reconnect
       - run: npm run test:e2e:run-owners

@@ -94,6 +94,7 @@ function canonicalRuntimeRecord({
   nativeKind,
   text = '',
   operation = 'replace',
+  frame = {},
 }) {
   const runtimeEvent = {
     schema_version: 2,
@@ -118,7 +119,7 @@ function canonicalRuntimeRecord({
             text,
           },
         }
-      : {
+      : eventType === 'item.completed' ? {
           snapshot: {
             parts: [{
               content_type: 'text',
@@ -129,7 +130,8 @@ function canonicalRuntimeRecord({
                 : undefined,
             }],
           },
-        }),
+        } : {}),
+    ...frame,
   };
   const sessionEvent = {
     schema_version: 1,
@@ -428,6 +430,94 @@ test('recovers an AG-UI run after its first status read returns 503', async ({ p
   await expectOriginalAguiRunAfterReload(page, { firstStatusFails: true });
 });
 
+test('switching twice during one AG-UI reply keeps one question and one complete reply', async ({ page }) => {
+  const question = '请汇总这次发布检查。';
+  const prefix = '发布检查已完成';
+  const answer = prefix + '，两个区域的健康检查均已通过。';
+  const commandId = 'admitted-switch-command';
+  const subscriptions = [];
+  let submitted = 0;
+  let complete = false;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  await installReconnectFixture(page, { kernelAgui: true, completedSession: true });
+  await page.exposeFunction('recordSubmission', () => { submitted++; });
+  // Playwright route.fulfill buffers a whole body. Keep the wire stream open
+  // so that navigating really races its next delta against history hydration.
+  await page.addInitScript(({ prefix, commandId }) => {
+    const fetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      if (new URL(request.url).pathname !== '/agentengine/agui') return fetch(input, init);
+      const { runId, threadId } = await request.json();
+      await window.recordSubmission();
+      return new Response(new ReadableStream({ start(controller) {
+        const messageId = runId + ':assistant';
+        const send = frame => controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(frame)}\n\n`));
+        request.signal.addEventListener('abort', () => controller.error(new DOMException('Detached', 'AbortError')), { once: true });
+        send({ type: 'RUN_STARTED', runId, threadId });
+        send({ type: 'TEXT_MESSAGE_START', messageId, role: 'assistant' });
+        send({ type: 'TEXT_MESSAGE_CONTENT', messageId, delta: prefix });
+        window.sendLateWireDelta = () => {
+          if (!request.signal.aborted) send({ type: 'TEXT_MESSAGE_CONTENT', messageId, delta: '，后续实时内容' });
+        };
+      } }), { headers: { 'content-type': 'text/event-stream', 'X-AgentEngine-AGUI-Command-Id': commandId } });
+    };
+  }, { prefix, commandId });
+  await page.route('**/ListSessionMessages', async route => {
+    if (route.request().postDataJSON().SessionId !== SESSION_ID) return route.fallback();
+    const record = (id, seq, type, text) => ({ ItemId: id, SeqId: seq, EventType: type, InvocationId: INVOCATION_ID,
+      Event: { EventId: id, SeqId: seq, EventType: type, SessionId: SESSION_ID, InvocationId: INVOCATION_ID, Content: { text } } });
+    const seq = complete ? 5 : 2;
+    const items = submitted ? [
+      { ...record('accepted', 1, 'control.accepted', ''), InboxInput: { CommandId: commandId, Text: question } },
+      record('stored-answer', seq, 'assistant_message', complete ? answer : prefix),
+    ] : [];
+    await route.fulfill({ json: envelope({ HistoryView: 'items-v1', HistoryEpoch: 'epoch', CursorSource: 'runtime',
+      Items: items, Messages: [], LatestSeqId: submitted ? seq : 0, SnapshotSeqId: submitted ? seq : 0,
+      NextItemCursor: null, NextCursor: null, HasMore: false }) });
+  });
+  await page.route('**/SubscribeSessionEvents?**', async route => {
+    subscriptions.push(Object.fromEntries(new URL(route.request().url()).searchParams));
+    await gate;
+    const message = canonicalRuntimeRecord({ seqId: 5, eventType: 'item.completed', itemId: 'canonical-answer',
+      itemKind: 'message', nativeKind: 'agentMessage', text: answer }).Content.runtime_event;
+    const frames = [{ ...message, family: 'runtime' }, { seq: 6, family: 'runtime', event_type: 'run.completed', run_id: INVOCATION_ID }];
+    await route.fulfill({ contentType: 'text/event-stream', body: frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join('') });
+  });
+
+  const rows = page.locator('[data-message-id]');
+  try {
+    await page.goto('/');
+    await page.getByRole('textbox', { name: '发送消息…' }).fill(question);
+    await page.getByRole('button', { name: '发送消息', exact: true }).click();
+    await expect(rows.filter({ hasText: prefix })).toHaveCount(1);
+    for (let i = 0; i < 2; i++) {
+      await page.getByText('另一个会话', { exact: true }).click();
+      await expect(page.getByText('另一个会话的历史回复。')).toBeVisible();
+      await page.getByText('正在生成的会话', { exact: true }).click();
+      await expect(rows.filter({ hasText: prefix })).toHaveCount(1);
+      await expect(rows.filter({ hasText: prefix })).not.toHaveAttribute('data-message-id', /^run_.*:assistant$/);
+      await page.evaluate(async () => {
+        window.sendLateWireDelta();
+        await new Promise(requestAnimationFrame);
+        await new Promise(requestAnimationFrame);
+      });
+      await expect(page.locator('[data-history-role="model"]')).toHaveCount(1);
+      await expect(rows.filter({ hasText: question })).toHaveCount(1);
+    }
+    expect(subscriptions).toEqual([{ SessionId: SESSION_ID, CommandId: commandId, after_seq: '0' }]);
+    complete = true;
+    release();
+    await expect(rows.filter({ hasText: answer })).toHaveCount(1);
+    await expect(page.getByTestId('run-progress-indicator')).toHaveCount(0);
+    await page.reload();
+    await expect(rows.filter({ hasText: answer })).toHaveCount(1);
+    await expect(rows.filter({ hasText: question })).toHaveCount(1);
+    expect(submitted).toBe(1);
+  } finally { release(); }
+});
+
 test('Hosted chat reloads the original run history after its live Responses stream disconnects', async ({ page }) => {
   const previous = 'The previous answer remains visible.';
   const question = 'One new user turn';
@@ -590,6 +680,61 @@ test('rebuilds persisted canonical history once instead of rendering every cumul
   await expect(page.getByRole('button', { name: /已思考 · 6 字/ })).toHaveCount(1);
   await page.getByRole('button', { name: /已思考 · 6 字/ }).click();
   await expect(page.getByText('唯一思考过程', { exact: true })).toHaveCount(1);
+});
+
+test('paging through one assistant item preserves both tool boundaries and results', async ({ page }) => {
+  await installReconnectFixture(page, { completedSession: true });
+  const input = '请检查备份并确认恢复点。';
+  const parts = ['先检查备份。', '然后核对恢复点。', '两个检查均已完成。'];
+  const textPart = text => ({ content_type: 'text', part_id: 'body', text });
+  const record = (seqId, eventType, frame) => canonicalRuntimeRecord({
+    seqId, eventType, itemId: 'answer', itemKind: 'message', frame: { source: { framework: 'langgraph' }, ...frame },
+  });
+  const append = (seq, text) => record(seq, 'item.updated', { op: 'append', update: textPart(text) });
+  const tool = (seq, name, answer) => [
+    record(seq, 'item.started', { item_kind: 'tool_call', item_id: 'call-' + name,
+      initial: { parts: [{ content_type: 'tool_call', part_id: 'call', call_id: name, name, arguments: { region: 'test-region' } }] } }),
+    record(seq + 1, 'item.completed', { item_kind: 'tool_result', item_id: 'result-' + name,
+      snapshot: { parts: [{ content_type: 'tool_result', part_id: 'result', call_id: name, result: { output: answer } }] } }),
+  ];
+  const events = [
+    record(1, 'run.started', { item_id: undefined, item_kind: undefined, scope_id: 'root' }),
+    canonicalRuntimeRecord({ seqId: 2, eventType: 'item.completed', itemId: 'input', itemKind: 'message', nativeKind: 'userMessage', text: input }),
+    record(3, 'item.started', { initial: { parts: [] } }),
+    append(4, parts[0]), ...tool(5, 'check_backup', 'backup-ready'),
+    append(7, parts[1]), ...tool(8, 'check_restore', 'restore-ready'), append(10, parts[2]),
+    record(11, 'item.completed', { snapshot: { parts: [textPart(parts.join(''))] },
+      source: { framework: 'langgraph', metadata: { native_item_kind: 'agentMessage' } } }),
+    record(12, 'run.completed', { item_id: undefined, item_kind: undefined, scope_id: 'root' }),
+  ];
+  const observed = [];
+  await page.route('**/ListSessionMessages', async route => {
+    const req = route.request().postDataJSON();
+    if (req.SessionId !== SESSION_ID) return route.fallback();
+    const older = req.ItemCursor === 'before-middle';
+    observed.push(req.ItemCursor ?? null);
+    const items = (older ? events.slice(0, 6) : events.slice(6)).map(Event => ({
+      ItemId: Event.EventId, SeqId: Event.SeqId, EventType: Event.EventType, Event, InvocationId: INVOCATION_ID,
+    }));
+    await route.fulfill({ json: envelope({ HistoryView: 'items-v1', HistoryEpoch: 'epoch', SnapshotSeqId: 12,
+      LatestSeqId: 12, CursorSource: 'runtime', Items: items, Messages: [], NextCursor: null,
+      HasMore: !older, NextItemCursor: older ? null : 'before-middle' }) });
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: '加载更早的消息', exact: true }).click();
+  const rows = page.locator('[data-message-id]');
+  await expect(rows.filter({ hasText: input })).toHaveCount(1);
+  const labels = [input, parts[0], 'check_backup', parts[1], 'check_restore', parts[2]];
+  const timeline = await rows.allInnerTexts();
+  expect(timeline.flatMap(row => labels.filter(label => row.includes(label)))).toEqual(labels);
+  for (const [name, result] of [['check_backup', 'backup-ready'], ['check_restore', 'restore-ready']]) {
+    const card = rows.filter({ hasText: name });
+    await expect(card).toHaveCount(1);
+    await card.getByRole('button').filter({ hasText: name }).click();
+    await expect(card).toContainText('test-region');
+    await expect(card).toContainText(result);
+  }
+  expect(observed).toContain('before-middle');
 });
 
 test('renders a recovered numbered skill table as GFM instead of raw pipe text', async ({ page }) => {
