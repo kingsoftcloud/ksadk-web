@@ -17,16 +17,29 @@ export function preserveRecoveredUserInput(history: Message[], input?: Message):
 /** Sort sequenced rows without turning clocks into log positions. Legacy rows
  * lacking a sequence stay attached to their nearest received neighbour. When
  * no sequence is available, the endpoint's existing order is authoritative. */
-export function orderTranscript(messages: Message[]): Message[] {
+export function orderTranscript(messages: Message[], unsequencedLiveIds?: ReadonlySet<string>): Message[] {
   const groups = new Map<string, number>();
   for (const message of messages) {
     const run = runOf(message), group = message.historyOrder?.group;
     if (run && group !== undefined) groups.set(run, Math.min(group, groups.get(run) ?? group));
   }
-  const positions = messages.map((message, index) => ({ message, index,
-    seq: message.historyOrder?.seq,
-    group: message.historyOrder?.group ?? groups.get(runOf(message) || '') ?? message.historyOrder?.seq,
-    part: message.historyOrder?.index || 0 }));
+  const precedingRunRows = unsequencedLiveIds?.size
+    ? new Map<string, { group: number; seq: number; part: number }>() : undefined;
+  const positions = messages.map((message, index) => {
+    const run = runOf(message) || '';
+    const order = message.historyOrder;
+    const group = order?.group ?? groups.get(run) ?? order?.seq;
+    const preceding = precedingRunRows?.get(run);
+    const sameGroup = preceding?.group === group ? preceding : undefined;
+    if (precedingRunRows && run && order && group !== undefined && (message.role === 'user' || sameGroup)) {
+      precedingRunRows.set(run, { group, seq: order.seq, part: order.index ?? 0 });
+    }
+    // The run start groups rows but is not the position of a live reply.
+    // Once its input is present, keep unsequenced output beside the preceding
+    // row of that run without writing a synthetic history sequence.
+    const anchor = unsequencedLiveIds?.has(message.id) ? sameGroup : undefined;
+    return { message, index, group, seq: order?.seq ?? anchor?.seq, part: order?.index ?? anchor?.part ?? 0 };
+  });
   let next: number | undefined;
   const following = positions.map(() => undefined as number | undefined);
   for (let i = positions.length - 1; i >= 0; i--) {
@@ -138,5 +151,8 @@ export function mergeHistoryWithLive(
     else result = result.map((row, i) => i === index
       ? { ...message, historyOrder: message.historyOrder || row.historyOrder } : row);
   }
-  return coalesceA2uiActivities(coalesceHistoryToolCalls(withFeedback(orderTranscript(result))));
+  const unsequencedLiveIds = new Set(live
+    .filter(message => message.role !== 'user' && !message.historyOrder)
+    .map(message => message.id));
+  return coalesceA2uiActivities(coalesceHistoryToolCalls(withFeedback(orderTranscript(result, unsequencedLiveIds))));
 }
