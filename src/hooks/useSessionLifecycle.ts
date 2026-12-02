@@ -49,7 +49,8 @@ import type { Interaction } from '../core/interaction/types.js';
 import { decodeAgentStatusSnapshot } from '../types/agent-control.js';
 
 const RESTORE_RECONNECT_DELAY_MS = 500;
-const AGUI_PENDING_STATUS_RETRIES = 6;
+const MAX_AGUI_STATUS_RETRY_DELAY_MS = 2_000;
+const MAX_AGUI_INITIAL_STATUS_RETRIES = 3;
 const SESSION_LIST_PAGE_SIZE = 30;
 const SESSION_MESSAGES_PAGE_SIZE = 50;
 // An item can be one model delta or tool argument fragment. Keep cold loads
@@ -221,7 +222,7 @@ function rememberSessionCache<T>(
   }
 }
 
-function waitForRestoreRetry(signal?: AbortSignal): Promise<void> {
+function waitForRestoreRetry(signal?: AbortSignal, delay = RESTORE_RECONNECT_DELAY_MS): Promise<void> {
   return new Promise((resolve) => {
     if (signal?.aborted) {
       resolve();
@@ -232,7 +233,7 @@ function waitForRestoreRetry(signal?: AbortSignal): Promise<void> {
       signal?.removeEventListener('abort', finish);
       resolve();
     };
-    const timer = globalThis.setTimeout(finish, RESTORE_RECONNECT_DELAY_MS);
+    const timer = globalThis.setTimeout(finish, delay);
     signal?.addEventListener('abort', finish, { once: true });
   });
 }
@@ -306,6 +307,11 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
   uiCapabilitiesRef.current = uiCapabilities;
   const runSubscriptionAbortRef = useRef<AbortController | null>(null);
   const loadSessionGenerationRef = useRef(0);
+  const kernelStatusAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => {
+    loadSessionGenerationRef.current += 1;
+    kernelStatusAbortRef.current?.abort();
+  }, [api]);
   // The readable fallback can paint before RuntimeEvent hydration finishes.
   // Search must wait for stable canonical message identities, independently
   // of the loading skeleton (which should disappear as soon as text is ready).
@@ -659,6 +665,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     async function loadSession(sessionId: string, historyReload = false, signal?: AbortSignal, recoveredInvocationId?: string,
       refreshAfterKernelAdvance = true) {
       if (signal?.aborted) return;
+      kernelStatusAbortRef.current?.abort();
       localDraftAgentRef.current = null;
       // Bootstrap can invoke the initial list callback before React replaces
       // its closure. Read the committed capabilities for this Agent, then
@@ -760,28 +767,47 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         // history page stays pinned while its optional event details load.
         const freshDshStatus = dshReplay && messagesData.CursorSource === 'runtime'
           && !!messagesData.HistoryEpoch && messagesData.HistoryEpochSource !== 'server-event-anchor';
+        let onDeferredKernelStatus: (() => void) | undefined;
+        const deferredKernelStatus = kernelAgui ? new Promise<void>(resolve => { onDeferredKernelStatus = resolve; }) : undefined;
         const liveRunState = (dshReplay || canResume || kernelAgui) ? (async (): Promise<{
           session: SessionRunState; kernelSeq?: number;
         }> => {
           if (kernelAgui) {
+            const statusController = new AbortController();
+            kernelStatusAbortRef.current = statusController;
+            const cancelStatus = () => statusController.abort();
+            signal?.addEventListener('abort', cancelStatus, { once: true });
             try {
               const readStatus = async () => {
                 const status = decodeAgentStatusSnapshot(await api.getAgentStatus({
-                  agentId: agentIdRef.current, sessionId, signal,
+                  agentId: agentIdRef.current, sessionId, signal: statusController.signal,
                 }));
                 if (status.session_id !== sessionId || status.instance_state === 'unavailable') {
                   throw new Error('Kernel status is unavailable for this session');
                 }
                 return status;
               };
-              let status = await readStatus();
-              // A refresh can land between command admission and Run creation.
-              for (let retry = 0; retry < AGUI_PENDING_STATUS_RETRIES && isStillCurrentSession()
-                && !status.active_run_id && (status.active_run_state === 'pending' || status.inbox_depth > 0); retry++) {
-                await waitForRestoreRetry(signal);
-                if (!isStillCurrentSession()) return { session: {} };
-                status = await readStatus();
+              let status: Awaited<ReturnType<typeof readStatus>> | undefined;
+              let retryDelay = RESTORE_RECONNECT_DELAY_MS;
+              let initialRetries = 0;
+              while (!statusController.signal.aborted && isStillCurrentSession()) {
+                try {
+                  status = await readStatus();
+                  if (status.active_run_id || (status.active_run_state !== 'pending' && status.inbox_depth === 0)) break;
+                } catch (error) {
+                  if (statusController.signal.aborted) return { session: {} };
+                  const retryable = error instanceof TypeError || (error instanceof ApiError
+                    && [408, 429, 500, 502, 503, 504].includes(error.code));
+                  if (!retryable || (!status && initialRetries >= MAX_AGUI_INITIAL_STATUS_RETRIES)) throw error;
+                  if (!status) initialRetries += 1;
+                }
+                // A known queued command may outlast a transient status failure.
+                // Before we see evidence of a queue, bound the initial retries.
+                onDeferredKernelStatus?.();
+                await waitForRestoreRetry(statusController.signal, retryDelay);
+                retryDelay = Math.min(retryDelay * 2, MAX_AGUI_STATUS_RETRY_DELAY_MS);
               }
+              if (!status || statusController.signal.aborted || !isStillCurrentSession()) return { session: {} };
               const state = status.active_run_state;
               const active = state === 'running' || state === 'pending';
               const seq = status.extensions.session_event_seq;
@@ -793,7 +819,11 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
                 kernelSeq: typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 ? seq : undefined,
               };
             } catch (error) {
+              if (statusController.signal.aborted) return { session: {} };
               if (!canResume || !isStillCurrentSession() || error instanceof CancelledError) throw error;
+            } finally {
+              signal?.removeEventListener('abort', cancelStatus);
+              if (kernelStatusAbortRef.current === statusController) kernelStatusAbortRef.current = null;
             }
           }
           let session: SessionRunState = canResume ? await api.getSession(sessionId) : {};
@@ -981,7 +1011,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
 
         // 正式判据是后端的 ActiveRunStatus。旧本地 runtime 会漏投该字段，
         // 此时仅对近期更新、仍带 invocation 的会话做一次兼容恢复。
-        if (liveRunState) {
+        const reconciledRun = liveRunState && (async () => {
           try {
             const result = await liveRunState;
             if ('error' in result) throw result.error;
@@ -1061,7 +1091,10 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
               }
             }
           }
-        }
+        })();
+        // Keep the transcript usable while status is briefly unavailable or
+        // a queued command is waiting for a worker.
+        if (reconciledRun) await (deferredKernelStatus ? Promise.race([reconciledRun, deferredKernelStatus]) : reconciledRun);
       } catch (error) {
         if (isHistoryReloadRequired(error) && !historyReload && isStillCurrentSession()) {
           useSessionStore.getState().setSessionMessageHistory(sessionId, {
@@ -1282,6 +1315,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       return;
     }
     loadSessionGenerationRef.current += 1;
+    kernelStatusAbortRef.current?.abort();
     runSubscriptionAbortRef.current?.abort();
     pendingCreatedSessionAgentsRef.current.set(newId, agentIdRef.current);
     useSessionStore
@@ -1308,6 +1342,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     writePersistedSessionId(agentIdRef.current, null);
     localDraftAgentRef.current = agentIdRef.current;
     loadSessionGenerationRef.current += 1;
+    kernelStatusAbortRef.current?.abort();
     runSubscriptionAbortRef.current?.abort();
     // Navigation creates a local draft; it must not disconnect an execution
     // that belongs to the previous conversation. The broker/engine keeps that
@@ -1331,6 +1366,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     // and send while CreateSession is in flight; submitDraft waits on this
     // exact promise instead of starting a second session or using the prior one.
     loadSessionGenerationRef.current += 1;
+    kernelStatusAbortRef.current?.abort();
     runSubscriptionAbortRef.current?.abort();
     currentSessionIdRef.current = null;
     useSessionStore.getState().setCurrentSessionId(null);
@@ -1400,6 +1436,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         if (currentSessionIdRef.current === sessionId) {
           writePersistedSessionId(agentId, null);
           loadSessionGenerationRef.current += 1;
+          kernelStatusAbortRef.current?.abort();
           runSubscriptionAbortRef.current?.abort();
           disconnectRun?.();
           currentSessionIdRef.current = null;

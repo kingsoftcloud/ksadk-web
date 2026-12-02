@@ -1,6 +1,7 @@
 import { createElement } from 'react';
 import { renderToString } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApiError } from '../api/client.js';
 import { useSessionLifecycle } from '../hooks/useSessionLifecycle.js';
 import { useBootstrapStore } from '../stores/bootstrap.js';
 import { useSessionStore } from '../stores/session.js';
@@ -190,11 +191,76 @@ describe('Kernel AG-UI restore after a page reload', () => {
     const { actions, api } = lifecycle({ getAgentStatus,
       subscribeRunEvents: vi.fn().mockImplementation(async () => terminalStream()) }, aguiCaps);
     await actions.loadSession('a');
-    expect(getAgentStatus).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(getAgentStatus).toHaveBeenCalledTimes(2), { timeout: 2_000 });
     expect(api.subscribeRunEvents).toHaveBeenCalledExactlyOnceWith({
       sessionId: 'a', invocationId: 'kernel-run', afterSeqId: 0,
     }, expect.anything());
     expect(api.runAgent).not.toHaveBeenCalled();
+  });
+
+  it('returns the history while queued and stops polling when the session changes', async () => {
+    vi.useFakeTimers();
+    try {
+      const getAgentStatus = vi.fn(({ sessionId }: { sessionId?: string; signal?: AbortSignal }) => Promise.resolve(
+        kernelStatus(sessionId === 'a' ? { active_run_state: 'pending', inbox_depth: 1 } : { session_id: sessionId }),
+      ));
+      const { actions, api } = lifecycle({ getAgentStatus }, aguiCaps);
+      await actions.loadSession('a');
+      expect(getAgentStatus).toHaveBeenCalledTimes(1);
+      const [initialRequest] = getAgentStatus.mock.calls[0];
+      expect(useSessionStore.getState().messageHistory.a?.isLoadingInitial).toBe(false);
+      await actions.loadSession('b');
+      expect(initialRequest.signal?.aborted).toBe(true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(getAgentStatus.mock.calls.map(([request]) => request.sessionId)).toEqual(['a', 'b']);
+      expect(api.subscribeRunEvents).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops watching once Kernel reports that the queue is idle', async () => {
+    vi.useFakeTimers();
+    try {
+      const getAgentStatus = vi.fn()
+        .mockResolvedValueOnce(kernelStatus({ active_run_state: 'pending', inbox_depth: 1 }))
+        .mockResolvedValue(kernelStatus({ inbox_depth: 0 }));
+      const { actions, api } = lifecycle({ getAgentStatus }, aguiCaps);
+      await actions.loadSession('a');
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(getAgentStatus).toHaveBeenCalledTimes(2);
+      expect(api.subscribeRunEvents).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('falls back after a bounded number of transient errors before the first status', async () => {
+    vi.useFakeTimers();
+    try {
+      const getAgentStatus = vi.fn().mockRejectedValue(new ApiError(503, 'unavailable'));
+      const getSession = vi.fn().mockResolvedValue({});
+      const { actions, api } = lifecycle({ getAgentStatus, getSession }, aguiCaps);
+      await actions.loadSession('a');
+      expect(getAgentStatus).toHaveBeenCalledTimes(1);
+      expect(getSession).not.toHaveBeenCalled();
+      expect(useSessionStore.getState().messageHistory.a?.isLoadingInitial).toBe(false);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(getAgentStatus).toHaveBeenCalledTimes(4);
+      expect(getSession).toHaveBeenCalledExactlyOnceWith('a');
+      expect(api.subscribeRunEvents).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([403, 404, 409, 501])('uses the legacy session status without retrying HTTP %i', async code => {
+    const getAgentStatus = vi.fn().mockRejectedValue(new ApiError(code, 'Kernel status unavailable'));
+    const getSession = vi.fn().mockResolvedValue({});
+    const { actions } = lifecycle({ getAgentStatus, getSession }, aguiCaps);
+    await actions.loadSession('a');
+    expect(getAgentStatus).toHaveBeenCalledTimes(1);
+    expect(getSession).toHaveBeenCalledExactlyOnceWith('a');
   });
 
   it('rereads the history head once when the Run finished during hydration', async () => {
