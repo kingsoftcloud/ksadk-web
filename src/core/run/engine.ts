@@ -26,6 +26,7 @@ import { ApiError, CancelledError } from '../../api/errors.js';
 import { buildModelOptionsFromThinkingMode, normalizeThinkingMode } from '../../utils/model-options.js';
 import { resolveRunAgentApiFormat } from '../../utils/layout-constants.js';
 import { isReplayableDshTransport } from '../../utils/capabilities.js';
+import { useSessionStore } from '../../stores/session.js';
 import { useStreamingStore } from '../../stores/streaming.js';
 import { KernelRunEventTranslator, peekKernelReceipt } from '../stream/kernel-events.js';
 import type { StreamProtocol } from '../stream/types.js';
@@ -483,22 +484,40 @@ export class RunEngineImpl implements RunEngine {
           this.emit({ type: 'activity', phase: '等待 AG-UI 输出', status: 'waiting', countEvent: false });
           let commandId: string | undefined;
           const signal = this.abortController?.signal;
+          // A restored transcript uses durable item IDs. After leaving this
+          // session, retire the wire observer before it can append wire-ID
+          // rows to that transcript. Only the HTTP reader is detached; the
+          // admitted command continues and is replayed by the same owner.
+          const canHandoff = this.config.kernelCommandEventsEnabled
+            && hostedTransport.Capabilities.SessionEventReplay === true;
+          const observer = new AbortController();
+          let leftSession = this.projection.isVisible?.() === false;
+          const unsubscribe = canHandoff && useSessionStore.subscribe((next, previous) => {
+            if (previous.currentSessionId === sessionId && next.currentSessionId !== sessionId) {
+              leftSession = true;
+              if (commandId) observer.abort();
+            }
+          });
+          const observerSignal = canHandoff && signal ? AbortSignal.any([signal, observer.signal]) : signal;
           let status: string | undefined;
           try {
-            const result = await aguiClient.run(draft.text, invocationId, signal, admitted => {
+            const result = await aguiClient.run(draft.text, invocationId, observerSignal, admitted => {
               commandId = admitted;
               draft.onCommandAdmitted?.(admitted);
               reportDispatch(true);
+              if (canHandoff && leftSession) observer.abort();
             });
-            status = result.status;
+            status = observer.signal.aborted ? 'incomplete' : result.status;
           } catch (error) {
             if (!commandId || signal?.aborted || !this.config.kernelCommandEventsEnabled) throw error;
             status = 'incomplete';
+          } finally {
+            if (unsubscribe) unsubscribe();
           }
           if (this.operationEpoch !== operationEpoch) return;
           if (status === 'incomplete' && commandId && this.config.kernelCommandEventsEnabled) {
             this.setStage('recovering');
-            this.emit({ type: 'activity', phase: '网络异常，尝试重连', status: 'waiting', countEvent: false });
+            this.emit({ type: 'activity', phase: observer.signal.aborted ? '正在同步任务进展' : '网络异常，尝试重连', status: 'waiting', countEvent: false });
             // AG-UI has no session cursor. The admission ID scopes the replay
             // to the original command without resending the user's input.
             this.recordCursor(0);

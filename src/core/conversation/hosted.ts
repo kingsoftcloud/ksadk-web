@@ -470,11 +470,14 @@ export function mergeConversationRunMessages(
   const runIndex = cleanPrevious.findIndex(belongsToRun);
   // Use the submitted input identity. A later queued input is not part of this
   // run, even when it is the most recent optimistic message in the timeline.
-  const inputIndex = optimisticMessageId
-    ? cleanPrevious.findIndex(message => message.id === optimisticMessageId)
-    : runIndex < 0
-      ? cleanPrevious.findLastIndex(message => message.role === 'user' && message.eventType === 'optimistic_user_message')
-      : cleanPrevious.findIndex(message => message.role === 'user' && belongsToRun(message));
+  let inputIndex = optimisticMessageId ? cleanPrevious.findIndex(message => message.id === optimisticMessageId) : -1;
+  if (inputIndex < 0) {
+    inputIndex = runIndex >= 0
+      ? cleanPrevious.findIndex(message => message.role === 'user' && belongsToRun(message))
+      : !optimisticMessageId
+        ? cleanPrevious.findLastIndex(message => message.role === 'user' && message.eventType === 'optimistic_user_message')
+        : -1;
+  }
   const input = cleanPrevious[inputIndex];
   const retained = cleanPrevious.filter((message, index) => index !== inputIndex && !belongsToRun(message));
   const positions = [inputIndex, runIndex].filter(index => index >= 0);
