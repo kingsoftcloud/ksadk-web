@@ -252,6 +252,74 @@ function withHistoryBlocks(message: Message): Message {
   };
 }
 
+type HistoryReplayOperation = {
+  itemId: string;
+  scope: string;
+  seq: number;
+  eventId: string;
+  toolCall?: boolean;
+  text?: string;
+  rewritesText?: boolean;
+};
+
+/** Keep the canonical message and tool identities, but give append-only
+ * text on either side of a visible tool its own position in the transcript. */
+function interleaveHistoricalText(messages: Message[], operations: HistoryReplayOperation[]): Message[] {
+  const visibleTools = new Set(messages.filter(row => row.tools && row.itemId).map(row => row.itemId));
+  if (!visibleTools.size) return messages;
+
+  type Segment = { afterTool?: number; seq: number; eventId: string; chunks: string[] };
+  const segmentsByItem = new Map<string, Segment[]>();
+  const rewritten = new Set<string>();
+  const firstByItem = new Map<string, number>();
+  const latestToolByScope = new Map<string, number>();
+  for (const { itemId, scope, seq, eventId, toolCall, text, rewritesText } of operations) {
+    if (!firstByItem.has(itemId)) {
+      firstByItem.set(itemId, seq);
+      if (toolCall && visibleTools.has(itemId)) latestToolByScope.set(scope, seq);
+    }
+    if (rewritesText) rewritten.add(itemId);
+    if (!text) continue;
+    const segments = segmentsByItem.get(itemId) || [];
+    const afterTool = latestToolByScope.get(scope);
+    const previous = segments.at(-1);
+    if (previous && previous.afterTool === afterTool) previous.chunks.push(text);
+    else segments.push({ afterTool, seq, eventId, chunks: [text] });
+    segmentsByItem.set(itemId, segments);
+  }
+
+  const fragments = new Map<string, Message[]>();
+  for (const row of messages) {
+    const block = row.blocks?.length === 1 ? row.blocks[0] : undefined;
+    if (!row.itemId || row.status !== 'completed' || block?.type !== 'text'
+      || rewritten.has(row.itemId)) continue;
+    const segments = segmentsByItem.get(row.itemId);
+    const firstSeq = firstByItem.get(row.itemId);
+    if (!segments || firstSeq === undefined) continue;
+    if (segments.length === 1 && (segments[0].afterTool ?? -1) < firstSeq) continue;
+    const contents = segments.map(segment => segment.chunks.join(''));
+    // A missing delta or an authoritative snapshot that revises earlier text
+    // leaves the exact boundaries unknown. Keep the complete canonical body.
+    if (contents.join('') !== row.content) continue;
+    fragments.set(row.id, segments.map(({ seq, eventId }, index) => {
+      const last = index === segments.length - 1;
+      const suffix = last ? '' : `:history-text:${seq}`;
+      return { ...row, id: row.id + suffix, content: contents[index],
+        eventId: last ? row.eventId : eventId,
+        historyOrder: { ...row.historyOrder, seq },
+        blocks: [{ ...block, id: block.id + suffix, content: contents[index] }] };
+    }));
+  }
+
+  if (!fragments.size) return messages;
+  return orderTranscript(messages.flatMap(row => {
+    const split = fragments.get(row.id);
+    if (split) return split;
+    const seq = row.itemId ? firstByItem.get(row.itemId) : undefined;
+    return seq === undefined ? [row] : [{ ...row, historyOrder: { ...row.historyOrder, seq } }];
+  }));
+}
+
 function enrichCanonicalRun(
   canonical: Message[],
   fallback: Message[],
@@ -538,11 +606,26 @@ export function rebuildPersistedSessionHistory(
     // Interaction/v1 records on this page from being hydrated.
     try {
       const ingress = new RuntimeConversationIngress(sessionId, undefined, profile);
-      frames.forEach(frame => ingress.apply(frame));
+      const operations: HistoryReplayOperation[] = [];
+      const mayInterleave = frames.some(frame => frame.item_kind === 'tool_call')
+        && frames.some(frame => frame.event_type === 'run.completed' && !frame.parent_scope_id);
+      for (const frame of frames) {
+        const item = ingress.apply(frame);
+        if (!item || !mayInterleave) continue;
+        const assistantText = item.kind === 'assistant_text' && item.visibility === 'public';
+        const writesText = assistantText && item.operation === 'append' && typeof item.payload.text === 'string';
+        operations.push({
+          itemId: item.itemId, scope: String(frame.scope_id), seq: Number(frame.seq), eventId: String(frame.event_id),
+          toolCall: item.payload.sourceKind === 'tool_call',
+          text: writesText ? String(item.payload.text) : undefined,
+          rewritesText: assistantText && (frame.event_type === 'item.snapshot_replaced'
+            || (frame.event_type === 'item.updated' && item.operation !== 'append')),
+        });
+      }
       const state = ingress.snapshot();
       const presentation = projectConversationItems(state, { profile });
       const timestamp = eventTimestamp(frames[0].timestamp);
-      replayedRuns.set(runId, projectConversationStreamForHostedUi({
+      const messages = projectConversationStreamForHostedUi({
         state, presentation, runId,
         cursor: Math.max(...frames.map(frame => Number(frame.seq || 0))),
       }).messages.map((message, index) => {
@@ -550,7 +633,9 @@ export function rebuildPersistedSessionHistory(
           && (!message.scopeId || frame.scope_id === message.scopeId)) || frames[0];
         return { ...message, invocationId: runId, timestamp: timestamp + index,
           historyOrder: { seq: Number(first.seq), index } };
-      }));
+      });
+      replayedRuns.set(runId, presentation.terminalStatus === 'completed'
+        ? interleaveHistoricalText(messages, operations) : messages);
     } catch (error) {
       failedStrictRuns.add(runId);
       console.warn(`[SessionHistory] strict replay skipped for run ${runId}:`, error instanceof Error ? error.message : 'invalid runtime history');
