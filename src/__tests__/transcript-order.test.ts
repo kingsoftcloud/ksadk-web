@@ -131,6 +131,40 @@ describe('history/live merge', () => {
     expect(ids(merged)).toEqual(['q1', 'a1', 'q2', 'a2']);
     expect(merged.at(-1)?.content).toBe('new streamed answer');
   });
+  it('keeps a sequenced user input above live output when warm history resolves', () => {
+    const history = mapBackendMessages([
+      { ...row('input', 10, 'run', 'user'), StartSeqId: 6 },
+      { ...row('finished', 18, 'run'), StartSeqId: 6 },
+    ]) as Message[];
+    const [input] = history;
+    const local = { ...input, id: 'local', eventType: 'optimistic_user_message', historyOrder: undefined };
+    const partial: Message = { id: 'live', role: 'model', content: 'first chunk', timestamp: 1, invocationId: 'run' };
+    const updated = { ...partial, content: 'first chunk and next chunk' };
+
+    const restored = mergeHistoryWithLive([input], [local, partial], [local, updated]);
+    expect(ids(restored)).toEqual(['input', 'live']);
+    expect(restored[1]).toEqual(updated);
+    expect(ids(mergeHistoryWithLive(history, restored, restored))).toEqual(['input', 'finished']);
+  });
+
+  it('preserves the order of live output around sequenced cards in the same run', () => {
+    const history = mapBackendMessages([
+      { ...row('previous', 3, 'previous-run'), StartSeqId: 1 },
+      { ...row('input', 10, 'run', 'user'), StartSeqId: 6 },
+      { ...row('form', 12, 'run', 'a2ui'), StartSeqId: 6 },
+      { ...row('next-input', 20, 'next-run', 'user'), StartSeqId: 19 },
+    ]) as Message[];
+    const [previous, input, form, nextInput] = history;
+    const beforeForm: Message = { id: 'before-form', role: 'model', content: 'before', timestamp: 1, invocationId: 'run' };
+    const afterForm = { ...beforeForm, id: 'after-form', content: 'after' };
+    const cached = [previous, input, beforeForm, form, afterForm, nextInput];
+    const current = cached.map(message => message.id === afterForm.id
+      ? { ...message, content: 'still streaming after the form' } : message);
+
+    const restored = mergeHistoryWithLive(history, cached, current);
+    expect(ids(restored)).toEqual(ids(current));
+  });
+
   it('keeps live data newer than a fixed snapshot even when present before requesting a page', () => {
     const live = [...rounds(), { id: 'q3', role: 'user' as const, content: 'next', timestamp: 1, invocationId: 'r3' },
       { id: 'a3', role: 'model' as const, content: 'stream', timestamp: 0, invocationId: 'r3' }];
