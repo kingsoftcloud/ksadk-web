@@ -7,6 +7,7 @@
 - Keep user messages, assistant text and tool calls in their original order through pagination, session switches and refreshes. Failed tool results remain attached to the corresponding call.
 - Resume streaming text after a connection loss or refresh and keep completed replies available to copy.
 - Respect gateway retry delays when opening a chat or reading older history. Internal compaction checkpoints stay out of the conversation timeline.
+- Open Teams workspaces when the group policy includes a token budget.
 
 ## 0.3.20 - 2026-11-27
 

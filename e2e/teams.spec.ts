@@ -8,8 +8,8 @@ test('chat first, explicit details and graph, draft and focus survive the round 
   await page.getByRole('textbox', { name: '给团队的消息' }).fill('草稿保持到返回聊天');
   const progress = page.getByRole('button', { name: /查看协作：/ });
   await progress.click();
-  await expect(page.getByRole('complementary', { name: '本轮协作' })).toBeVisible();
-  await page.getByRole('button', { name: /展开执行视图/ }).click();
+  await expect(page.getByRole('complementary', { name: '任务详情' })).toBeVisible();
+  await page.getByRole('button', { name: /查看执行详情/ }).click();
   await expect(page.locator('.team-graph-node')).toHaveCount(3);
   await page.locator('.team-graph-node').filter({ hasText: '验证实现边界' }).click();
   await expect(page.getByRole('heading', { name: '验证实现边界', exact: true })).toBeVisible();
@@ -27,7 +27,8 @@ test('directed and note intents are explicit, without a member send shortcut', a
   await expect(page.getByRole('textbox', { name: '给团队的消息' })).toHaveValue('');
   const directed = await page.evaluate(() => (window as any).teamFixtureRecords.messages[0]);
   expect(directed.intent).toBe('directed'); expect(directed.mentions).toEqual(['engineer']);
-  await page.getByRole('checkbox', { name: '仅留言' }).check();
+  await page.getByLabel('更多消息选项').click();
+  await page.getByRole('checkbox', { name: /仅留言/ }).check();
   await page.getByRole('textbox', { name: '给团队的消息' }).fill('这条只作记录');
   await page.getByRole('button', { name: '发送', exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as any).teamFixtureRecords.messages.length)).toBe(2);
@@ -49,11 +50,10 @@ test('create dialog requires a selected capable Leader and restores focus', asyn
   await page.goto('/e2e/fixtures/teams.html');
   const trigger = page.getByRole('button', { name: '创建测试团队' });
   await trigger.click();
-  const dialog = page.getByRole('dialog', { name: '创建团队' });
+  const dialog = page.getByRole('dialog', { name: '组建团队' });
   await dialog.getByRole('checkbox', { name: /工程师/ }).check();
-  await dialog.getByLabel('群组名称').fill('评审团队');
-  await dialog.getByRole('button', { name: '创建团队', exact: true }).click();
-  await expect(dialog.getByRole('alert')).toBeVisible();
+  await dialog.getByLabel('团队名称').fill('评审团队');
+  await expect(dialog.getByRole('button', { name: '创建团队', exact: true })).toBeDisabled();
   await dialog.getByRole('checkbox', { name: /协调助手/ }).check();
   await dialog.getByRole('button', { name: '创建团队', exact: true }).click();
   await expect(dialog).not.toBeVisible();

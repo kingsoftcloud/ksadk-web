@@ -42,6 +42,21 @@ function transport(overrides: Partial<CloudWorkspaceTransport> = {}): CloudWorks
 }
 
 describe('Strict partial workspace contracts', () => {
+  it('reads workspaces with either generation of the group token budget', () => {
+    const data = snapshot();
+    const policy = data.group.policy;
+    expect(decodeTeamWorkspaceSnapshot(data).group.policy).toEqual(policy);
+    const withLimit = (maxTokens: unknown) => ({
+      ...data, group: { ...data.group, policy: { ...policy, maxTokens } },
+    });
+    for (const limit of [1, 100_000, 10_000_000]) {
+      expect(decodeTeamWorkspaceSnapshot(withLimit(limit)).group.policy).toEqual({ ...policy, maxTokens: limit });
+    }
+    for (const limit of [0, 1.5, 10_000_001, '100000', null]) {
+      expect(() => decodeTeamWorkspaceSnapshot(withLimit(limit))).toThrow();
+    }
+  });
+
   it('accepts dependencies outside the loaded task page and keeps local full snapshots incompatible', () => {
     expect(snapshot().taskSummaries[0].dependencies).toEqual(['not-loaded-task']);
     expect(() => decodeTeamWorkspaceSnapshot(teamSnapshot())).toThrow();
