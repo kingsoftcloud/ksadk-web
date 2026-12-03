@@ -14,6 +14,39 @@ export function preserveRecoveredUserInput(history: Message[], input?: Message):
   return [...history.slice(0, firstOwned), input, ...history.slice(firstOwned)];
 }
 
+export function localSubmittedTurns(messages: Message[]): Message[] {
+  const runs = new Set(messages.filter(isPendingInput).map(runOf).filter(Boolean));
+  return messages.filter(row => runs.has(runOf(row)));
+}
+
+/** Carry visible turns preceding a partial page, including a turn that was
+ * shown only on the local wire. Once a run appears in history it owns its
+ * output; the question may still be on the preceding page. */
+export function restoreEarlierTurns(history: Message[], previous: Message[], boundaryRun?: string): Message[] {
+  if (!previous.length || !boundaryRun) return history;
+  const present = new Set(history.map(runOf).filter(Boolean));
+  present.add(boundaryRun);
+  const boundaryIndex = previous.findIndex(row => present.has(runOf(row)));
+  const earlier = boundaryIndex < 0 ? previous : previous.slice(0, boundaryIndex);
+  const prefix = earlier.filter(row => runOf(row) && !present.has(runOf(row)));
+  const input = previous.find(row => row.role === 'user' && runOf(row) === boundaryRun);
+  return [...prefix, ...preserveRecoveredUserInput(history, input)];
+}
+
+/** A still-open local Responses stream owns its output through navigation.
+ * Preserve its question even after the optimistic id was reconciled. */
+export function restoreResponsesRow(history: Message[], current: Message[], output?: Message): Message[] {
+  const run = output && runOf(output);
+  if (!run || !output) return history;
+  const ownsOutput = (row: Message) => row.role === 'model' && (row.id === output.id || runOf(row) === run);
+  const index = history.findIndex(ownsOutput);
+  const rows = history.filter(row => !ownsOutput(row));
+  const inputIndex = rows.findIndex(row => row.role === 'user' && runOf(row) === run);
+  const insertion = index >= 0 ? index : inputIndex >= 0 ? inputIndex + 1 : rows.length;
+  rows.splice(insertion, 0, output);
+  return preserveRecoveredUserInput(rows, current.find(row => row.role === 'user' && runOf(row) === run));
+}
+
 /** Sort sequenced rows without turning clocks into log positions. Legacy rows
  * lacking a sequence stay attached to their nearest received neighbour. When
  * no sequence is available, the endpoint's existing order is authoritative. */

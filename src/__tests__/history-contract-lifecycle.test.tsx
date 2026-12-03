@@ -31,14 +31,14 @@ function mount(api: Partial<ApiFacade>) {
   return actions;
 }
 
-describe('history continuation and recovery', () => {
-  beforeEach(() => {
-    useBootstrapStore.getState().setAgentId('agent-a');
-    useSessionStore.getState().clearSessionMessageHistory();
-    useSessionStore.getState().setCurrentSessionId('s');
-    useMessageStore.getState().setMessages([]);
-  });
+beforeEach(() => {
+  useBootstrapStore.setState(useBootstrapStore.getInitialState());
+  useSessionStore.getState().clearSessionMessageHistory();
+  useSessionStore.getState().setCurrentSessionId('s');
+  useMessageStore.getState().setMessages([]);
+});
 
+describe('history continuation and recovery', () => {
   it('reassembles repeated legacy text deltas across an opaque page boundary and replaces them with the final snapshot on refresh', async () => {
     const delta = (seq: number, type = 'assistant_stream_delta', text = '哈') => ({
       ItemId: 'e' + seq, SeqId: seq, EventType: type, InvocationId: 'r',
@@ -63,7 +63,10 @@ describe('history continuation and recovery', () => {
     expect(useSessionStore.getState().messageHistory.s.hasMore).toBe(false);
     await actions.loadSession('s');
     expect(useMessageStore.getState().messages.map(row => row.content)).toEqual(['哈哈哈！']);
-    expect(listSessionEvents).not.toHaveBeenCalled();
+    expect(listSessionEvents).toHaveBeenCalledTimes(1);
+    expect(listSessionEvents).toHaveBeenCalledWith('s', expect.objectContaining({
+      beforeSeqId: 3, eventTypes: ['user_message'], limit: 1, snapshotSeqId: 3,
+    }));
   });
 
   it('prefetches through fragments with one pinned cursor chain and commits it once on demand', async () => {
@@ -484,3 +487,87 @@ it('restores two same-name tool results, a resolved legacy approval, and an acce
   }))));
   expect(tools).toContainEqual(expect.objectContaining({ approvalRequestId: 'approval', approvalStatus: 'approved' }));
 });
+
+it('keeps both warm turns when a newer item window cuts through the first reply and then the second', async () => {
+  const item = (seq: number, run: string, type: string, text: string) => ({
+    ItemId: 'e' + seq, SeqId: seq, InvocationId: run, EventType: type,
+    Event: { EventId: 'e' + seq, SeqId: seq, InvocationId: run, SessionId: 's', EventType: type,
+      Content: { parts: [{ text }] } },
+  });
+  const rows = [item(1, 'r1', 'user_message', '再说一次'), item(2, 'r1', 'assistant_message', '第一次'),
+    item(3, 'r2', 'user_message', '再说一次'), item(4, 'r2', 'assistant_stream_delta', '开头'),
+    item(5, 'r2', 'assistant_stream_delta', '中段'), item(6, 'r2', 'assistant_message', '开头中段结尾')];
+  const page = (start: number, end: number, epoch = 'epoch') => ({ HistoryView: 'items-v1',
+    HistoryEpoch: epoch, SnapshotSeqId: end, CursorSource: 'runtime', NextCursor: null, LatestSeqId: end,
+    HasMore: start > 1, NextItemCursor: start > 1 ? 'before-' + start : null, Items: rows.slice(start - 1, end), Messages: [] });
+  const empty = { ...page(1, 0), Items: [] };
+  const read = vi.fn().mockResolvedValueOnce(page(1, 4)).mockResolvedValueOnce(empty)
+    .mockResolvedValueOnce(page(2, 5)).mockResolvedValueOnce(empty).mockResolvedValueOnce(page(5, 6))
+    .mockResolvedValueOnce({ ...page(1, 4), SnapshotSeqId: 6 }).mockResolvedValueOnce(empty)
+    .mockResolvedValueOnce(page(5, 6)).mockResolvedValueOnce(empty).mockResolvedValueOnce(page(5, 6, 'new-epoch'));
+  const actions = mount({ listSessionMessages: read });
+  const transcript = () => useMessageStore.getState().messages.map(row => row.content);
+  await actions.loadSession('s');
+  for (const answer of ['开头中段', '开头中段结尾']) {
+    await actions.loadSession('other');
+    await actions.loadSession('s');
+    expect(transcript()).toEqual(['再说一次', '第一次', '再说一次', answer]);
+  }
+  await actions.loadOlderSessionMessages('s');
+  expect(transcript()).toEqual(['再说一次', '第一次', '再说一次', '开头中段结尾']);
+  await actions.loadSession('other');
+  await actions.loadSession('s');
+  expect(transcript()).toEqual(['再说一次', '第一次', '再说一次', '开头中段结尾']);
+  expect(useSessionStore.getState().messageHistory.s.hasMore).toBe(false);
+  await actions.loadSession('other');
+  await actions.loadSession('s');
+  expect(transcript()).toEqual(['开头中段结尾']);
+});
+
+it('keeps a locally completed turn when the very first read after sending begins inside the following run', async () => {
+  const page = { HistoryView: 'items-v1', CursorSource: 'runtime', HistoryEpoch: 'e', NextCursor: null, Messages: [] };
+  const empty = { ...page, SnapshotSeqId: 0, LatestSeqId: 0, HasMore: false, NextItemCursor: null, Items: [] };
+  const event = { SessionId: 's', SeqId: 108, InvocationId: 'b', EventId: 'b-final', EventType: 'assistant_message',
+    Content: { parts: [{ text: '第二轮回复' }] } };
+  const tail = { ...page, SnapshotSeqId: 108, LatestSeqId: 108, HasMore: true, NextItemCursor: 'before-108',
+    Items: [{ SeqId: 108, InvocationId: 'b', EventType: event.EventType, ItemId: event.EventId, Event: event }] };
+  const read = vi.fn().mockResolvedValueOnce(empty).mockResolvedValueOnce(empty).mockResolvedValueOnce(tail);
+  const actions = mount({ listSessionMessages: read, listSessionEvents: vi.fn().mockResolvedValue({ Events: [] }) });
+  await actions.loadSession('s');
+  useMessageStore.getState().setMessages([
+    { id: 'local-a', role: 'user', content: '继续', invocationId: 'a', eventType: 'optimistic_user_message' },
+    { id: 'wire-a', role: 'model', content: '第一轮回复', invocationId: 'a' },
+    { id: 'local-b', role: 'user', content: '继续', invocationId: 'b', eventType: 'optimistic_user_message' },
+    { id: 'wire-b', role: 'model', content: '第', invocationId: 'b' },
+  ].map(row => ({ ...row, timestamp: 1 })) as import('../components/chat/types.js').Message[]);
+  await actions.loadSession('other');
+  await actions.loadSession('s');
+  expect(useMessageStore.getState().messages.map(row => row.content)).toEqual(['继续', '第一轮回复', '继续', '第二轮回复']);
+});
+
+it.each(['different epoch', 'different snapshot', 'different run', 'different session', 'late navigation'])(
+  'ignores an unrelated boundary question on %s', async mismatch => {
+    const event = { SeqId: 108, SessionId: 's', EventId: 'answer', InvocationId: 'turn',
+      EventType: 'assistant_message', Content: { parts: [{ text: 'answer' }] } };
+    const scope = { HistoryEpoch: 'epoch', SnapshotSeqId: 108, CursorSource: 'runtime' };
+    const tail = { ...scope, HistoryView: 'items-v1', LatestSeqId: 108, Messages: [], NextCursor: null,
+      Items: [{ ItemId: event.EventId, InvocationId: event.InvocationId, SeqId: event.SeqId, EventType: event.EventType, Event: event }],
+      HasMore: true, NextItemCursor: 'older' };
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const lookup = vi.fn(async () => {
+      await gate;
+      return { ...scope, HistoryEpoch: mismatch === 'different epoch' ? 'other' : scope.HistoryEpoch,
+        SnapshotSeqId: mismatch === 'different snapshot' ? 107 : 108, Events: [{ ...event, EventType: 'user_message',
+          SeqId: 2, EventId: 'question', Content: { parts: [{ text: 'unrelated question' }] },
+          InvocationId: mismatch === 'different run' ? 'other' : 'turn', SessionId: mismatch === 'different session' ? 'other' : 's' }] };
+    });
+    const actions = mount({ listSessionMessages: vi.fn().mockResolvedValueOnce(tail)
+      .mockResolvedValueOnce({ ...tail, Items: [], NextItemCursor: null, HasMore: false }), listSessionEvents: lookup });
+    await actions.loadSession('s');
+    expect(lookup).toHaveBeenCalledTimes(1);
+    if (mismatch === 'late navigation') await actions.loadSession('other');
+    release();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(useMessageStore.getState().messages.filter(row => row.role === 'user')).toHaveLength(0);
+  });

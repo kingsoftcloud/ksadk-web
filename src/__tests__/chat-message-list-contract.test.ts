@@ -236,7 +236,10 @@ describe('chat message list contracts', () => {
     const listSessionEventsCalls = lifecycleSource
       .split('\n')
       .filter((line) => line.includes('api.listSessionEvents(sessionId'));
-    expect(listSessionEventsCalls).toHaveLength(2);
+    // A third, filtered read restores the question when a raw item page
+    // starts mid-reply; the older-page cursor still owns all transcript data.
+    expect(listSessionEventsCalls).toHaveLength(3);
+    expect(listSessionEventsCalls.filter(line => line.includes("eventTypes: ['user_message']"))).toHaveLength(1);
     expect(lifecycleSource).not.toContain('loadCompleteSessionEventHistory(');
     expect(lifecycleSource).toContain('offset: cachedEvents.loadedCount');
     expect(lifecycleSource).toContain('loadedEventCount < totalEventCount');
@@ -288,7 +291,7 @@ describe('chat message list contracts', () => {
     expect(lifecycleSource).toContain('const isCurrentSubscription = () =>');
     expect(lifecycleSource).toContain('runSubscriptionAbortRef.current === controller');
     expect(lifecycleSource).toContain('const ownedCurrentSubscription =');
-    expect(lifecycleSource).toContain('if (ownedCurrentSubscription && currentSessionIdRef.current === options.sessionId)');
+    expect(lifecycleSource).toMatch(/if \(ownedCurrentSubscription && currentSessionIdRef\.current === options\.sessionId\s+&& responsesStreamRef/);
     expect(lifecycleSource).not.toContain('let mergedEvents: SessionEventRecord[]');
   });
 

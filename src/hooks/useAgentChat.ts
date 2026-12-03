@@ -102,6 +102,7 @@ export function useAgentChat(options: AgentChatOptions = {}) {
     attachments: File[];
     executionMode?: RuntimeExecutionMode;
   }>>([]);
+  const responsesStreamRef = useRef<ReturnType<typeof useRunAgent>['getActiveResponsesStream'] | null>(null);
   const disconnectRunRef = useRef<(() => void) | null>(null);
 
   const {
@@ -130,6 +131,7 @@ export function useAgentChat(options: AgentChatOptions = {}) {
     api,
     resetCompaction: () => {},
     disconnectRun: () => disconnectRunRef.current?.(),
+    responsesStreamRef,
     restoreSession: options.restoreSession,
   });
 
@@ -145,6 +147,7 @@ export function useAgentChat(options: AgentChatOptions = {}) {
 
   const {
     submitDraft,
+    getActiveResponsesStream,
     isOutboxRequestActive,
     stopGeneration,
     disconnectRun,
@@ -185,8 +188,9 @@ export function useAgentChat(options: AgentChatOptions = {}) {
   });
 
   useEffect(() => {
+    responsesStreamRef.current = getActiveResponsesStream;
     disconnectRunRef.current = disconnectRun;
-  }, [disconnectRun]);
+  }, [disconnectRun, getActiveResponsesStream]);
 
   const stop = useCallback(() => {
     const sessionId = currentSessionIdRef.current;

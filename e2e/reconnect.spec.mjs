@@ -755,3 +755,125 @@ test('renders a recovered numbered skill table as GFM instead of raw pipe text',
   await expect(page.getByText('| # | 技能名称 | 说明 | 版本 |', { exact: true })).toHaveCount(0);
   await expect(page.getByText('当前 Skill Space 下共有', { exact: false })).toHaveCSS('font-size', '14px');
 });
+
+test('Responses keeps both question bubbles and one avatar per turn when the head moves during navigation', async ({ page }) => {
+  const first = '检查东区发布窗口';
+  const second = '请补充西区的回滚步骤';
+  const fragments = ['先保存快照。', '切换到备用节点。', '最后复核读写。'];
+  let run, start = 0, complete = false, restores = 0, reads = 0;
+  await installReconnectFixture(page, { completedSession: true });
+  await page.exposeFunction('admitResponse', id => { run = id; });
+  await page.addInitScript(({ fragments }) => {
+    const fetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      if (!new URL(request.url).pathname.endsWith('/RunAgent')) return fetch(input, init);
+      await window.admitResponse((await request.json()).InvocationId);
+      return new Response(new ReadableStream({ start(controller) {
+        const send = (type, data) => controller.enqueue(new TextEncoder().encode(
+          'event: ' + type + '\ndata: ' + JSON.stringify({ type, ...data }) + '\n\n'));
+        window.appendResponse = i => send('response.output_text.delta', { delta: fragments[i] });
+        window.finishResponse = () => {
+          send('response.output_text.done', { text: fragments.join('') });
+          send('response.completed', { response: { status: 'completed' } });
+          controller.close();
+        };
+        window.appendResponse(0);
+      } }), { headers: { 'content-type': 'text/event-stream' } });
+    };
+  }, { fragments });
+  const event = (seq, invocation, type, text) => ({ SeqId: seq, EventId: 'e' + seq, SessionId: SESSION_ID,
+    InvocationId: invocation, EventType: type, Content: type === 'run_status' ? { status: 'in_progress' } : { parts: [{ text }] } });
+  await page.route('**/ListSessionMessages', async route => {
+    if (route.request().postDataJSON().SessionId !== SESSION_ID) return route.fallback();
+    const records = [event(1, 'first', 'user_message', first), event(2, 'first', 'assistant_message', '东区窗口已确认。')];
+    if (run) records.push(event(3, run, 'user_message', second), event(4, run, 'run_status'));
+    if (complete) records.push(event(106, run, 'assistant_message', fragments.join('')));
+    const items = records.slice(start).map(Event => ({ ItemId: Event.EventId, InvocationId: Event.InvocationId,
+      SeqId: Event.SeqId, EventType: Event.EventType, Event }));
+    reads++;
+    await route.fulfill({ json: envelope({ HistoryView: 'items-v1', CursorSource: 'runtime', HistoryEpoch: 'switch',
+      SnapshotSeqId: records.at(-1).SeqId, LatestSeqId: records.at(-1).SeqId, HasMore: start > 0,
+      NextItemCursor: start ? 'before-' + items[0].SeqId : null, NextCursor: null, Messages: [], Items: items }) });
+  });
+  await page.route('**/ListSessionEvents', async route => {
+    const body = route.request().postDataJSON();
+    if (!body.EventTypes) return route.fallback();
+    await route.fulfill({ json: envelope({ Events: [event(3, run, 'user_message', second)], CursorSource: 'runtime',
+      HistoryEpoch: 'switch', SnapshotSeqId: body.SnapshotSeqId }) });
+  });
+  await page.route('**/GetSession', async route => {
+    if (!run || complete || route.request().postDataJSON().SessionId !== SESSION_ID) return route.fallback();
+    await route.fulfill({ json: envelope({ Session: { SessionId: SESSION_ID, ActiveInvocationId: run, ActiveRunStatus: 'in_progress' } }) });
+  });
+  await page.route('**/SubscribeRunEvents?**', async route => { restores++; await route.abort(); });
+  const turns = page.locator('[data-history-role="user"] [data-slot="user-message"]');
+  const avatars = page.locator('[data-slot="assistant-message"] .lucide-bot');
+  await page.goto('/');
+  await expect(turns).toHaveText([first]);
+  await page.getByRole('textbox', { name: '发送消息…' }).fill(second);
+  await page.getByRole('button', { name: '发送消息', exact: true }).click();
+  await expect(page.getByText(fragments[0], { exact: true })).toBeVisible();
+  for (let i = 1; i <= 2; i++) {
+    await page.getByText('另一个会话', { exact: true }).click();
+    await expect(page.getByText('另一个会话的历史回复。')).toBeVisible();
+    await page.evaluate(index => window.appendResponse(index), i);
+    start = i;
+    const before = reads;
+    await page.getByText('正在生成的会话', { exact: true }).click();
+    await expect.poll(() => reads).toBeGreaterThan(before);
+    await expect(turns).toHaveText([first, second]);
+    await expect(page.getByText(fragments.slice(0, i + 1).join(''), { exact: true })).toBeVisible();
+    await expect(avatars).toHaveCount(2);
+  }
+  complete = true;
+  await page.evaluate(() => window.finishResponse());
+  await expect(page.getByTestId('run-progress-indicator')).toHaveCount(0);
+  start = 4;
+  await page.reload();
+  await expect(turns).toHaveText([second]);
+  await expect(page.getByText(fragments.join(''), { exact: true })).toBeVisible();
+  await expect(avatars).toHaveCount(1);
+  expect(restores).toBe(0);
+});
+
+test('a question recovered on cold load does not retain a second copy of the reply when older items arrive', async ({ page }) => {
+  const question = '复核回滚结果';
+  const answer = '备用节点读写均正常。';
+  const event = (seq, eventType, text, extra = {}) => ({ EventId: 'e-' + seq, SeqId: seq, SessionId: SESSION_ID,
+    InvocationId: INVOCATION_ID, EventType: eventType, Content: { parts: [{ text }] }, ...extra });
+  const frame = (seq, type, text) => event(seq, type, '', { Content: { runtime_event: {
+    schema_version: 2, seq, event_type: type, event_id: 'f' + seq, timestamp: 1788180974 + seq,
+    run_id: INVOCATION_ID, scope_id: 'root', source: { framework: 'langgraph', metadata: {} },
+    ...(type.startsWith('run.') ? { status: type === 'run.started' ? 'running' : 'completed' }
+      : { item_kind: 'message', item_id: 'check', ...(type === 'item.started' ? { phase: 'final_answer' }
+        : { snapshot: { parts: [{ content_type: 'text', part_id: 'text', text }] } }) }),
+  } } });
+  const input = event(3, 'user_message', question);
+  const older = [event(1, 'user_message', '先查东区', { InvocationId: 'old' }),
+    event(2, 'assistant_message', '东区正常。', { InvocationId: 'old' }), input,
+    frame(4, 'run.started'), frame(5, 'item.started')];
+  const latest = [frame(105, 'item.completed', answer), frame(106, 'run.completed')];
+  await installReconnectFixture(page, { completedSession: true });
+  await page.route('**/ListSessionMessages', async route => {
+    const more = !route.request().postDataJSON().ItemCursor;
+    const Items = (more ? latest : older).map(Event => ({ ItemId: Event.EventId, SeqId: Event.SeqId,
+      InvocationId: Event.InvocationId, EventType: Event.EventType, Event }));
+    await route.fulfill({ json: envelope({ Items, Messages: [], HistoryView: 'items-v1', HistoryEpoch: 'scope',
+      SnapshotSeqId: 106, LatestSeqId: 106, CursorSource: 'runtime', HasMore: more, NextItemCursor: more ? 'before105' : null }) });
+  });
+  await page.route('**/ListSessionEvents', route => route.fulfill({ json: envelope({
+    Events: [input], CursorSource: 'runtime', HistoryEpoch: 'scope', SnapshotSeqId: 106 }) }));
+  await page.goto('/');
+  const questions = page.locator('[data-slot="user-message"]');
+  const models = page.locator('[data-history-role="model"]');
+  await expect(questions).toHaveText([question]);
+  await expect(models).toHaveCount(1);
+  await expect(models).toHaveAttribute('data-message-id', /^runtime:/);
+  await page.getByTestId('history-load-older').click();
+  await expect(questions).toHaveText(['先查东区', question]);
+  await expect(models.filter({ hasText: answer })).toHaveCount(1);
+  await expect(models.filter({ hasText: answer })).toHaveAttribute('data-message-id', /^conversation:/);
+  await expect(models).toHaveCount(2);
+  await expect(models.locator('.lucide-bot')).toHaveCount(2);
+});

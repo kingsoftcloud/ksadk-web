@@ -47,6 +47,8 @@ import type {
   ConversationSurfaceBootstrap,
 } from '../conversation/types.js';
 
+export type ActiveResponsesStream = { runId: string; messageId: string; message?: import('../../components/chat/types.js').Message };
+
 type StreamConsumeResult = { terminalStatus?: string; awaitingInput?: boolean; outcomeUnknown?: boolean };
 
 const TERMINAL_RUN_STATUSES = new Set(['completed', 'failed', 'error', 'cancelled', 'canceled', 'aborted', 'interrupted', 'resume_failed']);
@@ -178,6 +180,8 @@ export class RunEngineImpl implements RunEngine {
     this.api = api;
     this.projection = projection;
   }
+
+  activeResponsesStream?: ActiveResponsesStream;
 
   get activeInvocationId(): string { return this.invocationId; }
 
@@ -606,7 +610,13 @@ export class RunEngineImpl implements RunEngine {
             requestedProfile,
           );
         } else {
-          streamResult = await this.consumeStream(peeked.stream, protocol, protocolState, assistantMessageId, invocationId);
+          const wire = apiFormat === 'responses' ? { runId: invocationId, messageId: assistantMessageId } : undefined;
+          this.activeResponsesStream = wire;
+          try {
+            streamResult = await this.consumeStream(peeked.stream, protocol, protocolState, assistantMessageId, invocationId);
+          } finally {
+            if (this.activeResponsesStream === wire) this.activeResponsesStream = undefined;
+          }
         }
         if (this.operationEpoch !== operationEpoch) return;
 
