@@ -1,4 +1,6 @@
 import type { Message } from '../components/chat/types.js';
+import { mergeConversationRunMessages } from '../core/conversation/hosted.js';
+import type { ActiveResponsesStream } from '../core/run/engine.js';
 import { coalesceA2uiActivities } from '../core/a2ui/transcript.js';
 import { coalesceHistoryToolCalls } from './history-tool-facts.js';
 
@@ -45,6 +47,13 @@ export function restoreResponsesRow(history: Message[], current: Message[], outp
   const insertion = index >= 0 ? index : inputIndex >= 0 ? inputIndex + 1 : rows.length;
   rows.splice(insertion, 0, output);
   return preserveRecoveredUserInput(rows, current.find(row => row.role === 'user' && runOf(row) === run));
+}
+
+/** Both live transports belong to the original submitted turn across navigation. */
+export function restoreResponsesTranscript(history: Message[], current: Message[], stream?: ActiveResponsesStream): Message[] {
+  if (!stream?.replay) return restoreResponsesRow(history, current, stream?.message);
+  const rows = mergeConversationRunMessages(history, stream.replay);
+  return preserveRecoveredUserInput(rows, current.find(row => row.role === 'user' && runOf(row) === stream.runId));
 }
 
 /** Sort sequenced rows without turning clocks into log positions. Legacy rows

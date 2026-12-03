@@ -652,7 +652,7 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
         useStreamingStore.getState().updateActivity({ sessionId: streamSessionId, visible: !sessionIsOffscreen });
       }
       const invocationId = String(event.event.InvocationId || '').trim();
-      if (!sessionIsOffscreen && streamSessionId && invocationId) {
+      if (!event.transcriptOwned && !sessionIsOffscreen && streamSessionId && invocationId) {
         const runKey = `${streamSessionId}:${invocationId}`;
         const recoveredEvents = mergeSessionEventRecords(
           recoveredEventsByRun.get(runKey) || [],
@@ -672,9 +672,9 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
             ? prev
             : mergeRecoveredRunMessages(prev, recoveredEvents, invocationId);
         });
-        if (eventHasTerminalRunStatus(event.event)) {
-          recoveredEventsByRun.delete(runKey);
-        }
+      }
+      if (streamSessionId && invocationId && eventHasTerminalRunStatus(event.event)) {
+        recoveredEventsByRun.delete(`${streamSessionId}:${invocationId}`);
       }
       if (event.event.EventType === 'run_checkpoint' && streamSessionId) {
         useCheckpointStore.getState().upsertSessionCheckpoint(streamSessionId, event.event);
@@ -714,6 +714,16 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
       const projected = projectConversationStreamForHostedUi(event.result);
       for (const interaction of projected.interactions) {
         sharedInteractionStore.upsert(interaction);
+      }
+      if (wire?.runId === event.result.runId) {
+        // A replay starts before the outage. Keep the visible wire prefix until
+        // the replay reaches it, including while the owner is in the background.
+        const prefix = wire.message?.content || '';
+        if (!wire.replay && prefix) {
+          const text = projected.messages.filter(row => row.role === 'model').map(row => row.content).join('');
+          if (text.length < prefix.length && prefix.startsWith(text)) break;
+        }
+        if (projected.messages.length) wire.replay = event.result;
       }
       if (sessionIsOffscreen) break;
       ms.patchMessages((previous) => mergeConversationRunMessages(

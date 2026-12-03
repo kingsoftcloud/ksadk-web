@@ -877,3 +877,194 @@ test('a question recovered on cold load does not retain a second copy of the rep
   await expect(models).toHaveCount(2);
   await expect(models.locator('.lucide-bot')).toHaveCount(2);
 });
+
+test('Responses resumes visible RuntimeEvent text before completion without resubmitting the question', async ({ page, context }) => {
+  const question = '请检查备份和恢复点。';
+  const prefixParts = ['备份快照已保存，', '正在核对恢复点。'];
+  const prefix = prefixParts.join('');
+  const updates = ['恢复点与清单一致。', '备用节点读写正常。', '可以开始演练。', '演练后再核对告警。'];
+  const answer = prefix + updates.join('');
+  const admissions = [];
+  const subscriptions = [];
+  const records = [];
+  let completed = false;
+  await installReconnectFixture(page, { completedSession: true });
+  await page.exposeFunction('admitInterruptedResponse', body => admissions.push(body));
+  await page.exposeFunction('subscribeInterruptedResponse', query => {
+    subscriptions.push(query);
+    return records.filter(record => record.SeqId > Number(query.AfterSeqId || 0));
+  });
+
+  await page.addInitScript(({ prefix }) => {
+    const fetch = window.fetch.bind(window);
+    const encoder = new TextEncoder();
+    const subscribers = new Set();
+    const streamResponse = body => new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+    const frame = (name, value) => encoder.encode(`event: ${name}\ndata: ${JSON.stringify(value)}\n\n`);
+    window.publishRecoveredResponse = record => {
+      for (const subscriber of subscribers) subscriber(record);
+    };
+    window.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/RunAgent')) {
+        const body = await request.json();
+        await window.admitInterruptedResponse(body);
+        return streamResponse(new ReadableStream({ start(controller) {
+          const response = { id: 'responses-stream', status: 'in_progress' };
+          controller.enqueue(frame('response.created', { type: 'response.created', response }));
+          controller.enqueue(frame('response.in_progress', { type: 'response.in_progress', response }));
+          controller.enqueue(frame('response.output_item.added', {
+            type: 'response.output_item.added', output_index: 0,
+            item: { id: 'responses-output', type: 'message', role: 'assistant', content: [] },
+          }));
+          controller.enqueue(frame('response.content_part.added', {
+            type: 'response.content_part.added', item_id: 'responses-output', output_index: 0, content_index: 0,
+            part: { type: 'output_text', text: '' },
+          }));
+          controller.enqueue(frame('response.output_text.delta', {
+            type: 'response.output_text.delta', item_id: 'responses-output', output_index: 0, content_index: 0, delta: prefix,
+          }));
+          window.breakInterruptedResponse = () => controller.error(new TypeError('Network connection was lost'));
+        } }));
+      }
+      if (url.pathname.endsWith('/SubscribeRunEvents')) {
+        const query = Object.fromEntries(url.searchParams.entries());
+        const replay = await window.subscribeInterruptedResponse(query);
+        let cursor = Number(query.AfterSeqId || 0);
+        let subscriber;
+        return streamResponse(new ReadableStream({
+          start(controller) {
+            subscriber = record => {
+              if (record.SeqId <= cursor) return;
+              cursor = record.SeqId;
+              controller.enqueue(frame('conversation.event', record));
+              if (record.EventType === 'run.completed') {
+                subscribers.delete(subscriber);
+                controller.close();
+              }
+            };
+            request.signal.addEventListener('abort', () => {
+              if (subscribers.delete(subscriber)) controller.error(new DOMException('Detached', 'AbortError'));
+            }, { once: true });
+            subscribers.add(subscriber);
+            replay.forEach(subscriber);
+          },
+          cancel() { subscribers.delete(subscriber); },
+        }));
+      }
+      return fetch(input, init);
+    };
+  }, { prefix });
+
+  const runtimeRecord = (seqId, eventType, runtimeFields = {}) => {
+    const { InvocationId: run } = admissions[0];
+    const event = canonicalRuntimeRecord({
+      seqId, eventType, itemId: 'runtime-reconnect-answer', itemKind: 'message',
+      frame: {
+        source: { framework: 'langgraph', metadata: {} },
+        run_id: run, scope_id: 'langgraph-reconnect-scope', phase: 'final_answer',
+        ...runtimeFields,
+      },
+    });
+    event.InvocationId = run;
+    event.Author = 'langgraph';
+    event.Content.session_event.run_id = run;
+    event.Metadata.run_id = run;
+    return event;
+  };
+  const part = text => ({ content_type: 'text', part_id: 'langgraph-reconnect-answer-text', text });
+  const append = (seq, text) => runtimeRecord(seq, 'item.updated', { op: 'append', update: part(text) });
+  const publish = async record => {
+    records.push(record);
+    await page.evaluate(event => window.publishRecoveredResponse(event), record);
+  };
+  await page.route('**/ListSessionMessages', async route => {
+    if (route.request().postDataJSON().SessionId !== SESSION_ID) return route.fallback();
+    const Items = records.map(Event => ({
+      ItemId: Event.EventId, SeqId: Event.SeqId, EventType: Event.EventType, InvocationId: Event.InvocationId, Event,
+    }));
+    const seq = records.at(-1)?.SeqId ?? 0;
+    await route.fulfill({ json: envelope({
+      Messages: [], Items, HistoryView: 'items-v1', CursorSource: 'runtime', HistoryEpoch: 'responses-reconnect',
+      LatestSeqId: seq, SnapshotSeqId: seq, HasMore: false, NextItemCursor: null,
+    }) });
+  });
+  await page.route('**/GetSession', async route => {
+    if (route.request().postDataJSON().SessionId !== SESSION_ID || !admissions.length || completed) return route.fallback();
+    await route.fulfill({ json: envelope({ Session: {
+      SessionId: SESSION_ID, ActiveInvocationId: admissions[0].InvocationId, ActiveRunStatus: 'in_progress',
+    } }) });
+  });
+
+  const userRows = page.locator('[data-slot="message-list"] [data-slot="user-message"]');
+  const models = page.locator('[data-slot="message-list"] [data-history-role="model"]');
+  const avatars = page.locator('[data-slot="message-list"] [data-slot="assistant-message"] .lucide-bot');
+  const expectTurn = async text => {
+    await expect(userRows).toHaveText([question]);
+    await expect(models).toHaveCount(1);
+    await expect(models.getByText(text, { exact: true })).toBeVisible();
+    await expect(avatars).toHaveCount(1);
+  };
+  await page.goto('/');
+  await page.getByRole('textbox', { name: '发送消息…' }).fill(question);
+  await page.getByRole('button', { name: '发送消息', exact: true }).click();
+  await expectTurn(prefix);
+  expect(admissions).toHaveLength(1);
+  const run = admissions[0].InvocationId;
+  expect(admissions[0]).toMatchObject({ SessionId: SESSION_ID, ApiFormat: 'responses' });
+  expect(run).toBeTruthy();
+  records.push(
+    {
+      EventId: 'reconnect-input', SessionId: SESSION_ID, InvocationId: run, EventType: 'user_message', SeqId: 1,
+      Content: { role: 'user', parts: [{ content_type: 'text', text: question }] },
+    },
+    runtimeRecord(2, 'run.started', { status: 'running', item_id: undefined, item_kind: undefined }),
+    runtimeRecord(3, 'item.started', { initial: { parts: [] } }),
+    append(4, prefixParts[0]),
+  );
+  await context.setOffline(true);
+  try {
+    await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(false);
+    await page.evaluate(() => window.breakInterruptedResponse());
+  } finally {
+    await context.setOffline(false);
+  }
+  await expect.poll(() => subscriptions.length).toBeGreaterThan(0);
+  expect(subscriptions[0]).toMatchObject({ SessionId: SESSION_ID, InvocationId: run, AfterSeqId: '0' });
+  // Let the first replayed chunk reach React before checking that its shorter
+  // prefix does not replace the longer prefix from the original wire.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expectTurn(prefix);
+
+  await publish(append(5, prefixParts[1]));
+  await publish(append(6, updates[0]));
+  await expectTurn(prefix + updates[0]);
+
+  await page.getByText('另一个会话', { exact: true }).click();
+  await expect(page.getByText('另一个会话的历史回复。')).toBeVisible();
+  await publish(append(7, updates[1]));
+  await expect(page.getByText(updates[1], { exact: false })).toHaveCount(0);
+  await page.getByText('正在生成的会话', { exact: true }).click();
+  await expectTurn(prefix + updates.slice(0, 2).join(''));
+
+  await publish(append(8, updates[2]));
+  const beforeReload = prefix + updates.slice(0, 3).join('');
+  await expectTurn(beforeReload);
+  const subscriptionsBeforeReload = subscriptions.length;
+  await page.reload();
+  await expectTurn(beforeReload);
+  await expect.poll(() => subscriptions.length).toBeGreaterThan(subscriptionsBeforeReload);
+
+  await publish(append(9, updates[3]));
+  await expectTurn(answer);
+  expect(records.every(record => record.EventType !== 'run.completed')).toBe(true);
+  expect(admissions).toHaveLength(1);
+  expect(subscriptions.every(query => query.SessionId === SESSION_ID && query.InvocationId === run)).toBe(true);
+
+  completed = true;
+  await publish(runtimeRecord(10, 'item.completed', { snapshot: { parts: [part(answer)] } }));
+  await publish(runtimeRecord(11, 'run.completed', { status: 'completed', item_id: undefined, item_kind: undefined }));
+  await expect(page.getByTestId('run-progress-indicator')).toHaveCount(0);
+  await expectTurn(answer);
+});

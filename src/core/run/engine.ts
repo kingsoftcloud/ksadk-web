@@ -15,6 +15,7 @@ import {
 import { ContractMismatchError, decodeReceipt } from '../../types/agent-control.js';
 import type { ApiFacade } from '../api/types.js';
 import { MCP_AUTHORIZATION_CAPABILITY } from '../mcp-authorization/contract.js';
+import { createRunReplay } from './replay.js';
 import type { StreamAction } from '../stream/types.js';
 import { createProtocol } from '../stream/index.js';
 import { shouldStopReadingRunStream } from '../../utils/stream-control.js';
@@ -45,9 +46,15 @@ import type {
   ConversationInput,
   ConversationInputPart,
   ConversationSurfaceBootstrap,
+  ConversationStreamResult,
 } from '../conversation/types.js';
 
-export type ActiveResponsesStream = { runId: string; messageId: string; message?: import('../../components/chat/types.js').Message };
+export type ActiveResponsesStream = {
+  runId: string;
+  messageId: string;
+  message?: import('../../components/chat/types.js').Message;
+  replay?: ConversationStreamResult;
+};
 
 type StreamConsumeResult = { terminalStatus?: string; awaitingInput?: boolean; outcomeUnknown?: boolean };
 
@@ -612,11 +619,7 @@ export class RunEngineImpl implements RunEngine {
         } else {
           const wire = apiFormat === 'responses' ? { runId: invocationId, messageId: assistantMessageId } : undefined;
           this.activeResponsesStream = wire;
-          try {
-            streamResult = await this.consumeStream(peeked.stream, protocol, protocolState, assistantMessageId, invocationId);
-          } finally {
-            if (this.activeResponsesStream === wire) this.activeResponsesStream = undefined;
-          }
+          streamResult = await this.consumeStream(peeked.stream, protocol, protocolState, assistantMessageId, invocationId);
         }
         if (this.operationEpoch !== operationEpoch) return;
 
@@ -688,7 +691,7 @@ export class RunEngineImpl implements RunEngine {
               settlement = await this.resumeRun({
                 sessionId: recoverySessionId,
                 invocationId: resumeInvocationId,
-                afterSeqId: this.lastSeqId,
+                afterSeqId: admittedResponses ? 0 : this.lastSeqId,
                 reconnect: true,
                 onSessionReloadNeeded: () => draft.onRecovered?.(recoverySessionId, resumeInvocationId),
               });
@@ -717,6 +720,7 @@ export class RunEngineImpl implements RunEngine {
         // stream's promise settled. Do not let the old finalizer clear the
         // new owner's stage, invocation, activity, or outbox settlement.
         if (this.operationEpoch === operationEpoch) {
+          this.activeResponsesStream = undefined;
           useStreamingStore.getState().setSessionStreaming(this.streamingKey, false);
           this.setStage('idle');
           this.activeCompactionId = null;
@@ -757,6 +761,7 @@ export class RunEngineImpl implements RunEngine {
   disconnect(): void {
     if (this._stage === 'idle') return;
     this.operationEpoch += 1;
+    this.activeResponsesStream = undefined;
     this.abortController?.abort();
     this.aguiClient?.abort();
     useStreamingStore.getState().setSessionStreaming(this.streamingKey, false);
@@ -799,6 +804,11 @@ export class RunEngineImpl implements RunEngine {
       const delays = params.reconnect ? RUN_RECONNECT_DELAYS_MS : [0];
       let afterSeqId = params.afterSeqId;
       let subscriptionAvailable = true;
+      // The original Responses stream has no item reducer. Replay its admitted
+      // invocation from the beginning once, then keep both state and cursor.
+      const replay = params.afterSeqId === 0
+        ? createRunReplay(params.sessionId, params.invocationId, this.config.presentationProfile ?? 'flat-v1')
+        : undefined;
       for (const delay of delays) {
         await waitForRunReconnect(delay, controller.signal);
         if (params.reconnect) await waitWhileOffline(controller.signal);
@@ -806,7 +816,7 @@ export class RunEngineImpl implements RunEngine {
         try {
           if (subscriptionAvailable) {
             try {
-              terminalStatus = await this.readRecoveredRunEvents(params, afterSeqId, controller.signal, ownsRun, seq => {
+              terminalStatus = await this.readRecoveredRunEvents(params, afterSeqId, controller.signal, ownsRun, replay, seq => {
                 afterSeqId = Math.max(afterSeqId, seq);
               });
             } catch (error) {
@@ -877,6 +887,7 @@ export class RunEngineImpl implements RunEngine {
     afterSeqId: number,
     signal: AbortSignal,
     ownsRun: () => boolean,
+    replay: ReturnType<typeof createRunReplay> | undefined,
     updateCursor: (seq: number) => void,
   ): Promise<string | null> {
     const { sessionId, invocationId } = run;
@@ -902,7 +913,15 @@ export class RunEngineImpl implements RunEngine {
             if ((event.SessionId ?? sessionId) !== sessionId || (event.InvocationId ?? invocationId) !== invocationId) continue;
             if (run.reconnect && (!event.SessionId || !event.InvocationId)) continue;
             if (event.SeqId && event.SeqId <= afterSeqId) continue;
-            this.emit({ type: 'stream_event', event, sessionId });
+            const transcriptOwned = replay?.(event, result => this.emit({ type: 'conversation_snapshot', sessionId, result }));
+            // Legacy producers recover through their own durable message projection.
+            // Relinquish the Responses row when that producer starts publishing output.
+            if (!transcriptOwned && this.activeResponsesStream?.runId === invocationId
+              && !this.activeResponsesStream.replay && ['assistant_message', 'assistant_stream_snapshot',
+                'text.delta', 'text.completed', 'message.delta', 'message.completed', 'tool_call', 'tool_result'].includes(event.EventType || '')) {
+              this.activeResponsesStream = undefined;
+            }
+            this.emit({ type: 'stream_event', event, sessionId, transcriptOwned });
             if (event.SeqId) {
               afterSeqId = event.SeqId;
               updateCursor(afterSeqId);
