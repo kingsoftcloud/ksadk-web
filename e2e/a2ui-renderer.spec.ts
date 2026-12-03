@@ -108,7 +108,8 @@ test('history layout keeps virtual scrolling and explicit navigation accurate ac
   expect(mounted).toBeLessThan(30);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole('button', { name: '定位最终回答', exact: true }).click();
-  await expect(page.getByText('最终回答仍然可见', { exact: true })).toBeVisible();
+  await expect(result).toBeFocused();
+  await expect(page.getByText('最终回答仍然可见', { exact: true })).toBeInViewport();
   const scroller = page.locator('[data-slot="message-list"]');
   await scroller.evaluate(el => el.scrollTo({ top: 0, behavior: 'instant' }));
   await expect(page.getByText('早期历史消息 0', { exact: true })).toBeVisible();
