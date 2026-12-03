@@ -226,7 +226,9 @@ function projectSemanticItems(
   items: SessionHistoryItem[], api: ApiFacade, sessionId: string, scope: PageScope,
   profile: 'flat-v1' | 'agent-block-v1', firstSourceSeqId?: number,
 ) {
-  const records = items.filter(item => !item.ContentRef).map(item => item.Event);
+  // Compaction boundaries mark replay positions and have no chat body.
+  const transcriptItems = items.filter(item => item.EventType !== 'compaction_boundary');
+  const records = transcriptItems.filter(item => !item.ContentRef).map(item => item.Event);
   // Accepted inbox text can precede (or replace) a native user item. A verified
   // command id is stable across pages, even for two prompts with identical text.
   const nativeInputs = new Set(items.filter(item => {
@@ -246,7 +248,7 @@ function projectSemanticItems(
   const legacy = legacyRows([...records, ...inputs].sort((a, b) => Number(a.SeqId) - Number(b.SeqId)));
   const fallback = [...buildMessagesFromSessionEvents(legacy, { preserveDistinctEvents: true }), ...legacyApprovalRows(legacy), ...legacyActivityRows(legacy)] as Message[];
   const result = rebuildPersistedSessionHistory(fallback, records, sessionId, profile, firstSourceSeqId);
-  const deferred = items.filter(item => item.ContentRef)
+  const deferred = transcriptItems.filter(item => item.ContentRef)
     .map(item => deferredItemMessage(item, api, sessionId, scope, profile, result.messages));
   for (const item of missingInputs) {
     const input = item.InboxInput!;
