@@ -40,5 +40,6 @@ jobs:
       - run: npm run build:hosted
       - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e:interaction
+      - run: npx playwright test --config playwright.a2ui-renderer.config.mjs
       - run: npm run test:e2e:reconnect
       - run: npm run test:e2e:run-owners
