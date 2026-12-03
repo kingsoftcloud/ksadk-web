@@ -16,6 +16,16 @@ const record = (v: unknown): Record<string, unknown> =>
   v && typeof v === 'object' && !Array.isArray(v)
     ? (v as Record<string, unknown>)
     : {};
+/** LangGraph's tools channel uses the submitted tool_call_id as its native item ID,
+ * including for exceptions that cannot produce a ToolResult part. */
+export function langGraphToolResultCallId(frame: Record<string, unknown>): string | undefined {
+  const source = record(frame.source);
+  if (frame.item_kind === 'tool_result' && source.framework === 'langgraph'
+    && record(source.metadata).channel === 'tools' && typeof source.native_item_id === 'string') {
+    return source.native_item_id || undefined;
+  }
+}
+
 export const runtimeConversationIdentity = (
   run: string,
   scope: string,
@@ -265,7 +275,8 @@ export class RuntimeConversationIngress {
         .items.find((i) => i.scopeId === scope && i.itemId === nativeItem);
       if (!item) return null;
       if (parent && item.itemKind === 'status' && item.status === 'open' && !item.parts.length) return null;
-      if (parent && ['artifact', 'tool_call', 'tool_result'].includes(item.itemKind) && !item.parts.length) {
+      const failedCall = item.status === 'failed' ? langGraphToolResultCallId(frame) : undefined;
+      if (parent && ['artifact', 'tool_call', 'tool_result'].includes(item.itemKind) && !item.parts.length && !failedCall) {
         this.runId = run;
         this.parents.set(scope, parent);
         this.seen.add(event);
@@ -317,6 +328,8 @@ export class RuntimeConversationIngress {
                 args: safeToolValue(call.arguments),
               }
             : {}),
+          ...(failedCall ? { callId: failedCall, isError: true,
+            output: String(record(frame.error).message || record(frame.error).code || 'Tool execution failed') } : {}),
           ...(result
             ? {
                 callId: result.call_id,

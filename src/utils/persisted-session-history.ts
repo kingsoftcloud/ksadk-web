@@ -1,5 +1,5 @@
 import { orderTranscript } from './transcript-order.js';
-import { RuntimeConversationIngress } from '../core/conversation/runtime-ingress.js';
+import { langGraphToolResultCallId, RuntimeConversationIngress } from '../core/conversation/runtime-ingress.js';
 import { interactionFromSessionEvent } from '../core/interaction/adapters/session-events.js';
 import { projectConversationItems } from '../core/conversation/presentation.js';
 import { projectConversationStreamForHostedUi } from '../core/conversation/hosted.js';
@@ -39,8 +39,8 @@ function toolHistoryFrames(records: PersistedSessionEventRecord[]): Array<Kernel
     if (!frame || record(frame.source)?.framework !== 'langgraph'
       || (frame.item_kind !== 'tool_call' && frame.item_kind !== 'tool_result')) continue;
     const parts = record(frame.snapshot ?? frame.initial)?.parts;
-    if (!Array.isArray(parts)) continue;
-    const id = parts.map(record).find(part => part?.content_type === frame.item_kind)?.call_id;
+    const partId = Array.isArray(parts) ? parts.map(record).find(part => part?.content_type === frame.item_kind)?.call_id : undefined;
+    const id = partId ?? langGraphToolResultCallId(frame);
     if (typeof id !== 'string' || !id) continue;
     if (frame.item_kind === 'tool_result') {
       results.set(key(frame.run_id, frame.scope_id, frame.item_id), id);

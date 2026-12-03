@@ -708,6 +708,23 @@ describe('interleaved canonical message history', () => {
     { id: 'legacy-answer', role: 'model', content: 'Start. Middle. End.', timestamp: 1_800_000_000_014,
       invocationId: runId, responseId: 'feedback-target', historyOrder: { seq: 16 } },
   ];
+  it.each([false, true])('attaches a LangGraph tool exception to its original call (child=%s)', child => {
+    const location = child ? { scope_id: 'tools', parent_scope_id: 'node' } : { scope_id: 'node' };
+    const source = { framework: 'langgraph', native_item_id: 'lookup', metadata: { channel: 'tools', tool_name: 'search' } };
+    const result = { item_kind: 'tool_result', item_id: 'failure', ...location, source };
+    const history = [
+      event(1, { event_type: 'run.started', scope_id: 'root' }), ...tool(2, 'lookup').slice(0, 2),
+      event(4, { ...result, event_type: 'item.started' }),
+      event(5, { ...result, event_type: 'item.failed', error: { message: 'Search provider unavailable' } }),
+      event(6, { event_type: 'run.failed', scope_id: 'root', error: { message: 'Tool failed' } }),
+    ];
+    const { messages } = rebuildPersistedSessionHistory([], history, sessionId);
+    const cards = messages.flatMap(message => Object.values(message.tools || {}));
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ callId: 'lookup', name: 'search', status: 'error' });
+    expect(JSON.stringify(cards[0])).toContain('Search provider unavailable');
+  });
+
   const timeline = (messages: Message[]) => messages.map(message =>
     message.tools?.search?.callId ?? message.content);
 
