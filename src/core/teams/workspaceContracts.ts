@@ -24,7 +24,10 @@ export const workspaceClientScopeSchema = workspaceScopeSchema.extend({ origin: 
 export const workspaceGroupSchema = z.strictObject({
   groupId: id, name: z.string().min(1).max(256), authorityRef: id, tenantId: id, ownerSubject: id,
   leaderMemberId: id, revision, status: z.enum(['active', 'archived']), createdAt: timestamp, updatedAt: timestamp,
-  policy: z.strictObject({ taskAcceptance: z.enum(['leader', 'human', 'result']), peerWake: z.boolean() }),
+  policy: z.strictObject({
+    taskAcceptance: z.enum(['leader', 'human', 'result']), peerWake: z.boolean(),
+    maxTokens: z.number().int().min(1).max(10_000_000).optional(),
+  }),
 });
 const capabilities = z.strictObject({ enqueue: z.boolean(), cancel: z.boolean(), steer: z.boolean(), restore: z.boolean(), interaction: z.boolean(), leader: z.boolean() });
 export const workspaceBindingSchema = z.strictObject({
