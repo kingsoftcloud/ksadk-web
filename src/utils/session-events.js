@@ -1050,6 +1050,7 @@ export function buildMessagesFromSessionEvents(events = [], options = {}) {
     const event = latestRunStatusEventByInvocation.get(invocationId) || {};
     pushMessage({
       id: `run-placeholder-${invocationId}`,
+      invocationId,
       role: 'model',
       content: '',
       status: 'running',

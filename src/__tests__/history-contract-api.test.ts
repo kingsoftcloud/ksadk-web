@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { listSessionMessages, readSessionMessagePage } from '../api/messages.js';
 import { listSessionEvents } from '../api/events.js';
+import { ApiError } from '../api/client.js';
 import { ApiFacadeImpl } from '../core/api/facade.js';
 
 const page = {
@@ -11,6 +12,32 @@ const page = {
 };
 
 describe('session message history API contract', () => {
+  it('retries a throttled immutable cursor once its waiting period ends and cancels a pending retry', async () => {
+    vi.useFakeTimers();
+    try {
+      const opts = { itemCursor: 'same-cursor', limit: 200, snapshotSeqId: 250 };
+      const read = vi.fn().mockRejectedValueOnce(new ApiError(429, 'limited', null, '9')).mockResolvedValue(page);
+      const pending = readSessionMessagePage(opts, read);
+      await vi.advanceTimersByTimeAsync(8999);
+      expect(read).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(pending).resolves.toEqual(page);
+      expect(read.mock.calls.map(([limit]) => limit)).toEqual([200, 200]);
+
+      const controller = new AbortController();
+      const throttled = vi.fn().mockRejectedValue(new ApiError(429, 'limited', null, '9'));
+      const cancelled = readSessionMessagePage({ ...opts, signal: controller.signal }, throttled);
+      const check = expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
+      await vi.advanceTimersByTimeAsync(200);
+      controller.abort();
+      await check;
+      await vi.advanceTimersByTimeAsync(9000);
+      expect(throttled).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('uses a smaller page when the primary response body stalls', async () => {
     vi.useFakeTimers();
     const read = vi.fn((limit: number | undefined, signal: AbortSignal | undefined) => {

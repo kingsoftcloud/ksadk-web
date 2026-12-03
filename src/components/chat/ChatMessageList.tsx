@@ -573,7 +573,8 @@ export function FeedbackControls({
 }) {
   const [commentOpen, setCommentOpen] = useState(false);
   const [comment, setComment] = useState(message.feedback?.comment || '');
-  const visible = shouldRenderFeedbackControls(message, isStreaming, isLastMessage);
+  const feedbackAvailable = shouldRenderFeedbackControls(message, isStreaming, isLastMessage);
+  const copyAvailable = message.role === 'model' && Boolean(message.content?.trim()) && !(isStreaming && isLastMessage);
   const pending = Boolean(message.feedback?.pending);
   const rating = message.feedback?.rating;
 
@@ -582,7 +583,7 @@ export function FeedbackControls({
     if (text) void (copyTextToClipboard as (t: string) => Promise<boolean>)(text);
   };
 
-  if (!visible) {
+  if (!feedbackAvailable && !copyAvailable) {
     return null;
   }
 
@@ -599,59 +600,65 @@ export function FeedbackControls({
       )}
     >
       <div className="flex flex-wrap items-center gap-1.5 text-xs text-text-muted">
-        <button
-          type="button"
-          onClick={() => { void copyMessageText(); }}
-          className="inline-flex items-center gap-1 rounded-full px-2 py-1 font-medium text-text-secondary transition hover:bg-muted hover:text-text-primary"
-          title="复制"
-        >
-          <Copy className="h-3.5 w-3.5" />
-        </button>
-        <span className="text-text-muted/60">·</span>
-        <span className="font-medium">本次回复有帮助吗？</span>
-        <button
-          type="button"
-          disabled={pending}
-          onClick={() => onSubmitFeedback({ message, rating: 'up', comment: '' })}
-          className={cn(
-            'inline-flex items-center gap-1 rounded-full border px-2.5 py-1 font-medium transition disabled:cursor-not-allowed disabled:opacity-60',
-            rating === 'up'
-              ? 'border-primary/30 bg-primary/10 text-primary'
-              : 'border-border bg-background text-text-secondary hover:border-primary/30 hover:text-primary',
-          )}
-        >
-          <ThumbsUp className="h-3.5 w-3.5" />
-          有帮助
-        </button>
-        <button
-          type="button"
-          disabled={pending}
-          onClick={() => {
-            setComment(message.feedback?.comment || '');
-            setCommentOpen((open) => !open);
-          }}
-          className={cn(
-            'inline-flex items-center gap-1 rounded-full border px-2.5 py-1 font-medium transition disabled:cursor-not-allowed disabled:opacity-60',
-            rating === 'down'
-              ? 'border-rose-300 bg-rose-50 text-rose-600 dark:border-rose-900/70 dark:bg-rose-950/30 dark:text-rose-300'
-              : 'border-border bg-background text-text-secondary hover:border-rose-300 hover:text-rose-600',
-          )}
-        >
-          <ThumbsDown className="h-3.5 w-3.5" />
-          需改进
-        </button>
-        {message.feedback ? (
+        {copyAvailable && (
           <button
             type="button"
-            disabled={pending}
-            onClick={() => onDeleteFeedback(message)}
-            className="inline-flex items-center gap-1 rounded-full border border-transparent px-2 py-1 font-medium text-slate-400 transition hover:border-slate-200 hover:text-slate-700 disabled:cursor-not-allowed disabled:opacity-60 dark:hover:border-slate-800 dark:hover:text-slate-200"
+            onClick={() => { void copyMessageText(); }}
+            className="inline-flex items-center gap-1 rounded-full px-2 py-1 font-medium text-text-secondary transition hover:bg-muted hover:text-text-primary"
+            title="复制"
           >
-            <Trash2 className="h-3.5 w-3.5" />
-            删除反馈
+            <Copy className="h-3.5 w-3.5" />
           </button>
-        ) : null}
-        {pending ? <span className="text-slate-400">提交中…</span> : null}
+        )}
+        {feedbackAvailable && (
+          <>
+            {copyAvailable && <span className="text-text-muted/60">·</span>}
+            <span className="font-medium">本次回复有帮助吗？</span>
+            <button
+              type="button"
+              disabled={pending}
+              onClick={() => onSubmitFeedback({ message, rating: 'up', comment: '' })}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-full border px-2.5 py-1 font-medium transition disabled:cursor-not-allowed disabled:opacity-60',
+                rating === 'up'
+                  ? 'border-primary/30 bg-primary/10 text-primary'
+                  : 'border-border bg-background text-text-secondary hover:border-primary/30 hover:text-primary',
+              )}
+            >
+              <ThumbsUp className="h-3.5 w-3.5" />
+              有帮助
+            </button>
+            <button
+              type="button"
+              disabled={pending}
+              onClick={() => {
+                setComment(message.feedback?.comment || '');
+                setCommentOpen((open) => !open);
+              }}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-full border px-2.5 py-1 font-medium transition disabled:cursor-not-allowed disabled:opacity-60',
+                rating === 'down'
+                  ? 'border-rose-300 bg-rose-50 text-rose-600 dark:border-rose-900/70 dark:bg-rose-950/30 dark:text-rose-300'
+                  : 'border-border bg-background text-text-secondary hover:border-rose-300 hover:text-rose-600',
+              )}
+            >
+              <ThumbsDown className="h-3.5 w-3.5" />
+              需改进
+            </button>
+            {message.feedback ? (
+              <button
+                type="button"
+                disabled={pending}
+                onClick={() => onDeleteFeedback(message)}
+                className="inline-flex items-center gap-1 rounded-full border border-transparent px-2 py-1 font-medium text-slate-400 transition hover:border-slate-200 hover:text-slate-700 disabled:cursor-not-allowed disabled:opacity-60 dark:hover:border-slate-800 dark:hover:text-slate-200"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                删除反馈
+              </button>
+            ) : null}
+            {pending ? <span className="text-slate-400">提交中…</span> : null}
+          </>
+        )}
       </div>
       {commentOpen ? (
         <div className="max-w-xl rounded-2xl border border-rose-100 bg-rose-50/60 p-3 shadow-sm dark:border-rose-900/60 dark:bg-rose-950/20">

@@ -132,6 +132,7 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
     attachments: File[];
     executionMode?: RuntimeExecutionMode;
   }>>([]);
+  const responsesStreamRef = useRef<ReturnType<typeof useRunAgent>['getActiveResponsesStream'] | null>(null);
   const disconnectRunRef = useRef<(() => void) | null>(null);
 
   const { isMobile, viewportHeight } = useResponsiveViewport();
@@ -162,6 +163,7 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
     api,
     resetCompaction: () => {},
     disconnectRun: () => disconnectRunRef.current?.(),
+    responsesStreamRef,
   });
 
   const refreshSettledRun = useCallback(
@@ -186,6 +188,7 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
 
   const {
     submitDraft,
+    getActiveResponsesStream,
     stopGeneration,
     disconnectRun,
     resumeCheckpoint,
@@ -215,8 +218,9 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
 
 
   useEffect(() => {
+    responsesStreamRef.current = getActiveResponsesStream;
     disconnectRunRef.current = disconnectRun;
-  }, [disconnectRun]);
+  }, [disconnectRun, getActiveResponsesStream]);
 
   const handleStopGeneration = useCallback(() => {
     const sessionId = currentSessionIdRef.current;

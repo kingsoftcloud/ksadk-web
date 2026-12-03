@@ -156,11 +156,19 @@ export function useRunAgent(ctx: RunAgentContext) {
       );
       const engine = new RunEngineImpl(ctx.api, { isVisible, draftId: conversationId });
       owner = { key, agentId, conversationId, sessionId: sessionId || null, engine, queue: [], isVisible };
-      engine.subscribe(event => dispatchRunEventToStores(event, { visible: isVisible(), draftId: conversationId }));
+      engine.subscribe(event => dispatchRunEventToStores(event, { visible: isVisible(), draftId: conversationId, wire: engine.activeResponsesStream }));
       ownersRef.current.set(key, owner);
     }
     return owner;
   }, [agentId, ctx.agentIdRef, ctx.api, ctx.conversationIdRef, currentSessionIdRef, pruneIdleOwners]);
+
+  const getActiveResponsesStream = useCallback((sessionId: string) => {
+    for (const owner of ownersRef.current.values()) {
+      if (owner.sessionId === sessionId && owner.agentId === agentId && owner.engine.activeResponsesStream) {
+        return owner.engine.activeResponsesStream;
+      }
+    }
+  }, [agentId]);
 
   const getEngine = useCallback((sessionId?: string | null) => {
     const owner = getOwner(sessionId);
@@ -470,6 +478,7 @@ export function useRunAgent(ctx: RunAgentContext) {
   }, [currentSessionIdRef, drainQueue, getEngine, getOwner, onRunSettled]);
 
   return {
+    getActiveResponsesStream,
     submitDraft,
     isOutboxRequestActive,
     stopGeneration,

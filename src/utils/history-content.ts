@@ -1,4 +1,4 @@
-import { ApiError } from '../api/client.js';
+import { ApiError, waitForRetry } from '../api/client.js';
 import type { ApiFacade } from '../core/api/types.js';
 
 type HistoryPage = Awaited<ReturnType<ApiFacade['listSessionMessages']>>;
@@ -8,15 +8,6 @@ export interface HistoryContentCheckpoint {
   partial?: { api: ApiFacade; key: string; chunks: string[]; offset: number };
 }
 export type ReadHistoryContent = (signal: AbortSignal, checkpoint?: HistoryContentCheckpoint) => Promise<string>;
-
-function waitForRetry(ms: number, signal: AbortSignal) {
-  signal.throwIfAborted();
-  return new Promise<void>((resolve, reject) => {
-    const cancel = () => { clearTimeout(timer); reject(signal.reason); };
-    const timer = setTimeout(() => { signal.removeEventListener('abort', cancel); resolve(); }, ms);
-    signal.addEventListener('abort', cancel, { once: true });
-  });
-}
 
 /** Keep validated chunks only for the lifetime of this expanded item. */
 export async function readItemJson(api: ApiFacade, sessionId: string, seq: number, scope: Scope,

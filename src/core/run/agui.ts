@@ -215,6 +215,7 @@ export class AguiRunClient {
     let finished = false;
     const subscriber: AgentSubscriber = {
       onEvent: ({ event, messages }) => {
+        if (parameters.abortController?.signal.aborted || epoch !== this.executionEpoch) return;
         if (eventType(event) === 'TEXT_MESSAGE_START') messageIds.add(eventMessageId(event, `${parameters.runId}:assistant`));
         const snapshot = textSnapshot(event);
         if (snapshot && messages.some(message => message.id === snapshot.messageId && message.role === 'assistant')) {

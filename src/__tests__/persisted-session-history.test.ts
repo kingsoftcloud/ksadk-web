@@ -657,3 +657,113 @@ describe('rebuildPersistedSessionHistory', () => {
     expect(tools.some((tool) => tool.name === 'tool' && tool.status === 'running')).toBe(false);
   });
 });
+
+describe('interleaved canonical message history', () => {
+  const sessionId = 'interleaved-session';
+  const runId = 'interleaved-run';
+  const text = (value: string) => ({ content_type: 'text', part_id: 'text-0', text: value });
+  const event = (seq: number, frame: Record<string, unknown> = {}): PersistedSessionEventRecord => ({
+    SessionId: sessionId,
+    SeqId: seq,
+    EventId: `event-${seq}`,
+    InvocationId: runId,
+    EventType: String(frame.event_type || 'runtime_event'),
+    Timestamp: new Date(1_800_000_000_000 + seq).toISOString(),
+    Content: { runtime_event: {
+      schema_version: 2, event_id: `event-${seq}`, event_type: 'item.updated',
+      run_id: runId, session_id: sessionId, scope_id: 'node',
+      item_id: 'answer', item_kind: 'message',
+      source: { framework: 'langgraph', metadata: {} }, ...frame,
+    } },
+  });
+  const tool = (seq: number, id: string, scopeId = 'node') => {
+    const call = { content_type: 'tool_call', part_id: 'call', call_id: id,
+      name: 'search', arguments: { query: id } };
+    const result = { content_type: 'tool_result', part_id: 'result', call_id: id,
+      result: { output: `result ${id}` } };
+    return [
+      event(seq, { event_type: 'item.started', scope_id: scopeId, item_id: `call-${id}`,
+        item_kind: 'tool_call', initial: { parts: [call] } }),
+      event(seq + 1, { event_type: 'item.completed', scope_id: scopeId, item_id: `call-${id}`,
+        item_kind: 'tool_call', snapshot: { parts: [call] } }),
+      event(seq + 2, { event_type: 'item.completed', scope_id: scopeId, item_id: `result-${id}`,
+        item_kind: 'tool_result', snapshot: { parts: [result] } }),
+    ];
+  };
+  const append = (seq: number, value: string, op = 'append') =>
+    event(seq, { op, update: text(value) });
+  const records = (finalText = 'Start. Middle. End.', scopeId = 'node') => [
+    event(1, { event_type: 'run.started', scope_id: 'run-root', item_id: undefined }),
+    event(2, { event_type: 'item.started', initial: { parts: [] } }),
+    append(3, 'Start. '), ...tool(4, 'one', scopeId),
+    append(7, 'Mid'), append(8, 'dle. '), ...tool(9, 'two', scopeId),
+    append(15, 'End.'),
+    event(16, { event_type: 'item.completed', snapshot: { parts: [text(finalText)] },
+      source: { framework: 'langgraph', metadata: { native_item_kind: 'agentMessage' } } }),
+    event(17, { event_type: 'run.completed', scope_id: 'run-root', item_id: undefined }),
+  ];
+  const fallback: Message[] = [
+    { id: 'legacy-input', role: 'user', content: 'Question', timestamp: 1_800_000_000_000,
+      invocationId: runId, historyOrder: { seq: 1 } },
+    { id: 'legacy-answer', role: 'model', content: 'Start. Middle. End.', timestamp: 1_800_000_000_014,
+      invocationId: runId, responseId: 'feedback-target', historyOrder: { seq: 16 } },
+  ];
+  it.each([false, true])('attaches a LangGraph tool exception to its original call (child=%s)', child => {
+    const location = child ? { scope_id: 'tools', parent_scope_id: 'node' } : { scope_id: 'node' };
+    const source = { framework: 'langgraph', native_item_id: 'lookup', metadata: { channel: 'tools', tool_name: 'search' } };
+    const result = { item_kind: 'tool_result', item_id: 'failure', ...location, source };
+    const history = [
+      event(1, { event_type: 'run.started', scope_id: 'root' }), ...tool(2, 'lookup').slice(0, 2),
+      event(4, { ...result, event_type: 'item.started' }),
+      event(5, { ...result, event_type: 'item.failed', error: { message: 'Search provider unavailable' } }),
+      event(6, { event_type: 'run.failed', scope_id: 'root', error: { message: 'Tool failed' } }),
+    ];
+    const { messages } = rebuildPersistedSessionHistory([], history, sessionId);
+    const cards = messages.flatMap(message => Object.values(message.tools || {}));
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ callId: 'lookup', name: 'search', status: 'error' });
+    expect(JSON.stringify(cards[0])).toContain('Search provider unavailable');
+  });
+
+  const timeline = (messages: Message[]) => messages.map(message =>
+    message.tools?.search?.callId ?? message.content);
+
+  it.each(['flat-v1', 'agent-block-v1'] as const)(
+    'replays one streamed message around two complete tools (%s)', (profile) => {
+      const source = records();
+      // The newest page begins inside the reply. Loading older pages must
+      // replace the compatibility view with a complete canonical replay.
+      const partial = rebuildPersistedSessionHistory(fallback, source.slice(7), sessionId, profile);
+      expect(partial.messages.some(message => message.content === 'Start. Middle. End.')).toBe(true);
+      const replayed = rebuildPersistedSessionHistory(fallback, [...source].reverse(), sessionId, profile);
+      expect(timeline(replayed.messages)).toEqual(['Question', 'Start. ', 'one', 'Middle. ', 'two', 'End.']);
+      expect(replayed.messages.map(message => message.historyOrder?.seq)).toEqual([1, 3, 4, 7, 9, 15]);
+      expect(new Set(replayed.messages.map(message => message.id)).size).toBe(6);
+      expect(replayed.messages.filter(message => message.responseId)).toEqual([
+        expect.objectContaining({ content: 'End.', responseId: 'feedback-target' }),
+      ]);
+      expect(replayed.messages.filter(message => message.tools).map(message => message.tools?.search)).toEqual([
+        expect.objectContaining({ callId: 'one', args: expect.stringContaining('"one"'),
+          output: expect.stringContaining('result one'), status: 'completed' }),
+        expect.objectContaining({ callId: 'two', args: expect.stringContaining('"two"'),
+          output: expect.stringContaining('result two'), status: 'completed' }),
+      ]);
+      const duplicated = source.find(row => row.SeqId === 7)!;
+      expect(rebuildPersistedSessionHistory(fallback, [...source, duplicated], sessionId, profile).messages)
+        .toEqual(replayed.messages);
+    },
+  );
+
+  it('keeps authoritative snapshots intact when append history cannot reconstruct their text', () => {
+    const mismatched = rebuildPersistedSessionHistory(fallback, records('Revised answer.'), sessionId);
+    expect(timeline(mismatched.messages)).toEqual(['Question', 'Revised answer.', 'one', 'two']);
+    const replaced = [...records(), append(12, 'Revised ', 'replace')];
+    expect(timeline(rebuildPersistedSessionHistory(fallback, replaced, sessionId).messages))
+      .toEqual(['Question', 'Start. Middle. End.', 'one', 'two']);
+  });
+
+  it('keeps unrelated tool scopes from splitting an assistant message', () => {
+    const replayed = rebuildPersistedSessionHistory(fallback, records(undefined, 'another-node'), sessionId);
+    expect(timeline(replayed.messages)).toEqual(['Question', 'Start. Middle. End.', 'one', 'two']);
+  });
+});

@@ -1,3 +1,4 @@
+import { restoreResponsesRow } from '../../utils/transcript-order.js';
 import type { RunEvent } from './types.js';
 import { mergeA2uiActivity } from '../a2ui/history.js';
 import { findA2uiActivityOwner } from '../a2ui/transcript.js';
@@ -65,8 +66,10 @@ const TERMINAL_ERROR_STATUSES = new Set(['failed', 'error', 'cancelled', 'cancel
 
 const recoveredEventsByRun = new Map<string, import('../../types/session-events.js').SessionEventRecord[]>();
 
-function ensureAssistantMessage(id: string, invocationId?: string) {
-  useMessageStore.getState().patchMessages((prev) => {
+type MessageSink = Pick<ReturnType<typeof useMessageStore.getState>, 'patchMessages'>;
+
+function ensureAssistantMessage(store: MessageSink, id: string, invocationId?: string) {
+  store.patchMessages((prev) => {
     if (prev.some((message) => message.id === id)) {
       return invocationId
         ? prev.map((message) => message.id === id ? { ...message, invocationId } : message)
@@ -74,7 +77,10 @@ function ensureAssistantMessage(id: string, invocationId?: string) {
     }
     let optimisticIndex = -1;
     for (let index = prev.length - 1; index >= 0; index -= 1) {
-      if (prev[index]?.eventType === 'optimistic_assistant_placeholder') {
+      const candidate = prev[index];
+      if (candidate?.eventType === 'optimistic_assistant_placeholder'
+        || (invocationId && candidate?.invocationId === invocationId && candidate.eventType === 'run_status'
+          && candidate.role === 'model' && candidate.status === 'running' && !candidate.content)) {
         optimisticIndex = index;
         break;
       }
@@ -85,6 +91,7 @@ function ensureAssistantMessage(id: string, invocationId?: string) {
             ...message,
             id,
             eventType: undefined,
+            status: undefined,
             invocationId,
           }
         : message);
@@ -125,31 +132,50 @@ function settleRunningToolsForTerminalStatus(status: string) {
   );
 }
 
-export function dispatchRunEventToStores(event: RunEvent, projection?: { visible: boolean; draftId?: string }) {
+export function dispatchRunEventToStores(event: RunEvent, projection?: { visible: boolean; draftId?: string; wire?: import('./engine.js').ActiveResponsesStream }) {
   if (!event.sessionId && projection?.draftId) event = { ...event, sessionId: projection.draftId };
   const sessionIsOffscreen = projection ? !projection.visible : Boolean(
     event.sessionId && useSessionStore.getState().currentSessionId !== event.sessionId,
   );
+  const wire = projection?.wire;
+  const owned = wire && 'messageId' in event && event.messageId === wire.messageId
+    && ['assistant_message_created', 'text_delta', 'text_replace', 'text_final', 'reasoning_delta',
+      'reasoning_snapshot', 'tool_upsert', 'tool_result'].includes(event.type) ? wire : undefined;
   // Text blocks belong to the visible transcript and must not leak across a
   // session switch. Lifecycle events are different: a Responses stream can
   // complete while its session is offscreen, and dropping that terminal event
   // leaves the session permanently marked as "generating" when the user
   // returns.
   if (
-    sessionIsOffscreen
+    sessionIsOffscreen && !owned
     && !['activity', 'stage_changed', 'stream_ended', 'error', 'rate_limited', 'terminal', 'approval_requested', 'approval_resolved', 'interaction_submit_rejected', 'stream_event', 'conversation_snapshot'].includes(event.type)
   ) {
     return;
   }
 
-  const ms = useMessageStore.getState();
+  const visibleStore = useMessageStore.getState();
+  // Keep this wire's own row up to date while a different session is on
+  // screen. The exact same text/tool reducer handles foreground and background.
+  const ms: MessageSink = owned ? { patchMessages(update) {
+    if (sessionIsOffscreen) {
+      owned.message = update(owned.message ? [owned.message] : [])[0];
+    } else {
+      visibleStore.patchMessages(rows => {
+        const current = rows.find(row => row.id === owned.messageId);
+        const next = update(owned.message && current !== owned.message
+          ? restoreResponsesRow(rows, rows, owned.message) : rows);
+        owned.message = next.find(row => row.id === owned.messageId);
+        return next;
+      });
+    }
+  } } : visibleStore;
 
   // 真正的流式事件(text/tool/reasoning delta)也计入 ev 计数 + 更新 lastEventAt。
   // 以前这些事件走 activity 通道会自然累加;改走 blocks 后不再触发 updateActivity,
   // 导致 ev 一直 0。这里显式 bump,保持"运行中"心跳 + 事件计数准确。
   const bumpEventCount = (sessionId?: string | null) => {
     if (!sessionId) return;
-    useStreamingStore.getState().updateActivity({ sessionId });
+    useStreamingStore.getState().updateActivity({ sessionId, visible: !sessionIsOffscreen });
   };
 
   switch (event.type) {
@@ -174,11 +200,11 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
       break;
 
     case 'assistant_message_created':
-      ensureAssistantMessage(event.messageId, event.invocationId);
+      ensureAssistantMessage(ms, event.messageId, event.invocationId);
       break;
 
     case 'text_delta':
-      ensureAssistantMessage(event.messageId);
+      ensureAssistantMessage(ms, event.messageId);
       bumpEventCount(event.sessionId);
       ms.patchMessages((prev) =>
         prev.map((msg) =>
@@ -194,7 +220,7 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
       break;
 
     case 'text_replace':
-      if (event.sessionId && useSessionStore.getState().currentSessionId
+      if (!owned && event.sessionId && useSessionStore.getState().currentSessionId
         && event.sessionId !== useSessionStore.getState().currentSessionId
         && event.sessionId !== projection?.draftId) break;
       // This is an authoritative edit of one known message, not a transcript
@@ -206,7 +232,7 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
       break;
 
     case 'text_final':
-      ensureAssistantMessage(event.messageId);
+      ensureAssistantMessage(ms, event.messageId);
       bumpEventCount(event.sessionId);
       ms.patchMessages((prev) =>
         prev.map((msg) =>
@@ -236,7 +262,7 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
       break;
 
     case 'reasoning_delta':
-      ensureAssistantMessage(event.messageId);
+      ensureAssistantMessage(ms, event.messageId);
       bumpEventCount(event.sessionId);
       ms.patchMessages((prev) =>
         prev.map((msg) =>
@@ -260,7 +286,7 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
       break;
 
     case 'tool_upsert': {
-      ensureAssistantMessage(event.messageId);
+      ensureAssistantMessage(ms, event.messageId);
       bumpEventCount(event.sessionId);
       ms.patchMessages((prev) =>
         prev.map((msg) => {
@@ -307,7 +333,7 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
     }
 
     case 'tool_result':
-      ensureAssistantMessage(event.messageId);
+      ensureAssistantMessage(ms, event.messageId);
       bumpEventCount(event.sessionId);
       ms.patchMessages((prev) =>
         prev.map((msg) => {
@@ -349,7 +375,7 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
         sessionId: event.sessionId,
       });
       if (sessionIsOffscreen) break;
-      ensureAssistantMessage(event.messageId);
+      ensureAssistantMessage(ms, event.messageId);
       ms.patchMessages((prev) =>
         prev.map((msg) => {
           if (msg.id !== event.messageId) return msg;
@@ -626,7 +652,7 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
         useStreamingStore.getState().updateActivity({ sessionId: streamSessionId, visible: !sessionIsOffscreen });
       }
       const invocationId = String(event.event.InvocationId || '').trim();
-      if (!sessionIsOffscreen && streamSessionId && invocationId) {
+      if (!event.transcriptOwned && !sessionIsOffscreen && streamSessionId && invocationId) {
         const runKey = `${streamSessionId}:${invocationId}`;
         const recoveredEvents = mergeSessionEventRecords(
           recoveredEventsByRun.get(runKey) || [],
@@ -646,9 +672,9 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
             ? prev
             : mergeRecoveredRunMessages(prev, recoveredEvents, invocationId);
         });
-        if (eventHasTerminalRunStatus(event.event)) {
-          recoveredEventsByRun.delete(runKey);
-        }
+      }
+      if (streamSessionId && invocationId && eventHasTerminalRunStatus(event.event)) {
+        recoveredEventsByRun.delete(`${streamSessionId}:${invocationId}`);
       }
       if (event.event.EventType === 'run_checkpoint' && streamSessionId) {
         useCheckpointStore.getState().upsertSessionCheckpoint(streamSessionId, event.event);
@@ -688,6 +714,16 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
       const projected = projectConversationStreamForHostedUi(event.result);
       for (const interaction of projected.interactions) {
         sharedInteractionStore.upsert(interaction);
+      }
+      if (wire?.runId === event.result.runId) {
+        // A replay starts before the outage. Keep the visible wire prefix until
+        // the replay reaches it, including while the owner is in the background.
+        const prefix = wire.message?.content || '';
+        if (!wire.replay && prefix) {
+          const text = projected.messages.filter(row => row.role === 'model').map(row => row.content).join('');
+          if (text.length < prefix.length && prefix.startsWith(text)) break;
+        }
+        if (projected.messages.length) wire.replay = event.result;
       }
       if (sessionIsOffscreen) break;
       ms.patchMessages((previous) => mergeConversationRunMessages(

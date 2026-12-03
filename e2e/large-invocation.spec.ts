@@ -1,15 +1,25 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Response } from '@playwright/test';
 
 test('one historical invocation remains traversable through the real Runtime', async ({ page }) => {
-  const seen = new Set<number>();
-  let cursor: string | null = null;
+  const pages: Response[] = [];
+  page.on('response', response => {
+    if (response.url().endsWith('/ListSessionMessages')) pages.push(response);
+  });
   await page.goto('/e2e/fixtures/local-heavy-history.html');
-  for (let count = 0; count < 17328; count++) {
-    const received = page.waitForResponse(r => r.url().endsWith('/ListSessionMessages'));
-    const button = page.getByRole('button', { name: count ? 'Older A' : 'Open A', exact: true });
-    await button.evaluate(element => (element as HTMLButtonElement).click());
-    const response = await received;
-    if (count) expect(response.request().postDataJSON().ItemCursor).toBe(cursor);
+  await page.getByRole('button', { name: 'Open A', exact: true }).click();
+  await expect(page.getByText('browser-marker-17328', { exact: true })).toBeVisible();
+  const getCursor = () => page.evaluate(() => (window as any).localHistoryProbe().history['local-heavy-A'].nextItemCursor);
+  let displayedCursor = await getCursor();
+  while (displayedCursor) {
+    await page.getByTestId('history-load-older').click();
+    // An older-page click can apply several fragment pages, including a prefetched page.
+    await expect.poll(getCursor).not.toBe(displayedCursor);
+    displayedCursor = await getCursor();
+  }
+  let cursor = null;
+  const seen = new Set<number>();
+  for (const response of pages) {
+    expect(response.request().postDataJSON().ItemCursor ?? null).toBe(cursor);
     const { Code, Data } = await response.json();
     expect(Code).toBe(0);
     expect(Data.HistoryView).toBe('items-v1');
@@ -19,13 +29,10 @@ test('one historical invocation remains traversable through the real Runtime', a
       if (seen.has(item.SeqId)) throw new Error(`Duplicate item ${item.SeqId}`);
       seen.add(item.SeqId);
     }
-    cursor = Data.NextItemCursor;
-    await page.waitForFunction(next => {
-      const state = (window as any).localHistoryProbe().history['local-heavy-A'];
-      return state && !state.isLoadingOlder && state.nextItemCursor === next;
-    }, cursor);
-    if (!Data.HasMore) break;
+    cursor = Data.NextItemCursor ?? null;
+    expect(Boolean(cursor)).toBe(Data.HasMore);
   }
+  expect(cursor).toBeNull();
   expect([...seen].sort((a,b) => a-b)).toEqual(Array.from({length: 17328}, (_,i) => i+1));
   const messages = await page.evaluate(() => (window as any).localHistoryProbe().messages
     .map((message: {content: unknown}) => message.content));

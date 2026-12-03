@@ -1,9 +1,8 @@
-import { mergeHistoryWithLive, orderTranscript, preserveRecoveredUserInput } from '../utils/transcript-order.js';
+import { localSubmittedTurns, mergeHistoryWithLive, orderTranscript, preserveRecoveredUserInput, restoreEarlierTurns, restoreResponsesTranscript } from '../utils/transcript-order.js';
 import { isHistoryPreparing, readPreparedHistory } from '../utils/history-preparation.js';
 import { bootstrapPresentationProfile } from '../core/conversation/agent.js';
 import { agentBlockRendererCatalog } from '../core/conversation/renderer-registry.js';
-import { RuntimeConversationIngress } from '../core/conversation/runtime-ingress.js';
-import { projectConversationItems } from '../core/conversation/presentation.js';
+import { createRunReplay } from '../core/run/replay.js';
 import { hydrateKernelRunHistory } from '../utils/kernel-run-history.js';
 import { hydrateVisibleInteractionHistory } from '../utils/interaction-history.js';
 import { useCallback, useEffect, useRef } from 'react';
@@ -14,6 +13,7 @@ import { useCheckpointStore } from '../stores/checkpoint.js';
 import { useBootstrapStore } from '../stores/bootstrap.js';
 import { ApiError, CancelledError } from '../api/client.js';
 import {
+  buildMessagesFromSessionEvents,
   eventHasTerminalRunStatus,
   maxSeqIdFromEvents,
   mergeSessionEventRecords,
@@ -21,7 +21,7 @@ import {
 } from '../utils/session-events.js';
 import { mapBackendMessages } from '../utils/messages.js';
 import { isReplayableDshTransport, resolveHostedChatTransport } from '../utils/capabilities.js';
-import { rebuildPersistedSessionHistory } from '../utils/persisted-session-history.js';
+import { persistedRuntimeFrame, rebuildPersistedSessionHistory } from '../utils/persisted-session-history.js';
 import { useStreamingStore } from '../stores/streaming.js';
 import { shouldRenderFeedbackControls, normalizeFeedback } from '../utils/feedback.js';
 import {
@@ -67,6 +67,30 @@ const SESSION_EVENTS_PAGE_SIZE = 64;
 const SESSION_TRANSCRIPT_CACHE_SIZE = 8;
 const SESSION_METADATA_CACHE_SIZE = 128;
 const EMPTY_STATUS_RECOVERY_WINDOW_MS = 30 * 60 * 1000;
+
+// Retain already visited source pages for warm navigation. Opaque cursors
+// still belong to the newly pinned snapshot, never to a cached prefix.
+type ItemPage = NonNullable<ListSessionMessagesResponse['Items']>;
+type VisitedItems = {
+  agentId: string;
+  source?: string;
+  epoch?: string;
+  snapshot: number;
+  pages: ItemPage[];
+  profile: 'flat-v1' | 'agent-block-v1';
+  continuation?: Pick<SessionMessageHistory, 'nextItemCursor' | 'nextCursor' | 'hasMore'>;
+  earlierTurns: Message[];
+  input?: Message;
+};
+
+function pagesBefore(pages: ItemPage[], boundary: number): ItemPage[] {
+  const prefix: ItemPage[] = [];
+  for (const page of pages) {
+    if (!page.length || page[0].SeqId >= boundary) break;
+    prefix.push(page.at(-1)!.SeqId < boundary ? page : page.filter(item => item.SeqId < boundary));
+  }
+  return prefix;
+}
 
 type SessionEventHistoryCache = {
   itemProjection?: ReturnType<typeof prependItemHistory>;
@@ -288,6 +312,7 @@ type SessionLifecycleContext = {
   api: ApiFacade;
   resetCompaction: () => void;
   disconnectRun?: () => void;
+  responsesStreamRef?: React.RefObject<((sessionId: string) => import('../core/run/engine.js').ActiveResponsesStream | undefined) | null>;
   restoreSession?: boolean;
 };
 
@@ -299,6 +324,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     resetCompaction,
     uiCapabilities,
     disconnectRun,
+    responsesStreamRef,
     restoreSession = true,
   } = ctx;
   const currentSessionIdRef = useRef<string | null>(ctx.currentSessionId);
@@ -326,6 +352,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
   }, [ctx.currentSessionId, api]);
   const canonicalRunIdsBySessionRef = useRef(new Map<string, Set<string>>());
   const persistedTranscriptBySessionRef = useRef(new Map<string, Message[]>());
+  const visitedItemsRef = useRef(new Map<string, VisitedItems>());
   const recoveredInputBySessionRef = useRef(new Map<string, Message>());
   const sessionTranscriptCacheRef = useRef(new Map<string, Message[]>());
   const historyProfileBySessionRef = useRef(new Map<string, 'flat-v1' | 'agent-block-v1'>());
@@ -417,12 +444,28 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       const capabilities = bootstrap.agentId === agentIdRef.current ? bootstrap.capabilities : uiCapabilitiesRef.current;
       const nativeRecovery = capabilities.KernelSessionEventsByCommand === true;
       const profile = bootstrapPresentationProfile(capabilities.ConversationSurface, agentBlockRendererCatalog);
-      const canonical = new RuntimeConversationIngress(options.sessionId, undefined, profile);
+      const replay = createRunReplay(options.sessionId, options.invocationId, profile);
+      const itemsHistory = useSessionStore.getState().messageHistory[options.sessionId]?.historyView === 'items-v1';
+      const cache = eventHistoryBySessionRef.current.get(options.sessionId);
+      const frames = itemsHistory && !nativeRecovery
+        ? (cache?.events || []).filter(event => event.InvocationId === options.invocationId
+          && event.SeqId && event.SeqId <= options.afterSeqId && persistedRuntimeFrame(event)?.schema_version === 2)
+        : [];
+      const includesRunStart = frames.some(event => {
+        const frame = persistedRuntimeFrame(event);
+        return frame?.event_type === 'run.started' && !frame.parent_scope_id;
+      });
+      // The loaded item pages already contain the beginning of this invocation.
+      // Seed the incremental reducer without rereading or repainting the prefix.
+      if (includesRunStart) {
+        for (const event of frames) replay(event);
+      }
       // This endpoint is explicitly bound to InvocationId by Server. Start
       // from that run's boundary so its descriptor precedes remote children;
       // reconnects then keep the last observed cursor and the same reducer.
-      let afterSeqId = nativeRecovery ? 0 : options.afterSeqId;
+      let afterSeqId = nativeRecovery || (frames.length > 0 && !includesRunStart) ? 0 : options.afterSeqId;
       const isCurrentSubscription = () => (
+        responsesStreamRef?.current?.(options.sessionId)?.runId !== options.invocationId &&
         runSubscriptionAbortRef.current === controller
         && currentSessionIdRef.current === options.sessionId
       );
@@ -440,17 +483,13 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         useStreamingStore.getState().updateActivity({
           sessionId: options.sessionId, status: 'running', phase: '正在处理', countEvent: false,
         });
-        const frame = (event.Content as { runtime_event?: Record<string, unknown> } | undefined)?.runtime_event;
-        if (nativeRecovery && frame?.schema_version === 2 && frame.run_id === options.invocationId
-          && canonical.apply(frame)) {
-          const state = canonical.snapshot();
-          dispatchRunEventToStores({
-            type: 'conversation_snapshot', sessionId: options.sessionId,
-            result: { state, presentation: projectConversationItems(state, { profile }),
-              runId: options.invocationId, cursor: seq || afterSeqId },
+        const transcriptOwned = (nativeRecovery || itemsHistory) && replay(event, result => {
+          // During catch-up, the visible history already covers this prefix.
+          if (nativeRecovery || seq >= options.afterSeqId) dispatchRunEventToStores({
+            type: 'conversation_snapshot', sessionId: options.sessionId, result,
           });
-        }
-        dispatchRunEventToStores({ type: 'stream_event', sessionId: options.sessionId, event });
+        });
+        dispatchRunEventToStores({ type: 'stream_event', sessionId: options.sessionId, event, transcriptOwned });
         if (eventHasTerminalRunStatus(event)) {
           terminalStatusSeen = true;
           shouldReloadSession = true;
@@ -504,6 +543,10 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
 
             while (!terminalStatusSeen && isCurrentSubscription()) {
               const { value, done } = await reader.read();
+              if (!isCurrentSubscription()) {
+                void reader.cancel().catch(() => {});
+                break;
+              }
               if (done) break;
               buffer += decoder.decode(value, { stream: true });
               const split = splitSseBuffer(buffer);
@@ -611,7 +654,8 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         if (ownedCurrentSubscription) {
           runSubscriptionAbortRef.current = null;
         }
-        if (ownedCurrentSubscription && currentSessionIdRef.current === options.sessionId) {
+        if (ownedCurrentSubscription && currentSessionIdRef.current === options.sessionId
+          && responsesStreamRef?.current?.(options.sessionId)?.runId !== options.invocationId) {
           useStreamingStore.getState().setCurrentRunId('');
           useStreamingStore.getState().setActiveInvocationId('');
           if (shouldReloadSession) {
@@ -621,7 +665,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         }
       }
     },
-    [api],
+    [api, responsesStreamRef],
   );
 
   const followAcceptedInteraction = useCallback((interaction: Interaction) => {
@@ -695,7 +739,8 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       // 切回时用历史快照和 afterSeqId 订阅追平遗漏内容。
       if (previousSessionId && previousSessionId !== sessionId) {
         cacheTranscript(previousSessionId, useMessageStore.getState().messages as Message[]);
-        useMessageStore.getState().setMessages(cachedHistory || []);
+        useMessageStore.getState().setMessages(restoreResponsesTranscript(cachedHistory || [], cachedHistory || [],
+          responsesStreamRef?.current?.(sessionId)));
         useSessionStore.getState().clearSessionMessageHistory(sessionId);
         useCheckpointStore.getState().setSessionCheckpoints(sessionId, []);
         useCheckpointStore.getState().setSessionToolReceipts(sessionId, []);
@@ -839,7 +884,27 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         })().catch(error => ({ error })) : undefined;
         const items = messagesData.HistoryView === 'items-v1'
           ? itemPageRecords(messagesData, sessionId) : undefined;
-        const itemTranscript = items && prependItemHistory(items, api, sessionId, messagesData, profile);
+        const prior = visitedItemsRef.current.get(sessionId);
+        const sameLog = !historyReload && cachedHistory && prior && prior.agentId === agentIdRef.current
+          && prior.profile === profile && prior.source === messagesData.CursorSource && prior.epoch === messagesData.HistoryEpoch
+          && prior.snapshot <= (messagesData.SnapshotSeqId ?? -1);
+        const pinned = sameLog && prior.snapshot === messagesData.SnapshotSeqId && prior.continuation
+          ? eventHistoryBySessionRef.current.get(sessionId) : undefined;
+        const itemTranscript = pinned?.itemProjection ?? (items && prependItemHistory(items, api, sessionId, messagesData, profile));
+        // Joining raw deltas across an unobserved interval could manufacture
+        // an incomplete canonical snapshot. Keep those older turns as rows
+        // until the newer snapshot's opaque cursor actually fills the gap.
+        const prefix = !pinned && sameLog && items?.length && messagesData.HasMore && items[0].SeqId <= prior.snapshot + 1
+          ? pagesBefore(prior.pages, items[0].SeqId) : [];
+        const earlierTurns = !cachedHistory || !messagesData.HasMore || historyReload ? []
+          : sameLog ? cachedHistory : !prior ? localSubmittedTurns(cachedHistory) : [];
+        const visited: VisitedItems | undefined = pinned ? prior : items && { profile, agentId: agentIdRef.current, source: messagesData.CursorSource,
+          epoch: messagesData.HistoryEpoch, snapshot: messagesData.SnapshotSeqId!, pages: [...prefix, items], earlierTurns,
+          input: sameLog ? prior.input : undefined };
+        if (visited) rememberSessionCache(visitedItemsRef.current, sessionId, visited, sessionId, SESSION_TRANSCRIPT_CACHE_SIZE);
+        else visitedItemsRef.current.delete(sessionId);
+        const visibleItems = prefix.length && itemTranscript
+          ? prependItemHistory(prefix.flat(), api, sessionId, messagesData, profile, itemTranscript) : itemTranscript;
         const fallbackHistory = mapBackendMessages(messagesData.Messages) as Message[];
         rememberSessionCache(
           fallbackHistoryBySessionRef.current,
@@ -847,9 +912,12 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
           fallbackHistory,
           currentSessionIdRef.current,
         );
-        let history = preserveRecoveredUserInput(itemTranscript?.messages ?? fallbackHistory, recoveredInput);
+        const pinnedRows = pinned && persistedTranscriptBySessionRef.current.get(sessionId);
+        let history = pinnedRows ?? (visibleItems ? restoreEarlierTurns(visibleItems.messages, earlierTurns, items?.[0]?.InvocationId) : fallbackHistory);
+        history = preserveRecoveredUserInput(preserveRecoveredUserInput(history, visited?.input), recoveredInput);
         let latestEventSeqId = 0;
-        let canonicalRunIds: string[] = itemTranscript?.canonicalRunIds ?? [];
+        let canonicalRunIds: string[] = pinned ? [...(canonicalRunIdsBySessionRef.current.get(sessionId) || [])]
+          : visibleItems?.canonicalRunIds ?? [];
 
         // Durable message rows are small and sufficient for the readable
         // transcript. Paint them immediately on a cold switch instead of
@@ -868,6 +936,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
           nextCursor: messagesData.NextCursor,
           hasMore: messagesData.HasMore,
           ...historyPageMetadata(messagesData),
+          ...visited?.continuation,
         });
         useSessionStore.getState().setSessionInitialMessageHistoryLoading(sessionId, false);
 
@@ -876,7 +945,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         // a compatibility fallback for runs without canonical item identity.
         if (items) {
           const records = items.filter(item => !item.ContentRef).map(item => item.Event);
-          rememberSessionCache(eventHistoryBySessionRef.current, sessionId, {
+          rememberSessionCache(eventHistoryBySessionRef.current, sessionId, pinned ?? {
             itemProjection: itemTranscript, events: records, hasMore: messagesData.HasMore, loadedCount: items.length, total: items.length,
             cursorSource: messagesData.CursorSource, historyEpoch: messagesData.HistoryEpoch,
             snapshotSeqId: messagesData.SnapshotSeqId,
@@ -969,12 +1038,38 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
           currentSessionIdRef.current,
         );
         rememberSessionCache(persistedTranscriptBySessionRef.current, sessionId, history, currentSessionIdRef.current);
-        history = mergeHistoryWithLive(
-          history, visibleBaseline, useMessageStore.getState().messages);
+        const current = useMessageStore.getState().messages;
+        history = restoreResponsesTranscript(mergeHistoryWithLive(history, visibleBaseline, current), current,
+          responsesStreamRef?.current?.(sessionId));
         useMessageStore.getState().setMessages(history);
         cacheTranscript(sessionId, history);
         historyHydrationGenerationRef.current = null;
         void loadFeedbackForMessages(agentIdRef.current, sessionId, history);
+        // A newest-first page can consist entirely of one reply. Restore its
+        // question independently of first paint, without walking every delta.
+        const boundary = items?.[0];
+        const run = boundary?.InvocationId;
+        if (visited && boundary && run && messagesData.HasMore && messagesData.CursorSource === 'runtime'
+          && history.some(row => row.role === 'model' && (row.runId || row.invocationId) === run)
+          && !history.some(row => row.role === 'user' && (row.runId || row.invocationId) === run)) {
+          void Promise.resolve().then(() => api.listSessionEvents(sessionId, { beforeSeqId: boundary.SeqId, eventTypes: ['user_message'],
+            limit: 1, cursorSource: messagesData.CursorSource, historyEpoch: messagesData.HistoryEpoch,
+            snapshotSeqId: messagesData.SnapshotSeqId, signal })).then(page => {
+            if (!isStillCurrentSession() || !compatibleHistorySource(messagesData, page)
+              || page.SnapshotSeqId !== messagesData.SnapshotSeqId) return;
+            const event = page.Events[0] as SessionEventRecord | undefined;
+            if (event?.SessionId !== sessionId || event.EventType !== 'user_message' || event.InvocationId !== run
+              || !event.SeqId || event.SeqId >= boundary.SeqId) return;
+            const input = buildMessagesFromSessionEvents([event])[0] as Message | undefined;
+            if (input?.role !== 'user') return;
+            visited.input = input;
+            const persisted = persistedTranscriptBySessionRef.current.get(sessionId);
+            if (persisted) rememberSessionCache(persistedTranscriptBySessionRef.current, sessionId,
+              preserveRecoveredUserInput(persisted, input), sessionId);
+            useMessageStore.getState().patchMessages(rows => preserveRecoveredUserInput(rows, input));
+            cacheTranscript(sessionId, useMessageStore.getState().messages);
+          }).catch(() => { /* The pinned older-page cursor remains available. */ });
+        }
         const lastSeqId = Math.max(messagesData.LatestSeqId || 0, latestEventSeqId);
 
         const runtimeCapabilities = useBootstrapStore.getState().capabilities || uiCapabilities;
@@ -1057,7 +1152,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
                   sessionId, phase: '正在处理', countEvent: false,
                 });
               }
-              if (!nativeOwner) void subscribeRunEvents({
+              if (!nativeOwner && responsesStreamRef?.current?.(sessionId)?.runId !== session.ActiveInvocationId) void subscribeRunEvents({
                 sessionId, invocationId: session.ActiveInvocationId!, afterSeqId: lastSeqId,
               });
             } else {
@@ -1139,6 +1234,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       isMobile,
       loadFeedbackForMessages,
       resetCompaction,
+      responsesStreamRef,
       subscribeRunEvents,
       uiCapabilities,
     ],
@@ -1432,6 +1528,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         canonicalRunIdsBySessionRef.current.delete(sessionId);
         persistedTranscriptBySessionRef.current.delete(sessionId);
         recoveredInputBySessionRef.current.delete(sessionId);
+        visitedItemsRef.current.delete(sessionId);
         pendingCreatedSessionAgentsRef.current.delete(sessionId);
         if (currentSessionIdRef.current === sessionId) {
           writePersistedSessionId(agentId, null);
@@ -1609,6 +1706,18 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
           itemTranscript = { messages: orderTranscript([...projection.messages.filter(row => !suffixIds.has(row.id)), ...suffix]),
             canonicalRunIds: [...new Set([...projection.canonicalRunIds, ...legacySuffix.canonicalRunIds])] };
         }
+        const visited = visitedItemsRef.current.get(sessionId);
+        if (visited && visited.snapshot === itemPage.SnapshotSeqId && visited.epoch === itemPage.HistoryEpoch
+          && visited.source === itemPage.CursorSource && previous?.firstSeq !== undefined && incoming.length) {
+          const prefix = itemPage.HasMore ? pagesBefore(visited.pages, incoming[0].SeqId) : [];
+          visited.continuation = { hasMore: itemPage.HasMore, nextItemCursor: itemPage.NextItemCursor, nextCursor: itemPage.NextCursor };
+          visited.pages = [...prefix, incoming, ...visited.pages.filter(page => page[0]?.SeqId >= previous.firstSeq!)];
+          if (prefix.length) itemTranscript = prependItemHistory(prefix.flat(), api, sessionId, itemPage, profile, projection);
+          if (itemPage.HasMore) itemTranscript = { ...itemTranscript,
+            messages: restoreEarlierTurns(itemTranscript.messages, visited.earlierTurns, incoming[0].InvocationId) };
+          else visited.earlierTurns = [];
+          if (visited.input) itemTranscript = { ...itemTranscript, messages: preserveRecoveredUserInput(itemTranscript.messages, visited.input) };
+        }
         const records = incoming.filter(item => !item.ContentRef).map(item => item.Event);
         const count = (previous ? cachedEvents!.loadedCount : 0) + incoming.length;
         nextItemCache = { itemProjection: projection, legacySuffix, hasMore: itemPage.HasMore,
@@ -1684,8 +1793,12 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       if (nextItemCache) rememberSessionCache(eventHistoryBySessionRef.current, sessionId, nextItemCache, currentSessionIdRef.current);
       ingestLegacyApprovalHistory(rebuiltMessages, sessionId);
       rememberSessionCache(persistedTranscriptBySessionRef.current, sessionId, rebuiltMessages, currentSessionIdRef.current);
-      const mergedHistory = mergeHistoryWithLive(
-        rebuiltMessages, visibleBaseline, useMessageStore.getState().messages, Boolean(itemTranscript));
+      const current = useMessageStore.getState().messages;
+      // The filtered question may have arrived while this page was in
+      // flight. It is persisted history and must not claim the live run.
+      const baseline = preserveRecoveredUserInput(visibleBaseline, visitedItemsRef.current.get(sessionId)?.input);
+      const mergedHistory = restoreResponsesTranscript(mergeHistoryWithLive(
+        rebuiltMessages, baseline, current, Boolean(itemTranscript)), current, responsesStreamRef?.current?.(sessionId));
       rememberSessionCache(
         canonicalRunIdsBySessionRef.current,
         sessionId,
@@ -1772,7 +1885,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         }
       }
     }
-  }, [api, loadFeedbackForMessages, loadSession]);
+  }, [api, loadFeedbackForMessages, loadSession, responsesStreamRef]);
 
   const historySearchSnapshot = useCallback(() => {
     const sessionId = currentSessionIdRef.current || '';

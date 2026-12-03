@@ -629,6 +629,24 @@ describe('RunEngineImpl', () => {
     }
   });
 
+  it('preserves the restored question and queued turn when replay replaces the wire reply', () => {
+    useSessionStore.getState().setCurrentSessionId('session-canonical');
+    useMessageStore.getState().setMessages([
+      { id: 'prior-answer', role: 'model', content: 'canonical answer', timestamp: 1, runId: 'earlier' },
+      { id: 'persisted-input', role: 'user', content: 'question', timestamp: 2, invocationId: 'run-canonical' },
+      { id: 'runtime-partial', role: 'model', content: 'partial', timestamp: 3, runId: 'run-canonical' },
+      { id: 'wire:assistant', role: 'model', content: 'longer partial', timestamp: 4, invocationId: 'wire' },
+      { id: 'queued', role: 'user', content: 'another question', timestamp: 5, eventType: 'optimistic_user_message' },
+    ]);
+    for (let update = 0; update < 2; update++) {
+      dispatchRunEventToStores({ type: 'conversation_snapshot', sessionId: 'session-canonical',
+        optimisticMessageId: 'superseded-optimistic-input', replacesInvocationId: 'wire', result: canonicalResult() });
+      expect(useMessageStore.getState().messages.map(message => message.id)).toEqual([
+        'prior-answer', 'persisted-input', expect.stringContaining('canonical-answer'), 'queued',
+      ]);
+    }
+  });
+
   it('reuses the pending assistant row for the first legacy stream event', () => {
     useSessionStore.getState().setCurrentSessionId('session-pending-assistant');
     useMessageStore.getState().setMessages([
@@ -1030,6 +1048,67 @@ describe('RunEngineImpl', () => {
     expect(onRecovered).toHaveBeenCalledExactlyOnceWith(sessionId, runId);
     expect(onSettled).toHaveBeenCalledExactlyOnceWith(sessionId, 'completed');
   });
+
+  it.each(['before admission', 'after admission', 'no replay capability'] as const)(
+    'keeps one AG-UI observer across repeated navigation (%s)', async timing => {
+      const sessionId = 'session-switch';
+      const commandId = 'command-switch';
+      const physicalRun = 'durable-run';
+      const encode = (frame: object) => new TextEncoder().encode(`data: ${JSON.stringify(frame)}\n\n`);
+      useSessionStore.getState().setCurrentSessionId(sessionId);
+      let admit!: () => void;
+      const responseGate = new Promise<void>(resolve => { admit = resolve; });
+      let body!: ReadableStreamDefaultController<Uint8Array>;
+      const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        await responseGate;
+        return new Response(new ReadableStream({ start(controller) {
+          body = controller;
+          init?.signal?.addEventListener('abort', () => controller.error(new DOMException('Detached', 'AbortError')), { once: true });
+        } }), { headers: { 'content-type': 'text/event-stream', 'X-AgentEngine-AGUI-Command-Id': commandId } });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      const calls: Record<string, unknown>[] = [];
+      const api = createApiFacade(calls);
+      api.subscribeSessionEvents = vi.fn(async () => new ReadableStream({ start(controller) {
+        controller.enqueue(encode({ seq: 7, family: 'runtime', event_type: 'run.completed', run_id: physicalRun, session_id: sessionId }));
+        controller.close();
+      } }));
+      const engine = createRunEngine(api);
+      engine.updateConfig({ agentId: 'agent', apiFormats: ['responses'], agentFramework: 'langgraph',
+        selectedModel: '', thinkingMode: 'auto', kernelCommandEventsEnabled: true,
+        hostedChatTransport: { Protocol: 'ag-ui', Runtime: 'copilotkit', Endpoint: '/agentengine/agui', Version: '1.0',
+          Capabilities: { A2UI: true, Interrupt: true, Cancel: true, SessionEventReplay: timing !== 'no replay capability' } } });
+      const onCommandAdmitted = vi.fn();
+      const onInvocationCreated = vi.fn();
+      const onSettled = vi.fn();
+      engine.start({ sessionId, text: 'Check the rollout', attachments: [], onCommandAdmitted, onInvocationCreated, onSettled });
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+      const switchTwice = () => {
+        for (let i = 0; i < 2; i++) {
+          useSessionStore.getState().setCurrentSessionId('other');
+          useSessionStore.getState().setCurrentSessionId(sessionId);
+        }
+      };
+      if (timing === 'before admission') switchTwice();
+      admit();
+      await vi.waitFor(() => expect(onCommandAdmitted).toHaveBeenCalledWith(commandId));
+      if (timing !== 'before admission') switchTwice();
+      if (timing === 'no replay capability') {
+        const runId = onInvocationCreated.mock.calls[0][0];
+        body.enqueue(encode({ type: 'RUN_STARTED', threadId: sessionId, runId }));
+        body.enqueue(encode({ type: 'RUN_FINISHED', threadId: sessionId, runId }));
+        body.close();
+        expect(api.subscribeSessionEvents).not.toHaveBeenCalled();
+      } else {
+        await vi.waitFor(() => expect(api.subscribeSessionEvents).toHaveBeenCalledExactlyOnceWith(
+          sessionId, 0, { commandId, signal: expect.any(AbortSignal) }));
+        expect(onInvocationCreated).toHaveBeenLastCalledWith(physicalRun);
+      }
+      await vi.waitFor(() => expect(onSettled).toHaveBeenCalledExactlyOnceWith(sessionId, 'completed'));
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(calls).toEqual([]);
+    },
+  );
 
   it('settles session streaming when AG-UI finishes with an approval interrupt', async () => {
     const absentConversationClient: ConversationClient = {

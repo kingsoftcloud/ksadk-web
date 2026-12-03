@@ -75,22 +75,26 @@ for (const system of ['dark', 'light'] as const) {
 
 test('history layout reclaims hidden rows and follows form expand/collapse', async ({ page }) => {
   await page.evaluate(() => window.rendererProbe.layout());
-  const rowTop = (id: string) => page.locator(`[data-message-id="${id}"]`).evaluate(el => parseFloat((el as HTMLElement).style.top));
+  const resultOffset = () => page.locator('[data-message-id="layout-result"]').evaluate(el => {
+    const formRow = el.closest('[data-slot="message-list"]')!.querySelector('[data-message-id="input-row"]')!;
+    return el.getBoundingClientRect().top - formRow.getBoundingClientRect().top;
+  });
   const history = page.getByTestId('a2ui-input-history');
   await expect(history).toBeVisible();
-  await expect.poll(async () => (await rowTop('layout-result')) - await history.evaluate(el => el.parentElement!.offsetHeight)).toBe(0);
-  const collapsedTop = await rowTop('layout-result');
+  const formRow = page.locator('[data-message-id="input-row"]');
+  await expect.poll(async () => Math.abs((await resultOffset()) - await formRow.evaluate(el => el.getBoundingClientRect().height))).toBeLessThan(1);
+  const collapsedTop = await resultOffset();
   await history.locator('summary').click();
   await expect(history.getByLabel('参数 0', { exact: true })).toHaveValue('已提交 0');
   await expect(history.getByLabel('参数 0', { exact: true })).toBeDisabled();
-  await expect.poll(() => rowTop('layout-result')).toBeGreaterThan(collapsedTop + 100);
+  await expect.poll(resultOffset).toBeGreaterThan(collapsedTop + 100);
   await history.locator('summary').click();
-  await expect.poll(() => rowTop('layout-result')).toBe(collapsedTop);
+  await expect.poll(resultOffset).toBe(collapsedTop);
   await page.getByRole('button', { name: '显示结果卡', exact: true }).click();
   await expect(page.getByText('后续结果卡', { exact: true })).toBeVisible();
-  await expect.poll(() => rowTop('layout-result')).toBeGreaterThan(collapsedTop);
+  await expect.poll(resultOffset).toBeGreaterThan(collapsedTop);
   await page.getByRole('button', { name: '隐藏结果卡', exact: true }).click();
-  await expect.poll(() => rowTop('layout-result')).toBe(collapsedTop);
+  await expect.poll(resultOffset).toBe(collapsedTop);
 });
 
 test('history layout keeps virtual scrolling and explicit navigation accurate across zero rows', async ({ page }) => {

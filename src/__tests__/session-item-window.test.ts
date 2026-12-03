@@ -10,6 +10,26 @@ function event(seq: number, type: string, text: string) {
       SessionId: 's', Content: { parts: [{ text }] } } };
 }
 
+it('keeps compaction boundaries out of chat while preserving adjacent paged history', async () => {
+  const boundary = (seq: number) => event(seq, 'compaction_boundary', '');
+  const older = [event(1, 'user_message', 'Check the draft'), boundary(2), event(3, 'progress', 'Looking up the draft')];
+  const newer = [
+    { ...boundary(4), ContentRef: { SeqId: 4 } },
+    event(5, 'adapter.detail', ''),
+    boundary(6),
+    event(7, 'assistant_message', 'The draft is ready'),
+  ];
+  const tail = prependItemHistory(newer, api, 's', scope, 'flat-v1');
+  const history = prependItemHistory(older, api, 's', scope, 'flat-v1', tail);
+
+  expect(history.messages.map(row => row.historyOrder?.seq)).toEqual([1, 3, 5, 7]);
+  expect(history.messages[0].content).toBe('Check the draft');
+  expect(history.messages[3].content).toBe('The draft is ready');
+  const signal = new AbortController().signal;
+  await expect(history.messages[1].readHistoryContent!(signal)).resolves.toBe('3  progress  Looking up the draft');
+  await expect(history.messages[2].readHistoryContent!(signal)).resolves.toBe('5  adapter.detail');
+});
+
 it('reads 17,328 legacy events while projecting chat semantics only when the visible input changes', async () => {
   let state = prependItemHistory([event(17328, 'assistant_message', 'done')], api, 's', scope, 'flat-v1');
   const initial = state.semantic;

@@ -1,4 +1,6 @@
 import type { Message } from '../components/chat/types.js';
+import { mergeConversationRunMessages } from '../core/conversation/hosted.js';
+import type { ActiveResponsesStream } from '../core/run/engine.js';
 import { coalesceA2uiActivities } from '../core/a2ui/transcript.js';
 import { coalesceHistoryToolCalls } from './history-tool-facts.js';
 
@@ -14,10 +16,57 @@ export function preserveRecoveredUserInput(history: Message[], input?: Message):
   return [...history.slice(0, firstOwned), input, ...history.slice(firstOwned)];
 }
 
+export function localSubmittedTurns(messages: Message[]): Message[] {
+  const runs = new Set(messages.filter(isPendingInput).map(runOf).filter(Boolean));
+  return messages.filter(row => runs.has(runOf(row)));
+}
+
+/** Carry visible turns preceding a partial page, including a turn that was
+ * shown only on the local wire. Once a run appears in history it owns its
+ * output; the question may still be on the preceding page. */
+export function restoreEarlierTurns(history: Message[], previous: Message[], boundaryRun?: string): Message[] {
+  if (!previous.length || !boundaryRun) return history;
+  const present = new Set(history.map(runOf).filter(Boolean));
+  present.add(boundaryRun);
+  const boundaryIndex = previous.findIndex(row => present.has(runOf(row)));
+  const earlier = boundaryIndex < 0 ? previous : previous.slice(0, boundaryIndex);
+  const prefix = earlier.filter(row => runOf(row) && !present.has(runOf(row)));
+  const input = previous.find(row => row.role === 'user' && runOf(row) === boundaryRun);
+  return [...prefix, ...preserveRecoveredUserInput(history, input)];
+}
+
+/** A still-open local Responses stream owns its output through navigation.
+ * Preserve its question even after the optimistic id was reconciled. */
+export function restoreResponsesRow(history: Message[], current: Message[], output?: Message): Message[] {
+  const run = output && runOf(output);
+  if (!run || !output) return history;
+  const ownsOutput = (row: Message) => row.role === 'model' && (row.id === output.id || runOf(row) === run);
+  const index = history.findIndex(ownsOutput);
+  const rows = history.filter(row => !ownsOutput(row));
+  const inputIndex = rows.findIndex(row => row.role === 'user' && runOf(row) === run);
+  const insertion = index >= 0 ? index : inputIndex >= 0 ? inputIndex + 1 : rows.length;
+  rows.splice(insertion, 0, output);
+  return preserveRecoveredUserInput(rows, current.find(row => row.role === 'user' && runOf(row) === run));
+}
+
+/** Both live transports belong to the original submitted turn across navigation. */
+export function restoreResponsesTranscript(history: Message[], current: Message[], stream?: ActiveResponsesStream): Message[] {
+  if (!stream?.replay) return restoreResponsesRow(history, current, stream?.message);
+  const rows = mergeConversationRunMessages(history, stream.replay);
+  return preserveRecoveredUserInput(rows, current.find(row => row.role === 'user' && runOf(row) === stream.runId));
+}
+
 /** Sort sequenced rows without turning clocks into log positions. Legacy rows
  * lacking a sequence stay attached to their nearest received neighbour. When
  * no sequence is available, the endpoint's existing order is authoritative. */
 export function orderTranscript(messages: Message[], unsequencedLiveIds?: ReadonlySet<string>): Message[] {
+  // A legacy running receipt can be projected before the same page's v2
+  // assistant items. Once joined, only the actual output owns the avatar.
+  const placeholder = (row: Message) => row.eventType === 'run_status' && row.id === `run-placeholder-${runOf(row)}`;
+  if (messages.some(placeholder)) {
+    const outputs = new Set(messages.filter(row => row.role === 'model' && !placeholder(row)).map(runOf));
+    messages = messages.filter(row => !placeholder(row) || !outputs.has(runOf(row)));
+  }
   const groups = new Map<string, number>();
   for (const message of messages) {
     const run = runOf(message), group = message.historyOrder?.group;
