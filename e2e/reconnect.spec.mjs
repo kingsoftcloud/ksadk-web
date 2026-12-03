@@ -975,6 +975,11 @@ test('Responses resumes visible RuntimeEvent text before completion without resu
   };
   const part = text => ({ content_type: 'text', part_id: 'langgraph-reconnect-answer-text', text });
   const append = (seq, text) => runtimeRecord(seq, 'item.updated', { op: 'append', update: part(text) });
+  const compatibilityStatus = (seq, invocation) => ({
+    EventId: 'reconnect-status-' + seq, SessionId: SESSION_ID, InvocationId: invocation, EventType: 'run_status',
+    SeqId: seq, Timestamp: new Date(1788180974000 + seq * 1000).toISOString(),
+    Content: { status: 'in_progress' },
+  });
   const publish = async record => {
     records.push(record);
     await page.evaluate(event => window.publishRecoveredResponse(event), record);
@@ -1014,14 +1019,31 @@ test('Responses resumes visible RuntimeEvent text before completion without resu
   const run = admissions[0].InvocationId;
   expect(admissions[0]).toMatchObject({ SessionId: SESSION_ID, ApiFormat: 'responses' });
   expect(run).toBeTruthy();
+  await page.evaluate(() => {
+    const transcript = document.querySelector('[data-slot="message-list"]');
+    const samples = [];
+    const sample = () => {
+      const models = [...transcript.querySelectorAll('[data-history-role="model"]')];
+      samples.push(models.map(row => [...row.querySelectorAll(
+        '[data-slot="assistant-content"], [data-slot="processing-blocks"] > div.break-words',
+      )].map(part => part.innerText).join('').trim()));
+    };
+    const observer = new MutationObserver(sample);
+    observer.observe(transcript, { subtree: true, childList: true, attributes: true, characterData: true });
+    sample();
+    window.finishResponsesHandoffObservation = () => {
+      observer.disconnect();
+      sample();
+      return samples;
+    };
+  });
   records.push(
     {
       EventId: 'reconnect-input', SessionId: SESSION_ID, InvocationId: run, EventType: 'user_message', SeqId: 1,
       Content: { role: 'user', parts: [{ content_type: 'text', text: question }] },
     },
     runtimeRecord(2, 'run.started', { status: 'running', item_id: undefined, item_kind: undefined }),
-    runtimeRecord(3, 'item.started', { initial: { parts: [] } }),
-    append(4, prefixParts[0]),
+    compatibilityStatus(3, run),
   );
   await context.setOffline(true);
   try {
@@ -1032,23 +1054,36 @@ test('Responses resumes visible RuntimeEvent text before completion without resu
   }
   await expect.poll(() => subscriptions.length).toBeGreaterThan(0);
   expect(subscriptions[0]).toMatchObject({ SessionId: SESSION_ID, InvocationId: run, AfterSeqId: '0' });
-  // Let the first replayed chunk reach React before checking that its shorter
-  // prefix does not replace the longer prefix from the original wire.
-  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const waitForRender = () => page.evaluate(() => new Promise(resolve =>
+    requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await waitForRender();
   await expectTurn(prefix);
 
-  await publish(append(5, prefixParts[1]));
-  await publish(append(6, updates[0]));
+  // Deliver the item lifecycle separately from the compatibility start
+  // records. The replay begins behind the already-rendered wire prefix.
+  await publish(runtimeRecord(4, 'item.started', { initial: { parts: [] } }));
+  await publish(append(5, prefixParts[0]));
+  await waitForRender();
+  await expectTurn(prefix);
+  await publish(compatibilityStatus(6, run));
+  await waitForRender();
+  await expectTurn(prefix);
+  await publish(append(7, prefixParts[1]));
+  await publish(append(8, updates[0]));
   await expectTurn(prefix + updates[0]);
+  await waitForRender();
+  const handoffSamples = await page.evaluate(() => window.finishResponsesHandoffObservation());
+  expect(handoffSamples.length).toBeGreaterThan(1);
+  expect(handoffSamples.filter(sample => sample.length !== 1 || !sample[0].startsWith(prefix))).toEqual([]);
 
   await page.getByText('另一个会话', { exact: true }).click();
   await expect(page.getByText('另一个会话的历史回复。')).toBeVisible();
-  await publish(append(7, updates[1]));
+  await publish(append(9, updates[1]));
   await expect(page.getByText(updates[1], { exact: false })).toHaveCount(0);
   await page.getByText('正在生成的会话', { exact: true }).click();
   await expectTurn(prefix + updates.slice(0, 2).join(''));
 
-  await publish(append(8, updates[2]));
+  await publish(append(10, updates[2]));
   const beforeReload = prefix + updates.slice(0, 3).join('');
   await expectTurn(beforeReload);
   const subscriptionsBeforeReload = subscriptions.length;
@@ -1056,15 +1091,32 @@ test('Responses resumes visible RuntimeEvent text before completion without resu
   await expectTurn(beforeReload);
   await expect.poll(() => subscriptions.length).toBeGreaterThan(subscriptionsBeforeReload);
 
-  await publish(append(9, updates[3]));
+  await publish(append(11, updates[3]));
   await expectTurn(answer);
   expect(records.every(record => record.EventType !== 'run.completed')).toBe(true);
   expect(admissions).toHaveLength(1);
   expect(subscriptions.every(query => query.SessionId === SESSION_ID && query.InvocationId === run)).toBe(true);
 
   completed = true;
-  await publish(runtimeRecord(10, 'item.completed', { snapshot: { parts: [part(answer)] } }));
-  await publish(runtimeRecord(11, 'run.completed', { status: 'completed', item_id: undefined, item_kind: undefined }));
+  await publish(runtimeRecord(12, 'item.completed', { snapshot: { parts: [part(answer)] } }));
+  await publish(runtimeRecord(13, 'run.completed', { status: 'completed', item_id: undefined, item_kind: undefined }));
   await expect(page.getByTestId('run-progress-indicator')).toHaveCount(0);
   await expectTurn(answer);
+});
+
+test('copies the complete Markdown answer when a Runtime supplies no feedback response ID', async ({ page, context }) => {
+  const answer = '已核对 **两处** 配置。\n\n- 主节点\n- 备用节点';
+  await installReconnectFixture(page, { completedSession: true });
+  await page.route('**/ListSessionMessages', route => route.fulfill({ json: envelope({
+    Messages: [{ MessageId: 'answer-without-feedback', Role: 'assistant', SeqId: 1, Content: { text: answer } }],
+    LatestSeqId: 1, HasMore: false, NextCursor: null,
+  }) }));
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.goto('/');
+  const reply = page.locator('[data-message-id="answer-without-feedback"]');
+  await expect(reply).toContainText('备用节点');
+  await reply.hover();
+  await reply.getByRole('button', { name: '复制', exact: true }).click({ timeout: 2500 });
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(answer);
+  await expect(reply.getByRole('button', { name: '有帮助', exact: true })).toHaveCount(0);
 });

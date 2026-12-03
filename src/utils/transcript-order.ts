@@ -60,6 +60,13 @@ export function restoreResponsesTranscript(history: Message[], current: Message[
  * lacking a sequence stay attached to their nearest received neighbour. When
  * no sequence is available, the endpoint's existing order is authoritative. */
 export function orderTranscript(messages: Message[], unsequencedLiveIds?: ReadonlySet<string>): Message[] {
+  // A legacy running receipt can be projected before the same page's v2
+  // assistant items. Once joined, only the actual output owns the avatar.
+  const placeholder = (row: Message) => row.eventType === 'run_status' && row.id === `run-placeholder-${runOf(row)}`;
+  if (messages.some(placeholder)) {
+    const outputs = new Set(messages.filter(row => row.role === 'model' && !placeholder(row)).map(runOf));
+    messages = messages.filter(row => !placeholder(row) || !outputs.has(runOf(row)));
+  }
   const groups = new Map<string, number>();
   for (const message of messages) {
     const run = runOf(message), group = message.historyOrder?.group;

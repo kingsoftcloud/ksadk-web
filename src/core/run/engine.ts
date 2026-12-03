@@ -921,7 +921,11 @@ export class RunEngineImpl implements RunEngine {
                 'text.delta', 'text.completed', 'message.delta', 'message.completed', 'tool_call', 'tool_result'].includes(event.EventType || '')) {
               this.activeResponsesStream = undefined;
             }
-            this.emit({ type: 'stream_event', event, sessionId, transcriptOwned });
+            // A legacy run_status often accompanies v2 item records in the
+            // same subscription. Its empty assistant placeholder must never
+            // replace the wire prefix or the canonical transcript.
+            this.emit({ type: 'stream_event', event, sessionId,
+              transcriptOwned: transcriptOwned || this.activeResponsesStream?.runId === invocationId });
             if (event.SeqId) {
               afterSeqId = event.SeqId;
               updateCursor(afterSeqId);
