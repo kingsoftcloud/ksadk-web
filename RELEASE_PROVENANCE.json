@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "package": "@kingsoftcloud/ksadk-web",
-  "version": "0.3.21",
-  "source_commit": "0ab3cb0af83e24fce5ebebc37a2a0e1a11dd543b",
+  "version": "0.3.22",
+  "source_commit": "1a38ae12988282bcebceb2c305a64fac9c47add4",
   "interaction_contract_digest": "47e1003e03d97abeba232cc3e03a14b9cbcf78b1109870ccd2ce371f073b6211"
 }
