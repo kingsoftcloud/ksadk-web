@@ -7,6 +7,13 @@ import {
 } from '../api/client.js';
 
 describe('AgentEngine action response parsing', () => {
+  it('does not repeat a throttled session mutation', async () => {
+    const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 429, headers: { 'retry-after': '0' } }));
+    const client = new AgentEngineClient({ fetch });
+    await expect(client.postJsonAction('CreateSession', {})).rejects.toMatchObject({ code: 429 });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('scopes JSON, form, and stream requests to one embedded agent', async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

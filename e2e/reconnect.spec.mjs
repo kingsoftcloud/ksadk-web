@@ -1120,3 +1120,18 @@ test('copies the complete Markdown answer when a Runtime supplies no feedback re
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(answer);
   await expect(reply.getByRole('button', { name: '有帮助', exact: true })).toHaveCount(0);
 });
+
+test('opens the chat on the same navigation after bootstrap is throttled', async ({ page }) => {
+  await installReconnectFixture(page, { completedSession: true });
+  const attempts = [];
+  await page.route('**/GetAgentUiBootstrap', async route => {
+    attempts.push(Date.now());
+    if (attempts.length > 2) return route.fallback();
+    await route.fulfill({ status: 429, headers: { 'retry-after': '1' }, json: { Code: 429, Message: 'Try again later' } });
+  });
+  await page.goto('/');
+  await expect(page.getByRole('textbox', { name: '发送消息…' })).toBeVisible({ timeout: 7500 });
+  expect(attempts).toHaveLength(3);
+  expect(attempts[1] - attempts[0]).toBeGreaterThanOrEqual(900);
+  expect(attempts[2] - attempts[1]).toBeGreaterThanOrEqual(900);
+});

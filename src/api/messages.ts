@@ -1,4 +1,4 @@
-import { postJsonAction } from './client.js';
+import { postJsonAction, retryThrottledRead } from './client.js';
 
 export type BackendMessage = {
   MessageId?: string;
@@ -89,8 +89,18 @@ export type ListSessionMessagesOptions = {
 const SMALL_HISTORY_PAGE_LIMIT = 50;
 const SLOW_HISTORY_PAGE_MS = 2500;
 
-/** Race one smaller read against a stalled, immutable continuation page. */
 export async function readSessionMessagePage<T>(
+  options: ListSessionMessagesOptions | undefined,
+  read: (limit: number | undefined, signal: AbortSignal | undefined) => Promise<T>,
+): Promise<T> {
+  const attempt = () => readPageOnce(options, read);
+  // Content chunks already retry at their validated byte checkpoint.
+  if (options?.contentSeqId !== undefined) return attempt();
+  return retryThrottledRead(attempt, options?.signal);
+}
+
+/** Race one smaller read against a stalled, immutable continuation page. */
+async function readPageOnce<T>(
   options: ListSessionMessagesOptions | undefined,
   read: (limit: number | undefined, signal: AbortSignal | undefined) => Promise<T>,
 ): Promise<T> {

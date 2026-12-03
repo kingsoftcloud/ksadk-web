@@ -16,6 +16,30 @@ export class ApiError extends Error {
   }
 }
 
+export function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const cancel = () => { clearTimeout(timer); reject(signal?.reason); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', cancel); resolve(); }, ms);
+    signal?.addEventListener('abort', cancel, { once: true });
+  });
+}
+
+/** A throttled read was rejected by the gateway. Keep its original scope and cursor. */
+export async function retryThrottledRead<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
+    try {
+      return await read();
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.code !== 429 || attempt >= 2) throw error;
+      const delay = error.retryAfterMs ?? 1000 * 2 ** attempt;
+      if (delay > 60_000) throw error;
+      await waitForRetry(delay, signal);
+    }
+  }
+}
+
 export class StreamError extends Error {
   event: string;
   raw?: string;
@@ -137,18 +161,24 @@ export class AgentEngineClient {
     body: Record<string, unknown>,
     options?: { signal?: AbortSignal },
   ): Promise<T> {
-    let response: Response;
-    try {
-      response = await this.fetcher(this.actionUrl(action), {
+    const payload = JSON.stringify(this.scopedBody(body));
+    const read = async () => {
+      const response = await this.fetcher(this.actionUrl(action), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(this.scopedBody(body)),
+        body: payload,
         signal: options?.signal,
       });
+      return parseActionResponse<T>(response);
+    };
+    try {
+      if (action === 'GetAgentUiBootstrap' || action === 'ListSessions') {
+        return await retryThrottledRead(read, options?.signal);
+      }
+      return await read();
     } catch (error) {
       throw rethrowIfNotCancelled(error);
     }
-    return parseActionResponse<T>(response);
   }
 
   /** 2. FormData POST — UploadFile、AddWorkspaceFile */
