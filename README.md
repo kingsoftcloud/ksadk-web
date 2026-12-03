@@ -10,9 +10,9 @@ the KSADK embedded static UI.
   and keeps private deployment shell files such as Docker, nginx, Helm, image
   tags, and runtime environment injection outside this repository.
 
-## Upgrade to 0.3.20
+## Upgrade to 0.3.22
 
-Install the release with `npm install --save-exact @kingsoftcloud/ksadk-web@0.3.20`. This release keeps your reading position while older messages load and restores in-progress Hosted AG-UI replies after a connection loss. See the [changelog](CHANGELOG.md) for details.
+Install the release with `npm install --save-exact @kingsoftcloud/ksadk-web@0.3.22`. This release keeps assistant text and tool calls in order when reopening a conversation and resumes in-progress replies after a refresh. See the [changelog](CHANGELOG.md) for details.
 
 ## Public Demo
 

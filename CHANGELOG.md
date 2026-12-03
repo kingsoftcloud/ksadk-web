@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.3.22 - 2026-12-03
+
+- Keep user messages, assistant text and tool calls in their original order through pagination, session switches and refreshes. Failed tool results remain attached to the corresponding call.
+- Resume streaming text after a connection loss or refresh and keep completed replies available to copy.
+- Respect gateway retry delays when opening a chat or reading older history. Internal compaction checkpoints stay out of the conversation timeline.
+
 ## 0.3.20 - 2026-11-27
 
 - Keep the visible message and reading position steady while loading older conversation history. Prefetch older pages and use a smaller continuation page when a transfer stalls.
