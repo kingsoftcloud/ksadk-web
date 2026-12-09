@@ -60,6 +60,7 @@ export type SessionHistoryItem = {
   InvocationId?: string;
   EventType: string;
   ContentRef?: { SeqId: number };
+  ReasoningRef?: { SeqId: number };
   ToolRef?: { CallId: string; Kind: 'call' | 'result'; Name?: string; ScopeId?: string; ParentScopeId?: string;
     Status: 'running' | 'completed' | 'error' };
   InputCommandId?: string;
@@ -67,12 +68,15 @@ export type SessionHistoryItem = {
   Event: import('../types/session-events.js').SessionEventRecord;
 };
 
+export type ItemHistoryView = 'items-v1' | 'timeline-v1';
+export type ReasoningPatch = { Op: 'snapshot' | 'append' | 'replace'; Parts: [string, string | null][] };
+
 export type ListSessionMessagesOptions = {
-  historyView?: 'items-v1';
+  historyView?: ItemHistoryView;
   itemCursor?: string;
   contentSeqId?: number;
   contentOffset?: number;
-  contentPart?: 'inbox';
+  contentPart?: 'inbox' | 'reasoning';
   agentId?: string;
   afterSeqId?: number;
   beforeSeqId?: number;
@@ -136,12 +140,14 @@ async function readPageOnce<T>(
 }
 
 export type ListSessionMessagesResponse = {
-  HistoryView?: 'items-v1';
+  HistoryView?: ItemHistoryView;
   Items?: SessionHistoryItem[];
   NextItemCursor?: string | null;
   ContentSeqId?: number;
   ContentChunk?: string;
   NextContentOffset?: number | null;
+  ReasoningPatches?: ReasoningPatch[];
+  NextReasoningAfterSeqId?: number | null;
   Messages: BackendMessage[];
   LatestSeqId: number;
   HasMore: boolean;
@@ -167,6 +173,8 @@ export function normalizeSessionMessagesResponse(data: ListSessionMessagesRespon
     ContentSeqId: data.ContentSeqId,
     ContentChunk: data.ContentChunk,
     NextContentOffset: data.NextContentOffset,
+    ReasoningPatches: data.ReasoningPatches,
+    NextReasoningAfterSeqId: data.NextReasoningAfterSeqId,
     NextItemCursor: data.NextItemCursor,
     Messages: data.Messages ?? [],
     LatestSeqId: Number.isFinite(Number(data.LatestSeqId)) ? Number(data.LatestSeqId) : 0,

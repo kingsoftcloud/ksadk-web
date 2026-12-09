@@ -5,7 +5,7 @@ import { buildSessionPaginationState, mergeLoadedPages } from '../utils/session-
 
 export type SessionMessageHistory = {
   nextCursor: number | null;
-  historyView?: 'items-v1';
+  historyView?: import('../api/messages.js').ItemHistoryView;
   nextItemCursor?: string | null;
   hasMore: boolean;
   isLoadingInitial: boolean;

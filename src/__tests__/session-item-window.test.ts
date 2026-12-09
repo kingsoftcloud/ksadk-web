@@ -10,6 +10,27 @@ function event(seq: number, type: string, text: string) {
       SessionId: 's', Content: { parts: [{ text }] } } };
 }
 
+it('loads a timeline reasoning card only on demand and preserves ordered part revisions', async () => {
+  const reads: number[] = [];
+  const client = { listSessionMessages: async (_: string, options: { contentOffset: number }) => {
+    reads.push(options.contentOffset);
+    return { ...scope, HistoryView: 'timeline-v1', ContentSeqId: 2,
+      ReasoningPatches: options.contentOffset === 0
+        ? [{ Op: 'snapshot', Parts: [['a', '思'], ['b', '旧']] }, { Op: 'append', Parts: [['a', '考']] }]
+        : [{ Op: 'replace', Parts: [['b', '全文']] }],
+      NextReasoningAfterSeqId: options.contentOffset === 0 ? 9 : null };
+  } } as unknown as ApiFacade;
+  const history = prependItemHistory([
+    event(1, 'user_message', '问题'),
+    { ...event(2, 'item.started', ''), ReasoningRef: { SeqId: 2 } },
+    event(10, 'assistant_message', '正文'),
+  ], client, 's', scope, 'flat-v1');
+  expect(history.messages.map(row => row.content)).toEqual(['问题', '思考过程', '正文']);
+  expect(reads).toEqual([]);
+  await expect(history.messages[1].readHistoryContent!(new AbortController().signal)).resolves.toBe('思考全文');
+  expect(reads).toEqual([0, 9]);
+});
+
 it('keeps compaction boundaries out of chat while preserving adjacent paged history', async () => {
   const boundary = (seq: number) => event(seq, 'compaction_boundary', '');
   const older = [event(1, 'user_message', 'Check the draft'), boundary(2), event(3, 'progress', 'Looking up the draft')];

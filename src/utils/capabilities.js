@@ -211,6 +211,7 @@ export function normalizeCapabilities(bootstrap) {
 
   return {
     ...rawCapabilities,
+    HistoryTimeline: rawCapabilities.HistoryTimeline === true || rawCapabilities.HistoryRead?.Timeline === true,
     Approval: normalizeEnabled(rawCapabilities.Approval, approvalPolicyAdvertised),
     RuntimeCapabilityMatrix: runtimeCapabilityMatrix,
     InteractionV1: interactionV1,
