@@ -33,7 +33,7 @@ import { cn } from '@/lib/utils';
 
 import { MessageMarkdown } from '../MessageMarkdown';
 import { AgentBlockView } from './AgentBlockView';
-import { ProcessingBlocksView, type ProcessingBlocksViewProps } from './ProcessingBlocksView';
+import { HistoryThinkingRow, ProcessingBlocksView, type ProcessingBlocksViewProps } from './ProcessingBlocksView';
 import { StatusBanner } from './StatusBanner';
 import { HistoryAnchoredRows } from './HistoryAnchoredRows.js';
 import { RunProgressIndicator } from './RunProgressIndicator';
@@ -1257,7 +1257,11 @@ export function ChatMessageList({
                 highlighted={entry.item.id === revealMessage?.id}
                 onMeasure={updateMeasuredHeight}
               >
-                {entry.item.readHistoryContent ? <DeferredHistoryContent key={entry.item.historyContentKey || entry.item.id} label={entry.item.content} read={entry.item.readHistoryContent} /> : entry.item.role === 'system' ? (
+                {entry.item.readHistoryContent ? (
+                  entry.item.historyContentKind === 'reasoning'
+                    ? <HistoryThinkingRow key={entry.item.historyContentKey || entry.item.id} read={entry.item.readHistoryContent} />
+                    : <DeferredHistoryContent key={entry.item.historyContentKey || entry.item.id} label={entry.item.content} read={entry.item.readHistoryContent} />
+                ) : entry.item.role === 'system' ? (
                   <SystemMessage message={entry.item} />
                 ) : (
                   <ChatMessage
