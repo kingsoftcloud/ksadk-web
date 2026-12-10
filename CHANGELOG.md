@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.3.23 - 2026-12-10
+
+- Load long conversation timelines without waiting for the full reasoning text. Open a reasoning row to read its complete text on demand.
+- Show the assistant heading above the first activity in its turn and align the reasoning panel with tool rows.
+- Preserve the order of user messages, assistant text and tools across timeline pages.
+
 ## 0.3.22 - 2026-12-03
 
 - Keep user messages, assistant text and tool calls in their original order through pagination, session switches and refreshes. Failed tool results remain attached to the corresponding call.
