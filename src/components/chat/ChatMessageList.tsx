@@ -698,6 +698,24 @@ export function FeedbackControls({
   );
 }
 
+function AssistantMessageFrame({ agentName, showAgentHeader, children }: {
+  agentName: string;
+  showAgentHeader: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <div data-slot="assistant-message" className="group mx-auto mb-3 w-full max-w-[60rem] px-2 sm:px-4">
+      {showAgentHeader && (
+        <div data-slot="assistant-header" className="mb-1.5 flex items-center gap-2 text-xs text-text-muted">
+          <Bot className="w-3.5 h-3.5" />
+          <span>{agentName}</span>
+        </div>
+      )}
+      {children}
+    </div>
+  );
+}
+
 const ChatMessage = memo(function ChatMessage({
   agentName,
   isMobile,
@@ -766,14 +784,7 @@ const ChatMessage = memo(function ChatMessage({
   const reasoningStreaming = isStreaming && isLastMessage && !message.content && !Object.keys(message.tools || {}).length;
 
   return (
-    <div data-slot="assistant-message" className="group mx-auto mb-3 w-full max-w-[60rem] px-2 sm:px-4">
-      {showAgentHeader ? (
-        <div className="mb-1.5 flex items-center gap-2 text-xs text-text-muted">
-          <Bot className="w-3.5 h-3.5" />
-          <span>{agentName}</span>
-        </div>
-      ) : null}
-
+    <AssistantMessageFrame agentName={agentName} showAgentHeader={showAgentHeader}>
       {message.attachments?.length ? (
         <MessageAttachments
           attachments={message.attachments}
@@ -1007,7 +1018,7 @@ const ChatMessage = memo(function ChatMessage({
         onDeleteFeedback={onDeleteFeedback}
         onSubmitFeedback={onSubmitFeedback}
       />
-    </div>
+    </AssistantMessageFrame>
   );
 });
 
@@ -1218,6 +1229,8 @@ export function ChatMessageList({
 
   const remainingDistance = distanceFromBottom(viewport);
   const showScrollToBottom = shouldShowScrollToBottom(viewport);
+  const showAssistantHeaderAt = (index: number) =>
+    showAgentHeader && !continuesAssistantTurn(messages[index - 1], messages[index]);
 
   return (
     <div
@@ -1259,7 +1272,11 @@ export function ChatMessageList({
               >
                 {entry.item.readHistoryContent ? (
                   entry.item.historyContentKind === 'reasoning'
-                    ? <HistoryThinkingRow key={entry.item.historyContentKey || entry.item.id} read={entry.item.readHistoryContent} />
+                    ? (
+                      <AssistantMessageFrame agentName={agentName} showAgentHeader={showAssistantHeaderAt(entry.index)}>
+                        <HistoryThinkingRow key={entry.item.historyContentKey || entry.item.id} read={entry.item.readHistoryContent} />
+                      </AssistantMessageFrame>
+                    )
                     : <DeferredHistoryContent key={entry.item.historyContentKey || entry.item.id} label={entry.item.content} read={entry.item.readHistoryContent} />
                 ) : entry.item.role === 'system' ? (
                   <SystemMessage message={entry.item} />
@@ -1270,7 +1287,7 @@ export function ChatMessageList({
                     isStreaming={isStreaming}
                     suppressWaitingIndicator={showWaitingIndicator || Boolean(progressLabel)}
                     isLastMessage={entry.index === messages.length - 1}
-                    showAgentHeader={showAgentHeader && !continuesAssistantTurn(messages[entry.index - 1], entry.item)}
+                    showAgentHeader={showAssistantHeaderAt(entry.index)}
                     renderProcessingBlock={renderProcessingBlock}
                     message={entry.item}
                     agentBlockActions={agentBlockActions}

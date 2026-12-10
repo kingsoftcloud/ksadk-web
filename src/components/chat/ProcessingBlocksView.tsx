@@ -136,24 +136,22 @@ export function HistoryThinkingRow({ read }: { read: ReadHistoryContent }) {
   const { body, error, loading, load } = useDeferredHistoryContent(read);
 
   return (
-    <div className="mx-auto w-full max-w-[60rem] px-2 sm:px-4">
-      <ThinkingDisclosure detailId={detailId} open={open} onToggle={() => {
-        if (!open && body === undefined && !error) void load();
-        setOpen(!open);
-      }}>
-        <div id={detailId} role="region" aria-label="思考正文" tabIndex={0}
-          className="custom-scrollbar mt-1 max-h-[min(28dvh,11rem)] max-w-xl overflow-auto overscroll-contain rounded-md border border-slate-200/80 bg-slate-50/60 px-3 py-2 text-xs leading-5 text-slate-600 dark:border-slate-700/60 dark:bg-slate-800/40 dark:text-slate-400"
-        >
-          {loading && <p role="status">正在读取思考正文…</p>}
-          {error && (
-            <p role="alert">
-              {error} <button type="button" onClick={() => void load()} className="text-primary underline">重试</button>
-            </p>
-          )}
-          {body !== undefined && <pre className="whitespace-pre-wrap break-words font-sans">{body}</pre>}
-        </div>
-      </ThinkingDisclosure>
-    </div>
+    <ThinkingDisclosure detailId={detailId} open={open} onToggle={() => {
+      if (!open && body === undefined && !error) void load();
+      setOpen(!open);
+    }}>
+      <div id={detailId} role="region" aria-label="思考正文" tabIndex={0}
+        className="custom-scrollbar mt-1 max-h-[min(28dvh,11rem)] w-full overflow-auto overscroll-contain rounded-md border border-slate-200/80 bg-slate-50/60 px-3 py-2 text-xs leading-5 text-slate-600 dark:border-slate-700/60 dark:bg-slate-800/40 dark:text-slate-400"
+      >
+        {loading && <p role="status">正在读取思考正文…</p>}
+        {error && (
+          <p role="alert">
+            {error} <button type="button" onClick={() => void load()} className="text-primary underline">重试</button>
+          </p>
+        )}
+        {body !== undefined && <pre className="whitespace-pre-wrap break-words font-sans">{body}</pre>}
+      </div>
+    </ThinkingDisclosure>
   );
 }
 
