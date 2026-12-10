@@ -9,6 +9,44 @@ export interface HistoryContentCheckpoint {
 }
 export type ReadHistoryContent = (signal: AbortSignal, checkpoint?: HistoryContentCheckpoint) => Promise<string>;
 
+export async function readHistoryReasoning(
+  api: ApiFacade, sessionId: string, seq: number, scope: Scope, signal: AbortSignal,
+): Promise<string> {
+  const parts = new Map<string, string | null>();
+  let after = 0;
+  for (;;) {
+    signal.throwIfAborted();
+    const page = await api.listSessionMessages(sessionId, {
+      historyView: 'timeline-v1', contentSeqId: seq, contentOffset: after,
+      contentPart: 'reasoning', cursorSource: scope.CursorSource, historyEpoch: scope.HistoryEpoch,
+      snapshotSeqId: scope.SnapshotSeqId, signal,
+    });
+    signal.throwIfAborted();
+    if (page.HistoryView !== 'timeline-v1' || page.HistoryEpoch !== scope.HistoryEpoch
+      || page.SnapshotSeqId !== scope.SnapshotSeqId || page.ContentSeqId !== seq
+      || !Array.isArray(page.ReasoningPatches)) {
+      throw new Error('思考正文快照已变化，请重新打开会话。');
+    }
+    for (const patch of page.ReasoningPatches) {
+      if (!['snapshot', 'append', 'replace'].includes(patch.Op) || !Array.isArray(patch.Parts)) {
+        throw new Error('思考正文格式无效。');
+      }
+      if (patch.Op === 'snapshot') parts.clear();
+      for (const [id, text] of patch.Parts) {
+        if (typeof id !== 'string' || (text !== null && typeof text !== 'string')) {
+          throw new Error('思考正文格式无效。');
+        }
+        parts.set(id, patch.Op === 'append' && text !== null ? (parts.get(id) ?? '') + text : text);
+      }
+    }
+    const next = page.NextReasoningAfterSeqId;
+    if (next === null) return [...parts.values()].filter(text => text !== null).join('') || '没有思考正文。';
+    if (next === undefined || !Number.isSafeInteger(next) || next < seq
+      || next <= after || next > (scope.SnapshotSeqId ?? -1)) throw new Error('思考正文游标无效。');
+    after = next;
+  }
+}
+
 /** Keep validated chunks only for the lifetime of this expanded item. */
 export async function readItemJson(api: ApiFacade, sessionId: string, seq: number, scope: Scope,
   signal: AbortSignal, checkpoint: HistoryContentCheckpoint = {}, contentPart?: 'inbox'): Promise<unknown> {

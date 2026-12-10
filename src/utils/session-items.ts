@@ -1,4 +1,4 @@
-import { readItemJson, type HistoryContentCheckpoint } from './history-content.js';
+import { readHistoryReasoning, readItemJson, type HistoryContentCheckpoint } from './history-content.js';
 import type { SessionHistoryItem } from '../api/messages.js';
 import type { SessionEventRecord } from '../types/session-events.js';
 import type { Message } from '../components/chat/types.js';
@@ -15,7 +15,7 @@ type Page = Awaited<ReturnType<ApiFacade['listSessionMessages']>>;
 type PageScope = Pick<Page, 'HistoryEpoch' | 'SnapshotSeqId' | 'CursorSource'>;
 
 export function itemPageRecords(page: Page, sessionId: string, previousCursor?: string | null) {
-  if (page.HistoryView !== 'items-v1' || !Array.isArray(page.Items)
+  if ((page.HistoryView !== 'items-v1' && page.HistoryView !== 'timeline-v1') || !Array.isArray(page.Items)
     || !page.HistoryEpoch || !Number.isSafeInteger(page.SnapshotSeqId)
     || page.HasMore !== Boolean(page.NextItemCursor)
     || (page.HasMore && (!page.Items.length || page.NextItemCursor === previousCursor))) {
@@ -25,7 +25,9 @@ export function itemPageRecords(page: Page, sessionId: string, previousCursor?: 
   for (const item of page.Items) {
     if (!item.ItemId || !item.Event || item.Event.SessionId !== sessionId
       || !Number.isSafeInteger(item.SeqId) || item.SeqId <= last || item.SeqId > page.SnapshotSeqId!
-      || item.SeqId !== item.Event.SeqId || (item.ContentRef && item.ContentRef.SeqId !== item.SeqId)) {
+      || item.SeqId !== item.Event.SeqId || (item.ContentRef && item.ContentRef.SeqId !== item.SeqId)
+      || (item.ReasoningRef && (page.HistoryView !== 'timeline-v1' || item.ContentRef
+        || item.ReasoningRef.SeqId !== item.SeqId))) {
       throw new Error('会话条目与当前历史快照不一致。');
     }
     last = item.SeqId;
@@ -228,7 +230,7 @@ function projectSemanticItems(
 ) {
   // Compaction boundaries mark replay positions and have no chat body.
   const transcriptItems = items.filter(item => item.EventType !== 'compaction_boundary');
-  const records = transcriptItems.filter(item => !item.ContentRef).map(item => item.Event);
+  const records = transcriptItems.filter(item => !item.ContentRef && !item.ReasoningRef).map(item => item.Event);
   // Accepted inbox text can precede (or replace) a native user item. A verified
   // command id is stable across pages, even for two prompts with identical text.
   const nativeInputs = new Set(items.filter(item => {
@@ -250,6 +252,15 @@ function projectSemanticItems(
   const result = rebuildPersistedSessionHistory(fallback, records, sessionId, profile, firstSourceSeqId);
   const deferred = transcriptItems.filter(item => item.ContentRef)
     .map(item => deferredItemMessage(item, api, sessionId, scope, profile, result.messages));
+  for (const item of transcriptItems) {
+    const reasoning = item.ReasoningRef;
+    if (!reasoning) continue;
+    const key = JSON.stringify([sessionId, scope.HistoryEpoch, scope.SnapshotSeqId, item.ItemId]);
+    deferred.push({ id: 'history-reasoning:' + item.ItemId, role: 'system', content: '思考过程',
+      timestamp: Number(item.Event.Timestamp) || 0, historyOrder: { seq: item.SeqId },
+      invocationId: item.InvocationId, historyContentKey: key, historyContentKind: 'reasoning',
+      readHistoryContent: signal => readHistoryReasoning(api, sessionId, reasoning.SeqId, scope, signal) });
+  }
   for (const item of missingInputs) {
     const input = item.InboxInput!;
     if (!input.ContentRef) continue;

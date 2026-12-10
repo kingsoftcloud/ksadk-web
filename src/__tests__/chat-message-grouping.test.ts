@@ -1,5 +1,8 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 
+import { ChatMessageList } from '../components/chat/ChatMessageList.js';
 import { continuesAssistantTurn } from '../utils/chat-message-grouping.js';
 import type { Message } from '../components/chat/types.js';
 
@@ -13,10 +16,11 @@ const message = (overrides: Partial<Message>): Message => ({
 
 describe('continuesAssistantTurn', () => {
   it('groups reasoning, tools and answer rows from the same run under one agent header', () => {
-    const reasoning = message({ id: 'reasoning', invocationId: 'run-1' });
+    const reasoning = message({ id: 'reasoning', role: 'system', historyContentKind: 'reasoning', invocationId: 'run-1' });
     const tool = message({ id: 'tool', invocationId: 'run-1' });
 
     expect(continuesAssistantTurn(reasoning, tool)).toBe(true);
+    expect(continuesAssistantTurn(tool, reasoning)).toBe(true);
   });
 
   it('starts a new group across user turns or distinct runs', () => {
@@ -26,5 +30,30 @@ describe('continuesAssistantTurn', () => {
 
     expect(continuesAssistantTurn(previousRun, nextRun)).toBe(false);
     expect(continuesAssistantTurn(user, previousRun)).toBe(false);
+  });
+
+  it.each([true, false])('preserves the history turn order with showAgentHeader=%s', showAgentHeader => {
+    const invocationId = 'run-1';
+    const messages = [
+      message({ id: 'question', invocationId, role: 'user', content: '用户问题' }),
+      message({ id: 'reasoning', invocationId, role: 'system', historyContentKind: 'reasoning',
+        readHistoryContent: async () => '懒加载正文' }),
+      message({ id: 'tool', invocationId, blocks: [
+        { id: 'call', type: 'tool', toolName: 'lookup', args: '{}', status: 'completed' },
+      ] }),
+      message({ id: 'answer', invocationId, content: '模型正文' }),
+    ];
+    const html = renderToStaticMarkup(createElement(ChatMessageList, {
+      agentName: 'Test agent', showAgentHeader, messages, isMobile: false, isStreaming: false,
+      activity: null, contextIndicator: null, scrollRef: { current: null },
+      onOpenAttachmentPreview: () => {}, onRespondToApproval: () => {},
+      onSubmitFeedback: () => {}, onDeleteFeedback: () => {},
+    }));
+    const header = 'data-slot="assistant-header"';
+    const ordered = ['用户问题', ...(showAgentHeader ? [header] : []), '已思考', 'lookup', '模型正文'];
+    const positions = ordered.map(fragment => html.indexOf(fragment));
+    expect(positions.every((index, i) => index >= 0 && (i === 0 || index > positions[i - 1]))).toBe(true);
+    expect(html.split(header).length - 1).toBe(Number(showAgentHeader));
+    expect(html).not.toContain('懒加载正文');
   });
 });

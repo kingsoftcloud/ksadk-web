@@ -8,7 +8,7 @@ import { DeferredHistoryContent } from './DeferredHistoryContent.js';
  */
 
 import { ChevronDown, FileDiff, Globe2, LoaderCircle, Sparkles, Wrench } from 'lucide-react';
-import { Fragment, useState, type ReactNode } from 'react';
+import { Fragment, useId, useState, type ReactNode } from 'react';
 import { cn } from '@/lib/utils';
 import { MessageMarkdown } from '../MessageMarkdown';
 import { splitWorkspaceFilePaths } from '../../utils/workspace-file-paths.js';
@@ -19,6 +19,8 @@ import type { ProcessingBlock, ThinkingBlock, ToolBlock, TextBlock } from '../..
 import { InteractionHistoryAnchor } from './InteractionHistoryAnchor';
 import type { Interaction } from '../../core/interaction/types';
 import { interactionApprovalStatus, interactionInputOutcome } from './approval-status.js';
+import { useDeferredHistoryContent } from '../../hooks/useDeferredHistoryContent.js';
+import type { ReadHistoryContent } from '../../utils/history-content.js';
 
 type ToolData = NonNullable<Message['tools']>[string];
 
@@ -70,20 +72,21 @@ function Collapsible({
   );
 }
 
-function ThinkingRow({ block, generating }: { block: ThinkingBlock; generating: boolean }) {
-  const [open, setOpen] = useState(false);
-  const len = block.content.length;
-  const detailId = `${block.id}-thinking-detail`;
-
-  // 思考正文会持续增量更新。默认折叠时不挂载正文，避免“思考中”
-  // 状态行变成不断闪动的预览；用户展开后才阅读实时详情。
+function ThinkingDisclosure({ detailId, open, onToggle, generating = false, length, children }: {
+  detailId: string;
+  open: boolean;
+  onToggle: () => void;
+  generating?: boolean;
+  length?: number;
+  children: ReactNode;
+}) {
   return (
     <div className="mb-1.5 min-w-0">
       <button
         type="button"
         aria-expanded={open}
         aria-controls={detailId}
-        onClick={() => setOpen((value) => !value)}
+        onClick={onToggle}
         className="inline-flex max-w-full items-center gap-1.5 rounded px-1 py-1 text-left text-[13px] leading-5 text-slate-400 transition-colors hover:text-slate-600 dark:text-slate-500 dark:hover:text-slate-300"
       >
         {!generating && <Sparkles className="h-3.5 w-3.5 shrink-0" />}
@@ -94,15 +97,28 @@ function ThinkingRow({ block, generating }: { block: ThinkingBlock; generating: 
         >
           {generating ? '正在思考…' : '已思考'}
         </span>
-        {!generating && (
+        {!generating && length !== undefined && (
           <>
             <span className="text-slate-300 dark:text-slate-600">·</span>
-            <span className="font-mono text-xs text-slate-400 dark:text-slate-500">{len} 字</span>
+            <span className="font-mono text-xs text-slate-400 dark:text-slate-500">{length} 字</span>
           </>
         )}
         <ChevronDown className={cn('h-3.5 w-3.5 shrink-0 transition-transform', open && 'rotate-180')} />
       </button>
-      {open && block.content && (
+      {open && children}
+    </div>
+  );
+}
+
+function ThinkingRow({ block, generating }: { block: ThinkingBlock; generating: boolean }) {
+  const [open, setOpen] = useState(false);
+  const detailId = `${block.id}-thinking-detail`;
+
+  // 默认折叠时不挂载正文，避免状态行变成不断闪动的预览。
+  return (
+    <ThinkingDisclosure detailId={detailId} open={open} onToggle={() => setOpen(!open)}
+      generating={generating} length={block.content.length}>
+      {block.content && (
         <div
           id={detailId}
           className="custom-scrollbar mt-1.5 max-h-[min(46vh,28rem)] overflow-y-auto border-l border-slate-200/80 pl-3.5 text-[12px] leading-5 text-slate-500 dark:border-slate-700/60 dark:text-slate-400 [&_h1]:!mb-2 [&_h1]:!mt-3 [&_h1]:!text-[13px] [&_h2]:!mb-1.5 [&_h2]:!mt-3 [&_h2]:!text-[12px] [&_h3]:!mb-1 [&_h3]:!mt-2.5 [&_h3]:!text-[12px] [&_li]:!text-[12px] [&_li]:!leading-5 [&_p]:!my-1.5 [&_p]:!text-[12px] [&_p]:!leading-5 [&_p]:!text-slate-500 dark:[&_p]:!text-slate-400 [&_pre]:!my-1.5"
@@ -110,7 +126,32 @@ function ThinkingRow({ block, generating }: { block: ThinkingBlock; generating: 
           <MessageMarkdown content={block.content} />
         </div>
       )}
-    </div>
+    </ThinkingDisclosure>
+  );
+}
+
+export function HistoryThinkingRow({ read }: { read: ReadHistoryContent }) {
+  const detailId = useId();
+  const [open, setOpen] = useState(false);
+  const { body, error, loading, load } = useDeferredHistoryContent(read);
+
+  return (
+    <ThinkingDisclosure detailId={detailId} open={open} onToggle={() => {
+      if (!open && body === undefined && !error) void load();
+      setOpen(!open);
+    }}>
+      <div id={detailId} role="region" aria-label="思考正文" tabIndex={0}
+        className="custom-scrollbar mt-1 max-h-[min(28dvh,11rem)] w-full overflow-auto overscroll-contain rounded-md border border-slate-200/80 bg-slate-50/60 px-3 py-2 text-xs leading-5 text-slate-600 dark:border-slate-700/60 dark:bg-slate-800/40 dark:text-slate-400"
+      >
+        {loading && <p role="status">正在读取思考正文…</p>}
+        {error && (
+          <p role="alert">
+            {error} <button type="button" onClick={() => void load()} className="text-primary underline">重试</button>
+          </p>
+        )}
+        {body !== undefined && <pre className="whitespace-pre-wrap break-words font-sans">{body}</pre>}
+      </div>
+    </ThinkingDisclosure>
   );
 }
 

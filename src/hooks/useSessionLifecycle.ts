@@ -57,6 +57,7 @@ const SESSION_MESSAGES_PAGE_SIZE = 50;
 // bounded, then read a wider window once the Runtime has negotiated item cursors.
 const SESSION_INITIAL_HISTORY_ITEMS_PAGE_SIZE = 100;
 const SESSION_OLDER_HISTORY_ITEMS_PAGE_SIZE = 200;
+const SESSION_TIMELINE_PAGE_SIZE = 32;
 const MAX_HISTORY_FRAGMENT_PAGES = 3;
 // Tool-heavy runs can make 200 canonical events exceed half a MiB. The
 // durable Messages projection paints the readable transcript first; hydrate
@@ -75,6 +76,7 @@ type VisitedItems = {
   agentId: string;
   source?: string;
   epoch?: string;
+  view?: ListSessionMessagesResponse['HistoryView'];
   snapshot: number;
   pages: ItemPage[];
   profile: 'flat-v1' | 'agent-block-v1';
@@ -155,7 +157,8 @@ function olderMessageOptions(history: SessionMessageHistory, signal?: AbortSigna
     cursorSource: history.cursorSource,
     historyEpoch: history.historyEpoch,
     snapshotSeqId: history.snapshotSeqId,
-    limit: history.historyView === 'items-v1' ? SESSION_OLDER_HISTORY_ITEMS_PAGE_SIZE : SESSION_MESSAGES_PAGE_SIZE,
+    limit: history.historyView === 'timeline-v1' ? SESSION_TIMELINE_PAGE_SIZE
+      : history.historyView === 'items-v1' ? SESSION_OLDER_HISTORY_ITEMS_PAGE_SIZE : SESSION_MESSAGES_PAGE_SIZE,
     includeReasoning: true,
     includeToolEvents: true,
     includeAttachments: true,
@@ -181,7 +184,7 @@ async function readOlderItemBatch(
   for (let count = 1; ; count++) {
     if (!compatibleHistorySource({
       CursorSource: options.cursorSource, HistoryEpoch: options.historyEpoch, SnapshotSeqId: options.snapshotSeqId,
-    }, page) || page.HistoryView !== 'items-v1') throw reloadRequiredError();
+    }, page) || page.HistoryView !== (options.historyView ?? 'items-v1')) throw reloadRequiredError();
     const records = itemPageRecords(page, sessionId, cursor);
     if (records.length && boundary != null && records.at(-1)!.SeqId >= boundary) throw reloadRequiredError();
     boundary = records[0]?.SeqId ?? boundary;
@@ -786,8 +789,9 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       }
 
       try {
-        const messageOptions = {
-          historyView: 'items-v1' as const,
+        const timeline = capabilities.HistoryTimeline === true;
+        const messageOptions: ListSessionMessagesOptions = {
+          historyView: timeline ? 'timeline-v1' : 'items-v1',
           limit: SESSION_INITIAL_HISTORY_ITEMS_PAGE_SIZE,
           includeReasoning: true,
           includeToolEvents: true,
@@ -882,11 +886,12 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
           }
           return { session };
         })().catch(error => ({ error })) : undefined;
-        const items = messagesData.HistoryView === 'items-v1'
+        const items = messagesData.HistoryView === 'items-v1' || messagesData.HistoryView === 'timeline-v1'
           ? itemPageRecords(messagesData, sessionId) : undefined;
         const prior = visitedItemsRef.current.get(sessionId);
         const sameLog = !historyReload && cachedHistory && prior && prior.agentId === agentIdRef.current
           && prior.profile === profile && prior.source === messagesData.CursorSource && prior.epoch === messagesData.HistoryEpoch
+          && prior.view === messagesData.HistoryView
           && prior.snapshot <= (messagesData.SnapshotSeqId ?? -1);
         const pinned = sameLog && prior.snapshot === messagesData.SnapshotSeqId && prior.continuation
           ? eventHistoryBySessionRef.current.get(sessionId) : undefined;
@@ -899,6 +904,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         const earlierTurns = !cachedHistory || !messagesData.HasMore || historyReload ? []
           : sameLog ? cachedHistory : !prior ? localSubmittedTurns(cachedHistory) : [];
         const visited: VisitedItems | undefined = pinned ? prior : items && { profile, agentId: agentIdRef.current, source: messagesData.CursorSource,
+          view: messagesData.HistoryView,
           epoch: messagesData.HistoryEpoch, snapshot: messagesData.SnapshotSeqId!, pages: [...prefix, items], earlierTurns,
           input: sameLog ? prior.input : undefined };
         if (visited) rememberSessionCache(visitedItemsRef.current, sessionId, visited, sessionId, SESSION_TRANSCRIPT_CACHE_SIZE);
@@ -1669,12 +1675,12 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       }
       if (detailWarning) historyReadFailureRef.current = { generation, message: detailWarning };
       else if (eventPage) historyReadFailureRef.current = null;
-      if (historyState.historyView === 'items-v1' && messagePage?.HistoryView !== 'items-v1') {
+      if (historyState.historyView && messagePage?.HistoryView !== historyState.historyView) {
         throw reloadRequiredError();
       }
       let itemTranscript: { messages: Message[]; canonicalRunIds: string[] } | undefined;
       let nextItemCache: SessionEventHistoryCache | undefined;
-      if (messagePage?.HistoryView === 'items-v1') {
+      if (messagePage?.HistoryView === 'items-v1' || messagePage?.HistoryView === 'timeline-v1') {
         const previous = cachedEvents?.itemProjection;
         const profile = historyProfileBySessionRef.current.get(sessionId) || 'flat-v1';
         const batch = messageResult.value?.batch ?? (!signal && previous && options.itemCursor
@@ -1684,7 +1690,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         messagePage = itemPage;
         const incoming = batch?.items ?? itemPageRecords(itemPage, sessionId, historyState.nextItemCursor);
         const boundary = previous?.firstSeq ?? historyState.nextCursor;
-        if (!previous && (historyState.historyView === 'items-v1' || historyState.cursorSource !== 'runtime'
+        if (!previous && (historyState.historyView || historyState.cursorSource !== 'runtime'
           || !historyState.historyEpoch || historyState.snapshotSeqId !== itemPage.SnapshotSeqId
           || boundary == null)) throw reloadRequiredError();
         if (incoming.length && boundary != null && incoming.at(-1)!.SeqId >= boundary) throw reloadRequiredError();
@@ -1708,6 +1714,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         }
         const visited = visitedItemsRef.current.get(sessionId);
         if (visited && visited.snapshot === itemPage.SnapshotSeqId && visited.epoch === itemPage.HistoryEpoch
+          && visited.view === itemPage.HistoryView
           && visited.source === itemPage.CursorSource && previous?.firstSeq !== undefined && incoming.length) {
           const prefix = itemPage.HasMore ? pagesBefore(visited.pages, incoming[0].SeqId) : [];
           visited.continuation = { hasMore: itemPage.HasMore, nextItemCursor: itemPage.NextItemCursor, nextCursor: itemPage.NextCursor };

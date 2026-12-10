@@ -84,6 +84,7 @@ export type UiCapabilities = {
   KernelSessionEvents?: boolean;
   /** Server can bind a native subscription to its admitted CommandId. */
   KernelSessionEventsByCommand?: boolean;
+  HistoryTimeline?: boolean;
   ConversationSurface?: unknown;
   /** Canonical agent-kernel/v1 projection. Absent means no execution-mode UI. */
   RuntimeCapabilityMatrix?: RuntimeCapabilityMatrix;
