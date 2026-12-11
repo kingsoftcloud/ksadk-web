@@ -275,6 +275,10 @@ function projectSemanticItems(
   const extensions = new Map<string, SessionEventRecord[]>();
   for (const event of legacy) {
     if (!event.EventType || CHAT_EVENT_TYPES.has(event.EventType) || event.Content?.session_event) continue;
+    // A timeline anchor can retain its sequence after its final snapshot cleared
+    // all reasoning. Its envelope has no display content or deferred reference.
+    if ((event.EventType === 'item.started' || event.EventType === 'item.completed')
+      && !Object.keys(event.Content || {}).length) continue;
     const run = event.InvocationId || '';
     const group = extensions.get(run);
     if (group) group.push(event);

@@ -10,6 +10,16 @@ function event(seq: number, type: string, text: string) {
       SessionId: 's', Content: { parts: [{ text }] } } };
 }
 
+it('retains the cursor of an empty runtime item without displaying a history disclosure', () => {
+  const anchor = event(2, 'item.started', '');
+  const history = prependItemHistory([
+    event(1, 'user_message', 'question'),
+    { ...anchor, Event: { ...anchor.Event, Content: {} } },
+    event(3, 'assistant_message', 'reply'),
+  ], api, 's', scope, 'flat-v1');
+  expect(history.messages.map(row => row.content)).toEqual(['question', 'reply']);
+});
+
 it('loads a timeline reasoning card only on demand and preserves ordered part revisions', async () => {
   const reads: number[] = [];
   const client = { listSessionMessages: async (_: string, options: { contentOffset: number }) => {
