@@ -25,6 +25,7 @@ export type Message = {
   readHistoryContent?: ReadHistoryContent;
   historyContentKey?: string;
   historyContentKind?: 'reasoning';
+  historyDetails?: { seq: number; read: ReadHistoryContent }[];
   agentBlock?: {
     /** Sanitized excerpt of an explicitly public child text item, prepared by the shared projector. */
     summary?: string;

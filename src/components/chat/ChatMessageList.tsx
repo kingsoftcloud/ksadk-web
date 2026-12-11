@@ -1,4 +1,4 @@
-import { DeferredHistoryContent } from './DeferredHistoryContent.js';
+import { DeferredHistoryContent, DeferredHistoryDetails } from './DeferredHistoryContent.js';
 import { useA2uiCatalogRegistry } from '../../core/a2ui/provider.js';
 import type { AgentBlockActions } from '../../core/conversation/agent.js';
 import {
@@ -1275,7 +1275,9 @@ export function ChatMessageList({
                 highlighted={entry.item.id === revealMessage?.id}
                 onMeasure={updateMeasuredHeight}
               >
-                {entry.item.readHistoryContent ? (
+                {entry.item.historyDetails ? (
+                  <DeferredHistoryDetails key={entry.item.id} entries={entry.item.historyDetails} />
+                ) : entry.item.readHistoryContent ? (
                   entry.item.historyContentKind === 'reasoning'
                     ? (
                       <AssistantMessageFrame agentName={agentName} showAgentHeader={showAssistantHeaderAt(entry.index)}>
