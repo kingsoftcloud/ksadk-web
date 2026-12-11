@@ -104,6 +104,17 @@ describe('history/live merge', () => {
       .toEqual(['inbox:accepted-command', 'other']);
   });
 
+  it('keeps only the admitted question when a pending form restores its local input', () => {
+    const input: Message = { id: 'local', role: 'user', content: 'repeat', timestamp: 1,
+      commandId: 'accepted', invocationId: 'run', eventType: 'optimistic_user_message' };
+    const admitted = { ...input, id: 'inbox:accepted', invocationId: undefined, eventType: 'user_message' };
+    const form: Message = { id: 'form', role: 'a2ui', content: '', timestamp: 2, invocationId: 'run' };
+    const history = [admitted, form];
+    expect(preserveRecoveredUserInput(history, input)).toBe(history);
+    expect(ids(preserveRecoveredUserInput([{ ...admitted, commandId: 'other' }, form], input)))
+      .toEqual(['inbox:accepted', 'local', 'form']);
+  });
+
   it('does not float an admitted wire input through a newer durable history window', () => {
     const [question, answer, nextQuestion, nextAnswer] = rounds();
     const local = { ...question, id: 'wire-input', invocationId: 'wire-run', commandId: 'accepted-1',

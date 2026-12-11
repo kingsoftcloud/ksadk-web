@@ -10,7 +10,9 @@ const isPendingInput = (message: Message) => message.role === 'user' && message.
 export function preserveRecoveredUserInput(history: Message[], input?: Message): Message[] {
   if (!input) return history;
   const runId = runOf(input);
-  if (!runId || history.some(message => message.role === 'user' && runOf(message) === runId)) return history;
+  // The admitted inbox row can precede the assignment of a durable run ID.
+  if (!runId || history.some(message => message.role === 'user'
+    && (runOf(message) === runId || (input.commandId && message.commandId === input.commandId)))) return history;
   const firstOwned = history.findIndex(message => runOf(message) === runId);
   if (firstOwned < 0) return history;
   return [...history.slice(0, firstOwned), input, ...history.slice(firstOwned)];
