@@ -148,7 +148,7 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
   // returns.
   if (
     sessionIsOffscreen && !owned
-    && !['activity', 'stage_changed', 'stream_ended', 'error', 'rate_limited', 'terminal', 'approval_requested', 'approval_resolved', 'interaction_submit_rejected', 'stream_event', 'conversation_snapshot'].includes(event.type)
+    && !['activity', 'stage_changed', 'stream_ended', 'error', 'rate_limited', 'terminal', 'approval_requested', 'approval_resolved', 'interaction_submit_rejected', 'stream_event', 'conversation_snapshot', 'run_identity_bound'].includes(event.type)
   ) {
     return;
   }
@@ -179,6 +179,22 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
   };
 
   switch (event.type) {
+    case 'run_identity_bound': {
+      // Identity comes from this stream's scoped durable wait, never text or
+      // arrival order. Keep message IDs/tool/card state and all other turns.
+      if (!sessionIsOffscreen) ms.patchMessages(rows => rows.map(message => (
+        (message.runId || message.invocationId) === event.previousInvocationId
+          ? { ...message, invocationId: event.invocationId,
+            ...(message.runId ? { runId: event.invocationId } : {}) }
+          : message
+      )));
+      const activity = useStreamingStore.getState().getSessionActivity(event.sessionId);
+      if (activity?.runId === event.previousInvocationId) useStreamingStore.getState().updateActivity({
+        sessionId: event.sessionId, visible: !sessionIsOffscreen,
+        runId: event.invocationId, countEvent: false,
+      });
+      break;
+    }
     case 'activity':
       useStreamingStore.getState().updateActivity({
         sessionId: event.sessionId,

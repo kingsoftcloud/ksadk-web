@@ -998,6 +998,33 @@ describe('RunEngineImpl', () => {
     ]);
   });
 
+  it('publishes the durable AG-UI identity to the original owner and cached input before approval recovery', async () => {
+    const api = createApiFacade([]);
+    vi.stubGlobal('fetch', vi.fn(async (_url, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      const events = [
+        { type: 'RUN_STARTED', threadId: body.threadId, runId: body.runId },
+        { type: 'CUSTOM', name: 'ksadk.session_event', value: { family: 'interaction', family_version: 1,
+          session_id: body.threadId, run_id: 'durable-approval-run', seq: 1, event_id: 'wait-request',
+          event_type: 'interaction.requested', payload: {} } },
+        { type: 'RUN_FINISHED', threadId: body.threadId, runId: body.runId, outcome: { type: 'interrupt',
+          interrupts: [{id:'wait', reason:'approval', metadata:{interaction_v1:true,run_id:'durable-approval-run'}}] } },
+      ];
+      return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''),
+        {headers:{'content-type':'text/event-stream'}});
+    }));
+    const engine = createRunEngine(api);
+    engine.updateConfig({agentId:'a',apiFormats:['responses'],agentFramework:'langgraph',selectedModel:'',thinkingMode:'auto',
+      kernelCommandEventsEnabled:true,hostedChatTransport:{Protocol:'ag-ui',Runtime:'copilotkit',Endpoint:'/agui',Version:'1.0',
+        Capabilities:{A2UI:true,Interrupt:true,Cancel:true}}});
+    const onInvocationCreated = vi.fn();
+    engine.start({sessionId:'session',text:'approve once',attachments:[],onInvocationCreated});
+    await waitForEngineIdle(engine);
+    expect(onInvocationCreated).toHaveBeenCalledTimes(2);
+    expect(onInvocationCreated).toHaveBeenLastCalledWith('durable-approval-run');
+    expect(engine.activeInvocationId).toBe('durable-approval-run');
+  });
+
   it.each(['disconnect', 'early EOF'] as const)('replays the admitted AG-UI command after %s', async (failure) => {
     const sessionId = 'session-agui-replay';
     const commandId = 'admitted-agui-command';
