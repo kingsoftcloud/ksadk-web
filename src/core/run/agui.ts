@@ -198,7 +198,8 @@ export class AguiRunClient {
     abortController?: AbortController;
   }): Promise<AguiRunResult> {
     const epoch = ++this.executionEpoch;
-    const logicalRunId = this.logicalRunId || parameters.runId;
+    let logicalRunId = this.logicalRunId || parameters.runId;
+    let durableRunId: string | undefined;
     let acceptSnapshots = true;
     const messageIds = new Set<string>();
     const reasoningIds = new Set<string>();
@@ -218,6 +219,36 @@ export class AguiRunClient {
     const subscriber: AgentSubscriber = {
       onEvent: ({ event, messages }) => {
         if (parameters.abortController?.signal.aborted || epoch !== this.executionEpoch) return;
+        // The SDK scopes these facts to the admitted command. Its durable run
+        // differs from the AG-UI request ID. Bind before publishing the wait so
+        // approval recovery replaces this prefix instead of painting it twice.
+        const payload = event as unknown as Record<string, unknown>;
+        const envelope = asObject(payload.value);
+        const isSessionFact = eventType(event) === 'CUSTOM' && payload.name === 'ksadk.session_event'
+          && envelope.session_id === this.threadId && envelope.family_version === 1
+          && typeof envelope.event_type === 'string' && Number.isSafeInteger(envelope.seq)
+          && (envelope.family === 'interaction' || (envelope.family === 'control'
+            && ['mcp.authorization.requested', 'mcp.authorization.updated'].includes(String(envelope.event_type))));
+        const interrupts = asObject(payload.outcome).interrupts;
+        const barrierIds = eventType(event) === 'RUN_FINISHED'
+          && payload.threadId === this.threadId && payload.runId === parameters.runId && Array.isArray(interrupts)
+          ? interrupts.map(item => asObject(asObject(item).metadata))
+            .filter(metadata => metadata.interaction_v1 === true)
+            .map(metadata => metadata.run_id)
+          : [];
+        const candidate = isSessionFact ? envelope.run_id
+          : barrierIds.length > 0 && new Set(barrierIds).size === 1 ? barrierIds[0] : undefined;
+        if (typeof candidate === 'string' && candidate.trim()) {
+          // Never let a late/unrelated run take over an already-bound stream.
+          if (durableRunId && durableRunId !== candidate) return;
+          durableRunId = candidate;
+          if (logicalRunId !== candidate) {
+            this.onEvent({ type: 'run_identity_bound', sessionId: this.threadId,
+              previousInvocationId: logicalRunId, invocationId: candidate });
+            logicalRunId = candidate;
+            this.logicalRunId = candidate;
+          }
+        }
         if (eventType(event) === 'TEXT_MESSAGE_START') messageIds.add(eventMessageId(event, `${parameters.runId}:assistant`));
         if (eventType(event) === 'REASONING_MESSAGE_START') reasoningIds.add(eventMessageId(event, ''));
         const snapshot = textSnapshot(event);
@@ -239,7 +270,6 @@ export class AguiRunClient {
           if (last?.messageId === item.messageId && last.itemId === item.itemId) last.length += item.delta.length;
           else reasoningSegments.push({ messageId: item.messageId, itemId: item.itemId, length: item.delta.length });
         }
-        const payload = event as unknown as Record<string, unknown>;
         const value = asObject(payload.value);
         if (acceptSnapshots && epoch === this.executionEpoch && this.activeRunId === parameters.runId
           && eventType(event) === 'CUSTOM' && payload.name === 'ksadk.reasoning_message_snapshot'

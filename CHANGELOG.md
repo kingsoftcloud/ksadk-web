@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.25 - 2026-12-11
+
+- Keep approval recovery on the original assistant turn when AG-UI request IDs differ from durable runtime IDs.
+- Replace the pre-approval transcript atomically during replay, preserving tool calls, cards and other conversation turns.
+- Follow the existing live stream after approval and retain recovery after refresh or a disconnected stream.
+
 ## Unreleased
 
 ## 0.3.24 - 2026-12-11

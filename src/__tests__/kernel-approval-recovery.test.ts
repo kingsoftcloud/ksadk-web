@@ -7,6 +7,7 @@ import { useBootstrapStore } from '../stores/bootstrap.js';
 import { useSessionStore } from '../stores/session.js';
 import { useMessageStore } from '../stores/message.js';
 import { useStreamingStore } from '../stores/streaming.js';
+import { dispatchRunEventToStores } from '../core/run/dispatcher.js';
 import type { ApiFacade } from '../core/api/types.js';
 import type { UiCapabilities } from '../types/capabilities.js';
 import type { Interaction } from '../core/interaction/types.js';
@@ -60,4 +61,16 @@ describe('native approval/reload recovery',()=>{
     actions.followAcceptedInteraction({sessionId:'session',runId:'root-run-1'} as Interaction);
     expect(subscribe).not.toHaveBeenCalled();
   });
+  it.each(['running', 'waiting', 'ended'] as const)('follows the bound approval run with exactly one output owner (%s)', status => {
+    const subscribe = vi.fn(() => new Promise<ReadableStream<Uint8Array>>(() => {}));
+    const actions = lifecycle({ subscribeRunEvents: subscribe });
+    useStreamingStore.getState().setSessionStreaming('session', status !== 'ended');
+    useStreamingStore.getState().updateActivity({sessionId:'session',runId:'wire',source:'run',
+      status: status === 'ended' ? 'completed' : status});
+    dispatchRunEventToStores({type:'run_identity_bound',sessionId:'session',
+      previousInvocationId:'wire',invocationId:'root-run-1'});
+    actions.followAcceptedInteraction({sessionId:'session',runId:'root-run-1'} as Interaction);
+    expect(subscribe).toHaveBeenCalledTimes(status === 'ended' ? 1 : 0);
+  });
+
 });

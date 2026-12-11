@@ -319,7 +319,7 @@ export class RunEngineImpl implements RunEngine {
         agentId: this.config.agentId,
         threadId: sessionId,
         onEvent: (event) => {
-          if (event.type === 'text_replace' && (this.aguiClient !== client
+          if (['text_replace', 'run_identity_bound'].includes(event.type) && (this.aguiClient !== client
             || this.aguiThreadSessionId !== sessionId || this.activeSessionId !== sessionId)) return;
           this.emit(event);
         },
@@ -510,6 +510,13 @@ export class RunEngineImpl implements RunEngine {
             }
           });
           const observerSignal = canHandoff && signal ? AbortSignal.any([signal, observer.signal]) : signal;
+          const unsubscribeIdentity = this.subscribe(event => {
+            if (event.type === 'run_identity_bound' && event.sessionId === sessionId
+              && this.operationEpoch === operationEpoch && this.invocationId === event.previousInvocationId) {
+              this.publishInvocation(event.invocationId);
+              draft.onInvocationCreated?.(event.invocationId);
+            }
+          });
           let status: string | undefined;
           try {
             const result = await aguiClient.run(draft.text, invocationId, observerSignal, admitted => {
@@ -524,6 +531,7 @@ export class RunEngineImpl implements RunEngine {
             status = 'incomplete';
           } finally {
             if (unsubscribe) unsubscribe();
+            unsubscribeIdentity();
           }
           if (this.operationEpoch !== operationEpoch) return;
           if (status === 'incomplete' && commandId && this.config.kernelCommandEventsEnabled) {
