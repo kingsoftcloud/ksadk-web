@@ -27,3 +27,18 @@ describe('host processing presentation compatibility', () => {
     expect(html).not.toContain('raw result');
   });
 });
+
+
+it('omits empty finished reasoning while retaining the live thinking indicator and real reasoning', () => {
+  const message: Message = { id: 'empty-thought', role: 'model', content: '', timestamp: 1, blocks: [
+    { id: 'thought', type: 'thinking', source: 'provider_reasoning', content: '', status: 'done' },
+    { id: 'text', type: 'text', content: 'Final answer', status: 'done' },
+  ] };
+  const done = renderToStaticMarkup(createElement(ProcessingBlocksView, { message, isStreaming: false }));
+  expect(done).not.toContain('已思考');
+  expect(done).toContain('Final answer');
+  const live = { ...message, blocks: [{ ...message.blocks![0], status: 'streaming' as const }] };
+  expect(renderToStaticMarkup(createElement(ProcessingBlocksView, { message: live, isStreaming: true }))).toContain('正在思考');
+  const real = { ...message, blocks: [{ ...message.blocks![0], content: 'Actual provider reasoning' }] };
+  expect(renderToStaticMarkup(createElement(ProcessingBlocksView, { message: real, isStreaming: false }))).toContain('已思考');
+});

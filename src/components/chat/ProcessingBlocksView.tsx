@@ -113,6 +113,7 @@ function ThinkingDisclosure({ detailId, open, onToggle, generating = false, leng
 function ThinkingRow({ block, generating }: { block: ThinkingBlock; generating: boolean }) {
   const [open, setOpen] = useState(false);
   const detailId = `${block.id}-thinking-detail`;
+  if (!generating && !block.content.trim()) return null;
 
   // 默认折叠时不挂载正文，避免状态行变成不断闪动的预览。
   return (
