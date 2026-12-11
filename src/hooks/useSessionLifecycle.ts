@@ -4,6 +4,7 @@ import { bootstrapPresentationProfile } from '../core/conversation/agent.js';
 import { agentBlockRendererCatalog } from '../core/conversation/renderer-registry.js';
 import { createRunReplay } from '../core/run/replay.js';
 import { hydrateKernelRunHistory } from '../utils/kernel-run-history.js';
+import { hydrateRemoteItemHistory } from '../utils/remote-item-history.js';
 import { hydrateVisibleInteractionHistory } from '../utils/interaction-history.js';
 import { useCallback, useEffect, useRef } from 'react';
 import { useSessionStore, type SessionMessageHistory } from '../stores/session.js';
@@ -886,7 +887,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
           }
           return { session };
         })().catch(error => ({ error })) : undefined;
-        const items = messagesData.HistoryView === 'items-v1' || messagesData.HistoryView === 'timeline-v1'
+        let items = messagesData.HistoryView === 'items-v1' || messagesData.HistoryView === 'timeline-v1'
           ? itemPageRecords(messagesData, sessionId) : undefined;
         const prior = visitedItemsRef.current.get(sessionId);
         const sameLog = !historyReload && cachedHistory && prior && prior.agentId === agentIdRef.current
@@ -895,7 +896,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
           && prior.snapshot <= (messagesData.SnapshotSeqId ?? -1);
         const pinned = sameLog && prior.snapshot === messagesData.SnapshotSeqId && prior.continuation
           ? eventHistoryBySessionRef.current.get(sessionId) : undefined;
-        const itemTranscript = pinned?.itemProjection ?? (items && prependItemHistory(items, api, sessionId, messagesData, profile));
+        let itemTranscript = pinned?.itemProjection ?? (items && prependItemHistory(items, api, sessionId, messagesData, profile));
         // Joining raw deltas across an unobserved interval could manufacture
         // an incomplete canonical snapshot. Keep those older turns as rows
         // until the newer snapshot's opaque cursor actually fills the gap.
@@ -909,7 +910,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
           input: sameLog ? prior.input : undefined };
         if (visited) rememberSessionCache(visitedItemsRef.current, sessionId, visited, sessionId, SESSION_TRANSCRIPT_CACHE_SIZE);
         else visitedItemsRef.current.delete(sessionId);
-        const visibleItems = prefix.length && itemTranscript
+        let visibleItems = prefix.length && itemTranscript
           ? prependItemHistory(prefix.flat(), api, sessionId, messagesData, profile, itemTranscript) : itemTranscript;
         const fallbackHistory = mapBackendMessages(messagesData.Messages) as Message[];
         rememberSessionCache(
@@ -950,6 +951,18 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         // ListSessionMessages rows are cumulative snapshots and therefore only
         // a compatibility fallback for runs without canonical item identity.
         if (items) {
+          if (!pinned && profile === 'agent-block-v1' && capabilities.KernelSessionEventsByCommand === true) {
+            const hydrated = await hydrateRemoteItemHistory(api, sessionId, messagesData, history, isStillCurrentSession, signal);
+            if (!isStillCurrentSession()) return;
+            if (hydrated) {
+              items = hydrated;
+              itemTranscript = prependItemHistory(items, api, sessionId, messagesData, profile);
+              visibleItems = itemTranscript;
+              if (visited) visited.pages = [items];
+              history = preserveRecoveredUserInput(restoreEarlierTurns(itemTranscript.messages, earlierTurns, items[0]?.InvocationId), recoveredInput);
+              canonicalRunIds = itemTranscript.canonicalRunIds;
+            }
+          }
           const records = items.filter(item => !item.ContentRef).map(item => item.Event);
           rememberSessionCache(eventHistoryBySessionRef.current, sessionId, pinned ?? {
             itemProjection: itemTranscript, events: records, hasMore: messagesData.HasMore, loadedCount: items.length, total: items.length,
