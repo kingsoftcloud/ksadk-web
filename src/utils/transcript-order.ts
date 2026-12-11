@@ -133,8 +133,17 @@ export function mergeHistoryWithLive(
   const durableInputs = history.filter(message => message.role === 'user' && !isPendingInput(message));
   const durableRuns = new Set(durableInputs.map(runOf).filter(Boolean));
   const durableCommands = new Set(durableInputs.map(message => message.commandId).filter(Boolean));
-  const current = currentMessages.filter(message => !isPendingInput(message)
-    || (!durableRuns.has(runOf(message)) && !durableCommands.has(message.commandId)));
+  const historyRuns = new Set(history.map(runOf).filter(Boolean));
+  const current = currentMessages.filter((message, index) => {
+    if (!isPendingInput(message)) return true;
+    if (durableRuns.has(runOf(message)) || durableCommands.has(message.commandId)) return false;
+    // AG-UI wire IDs can differ from durable Kernel run IDs. An admitted
+    // echo preceding a newer visible turn belongs outside this history window
+    // until its own inbox/user row is paged in. Do not float it after older
+    // answers or drop inputs whose admission is still unknown.
+    return !message.commandId || !currentMessages.slice(index + 1).some(row => row.role === 'user'
+      && ((row.commandId && durableCommands.has(row.commandId)) || historyRuns.has(runOf(row))));
+  });
   // A session switch restores the local echo before the history request. It
   // can be unchanged for the entire request and still be absent upstream.
   const pending = current.filter(message => isPendingInput(message) && !history.some(row => row.id === message.id));

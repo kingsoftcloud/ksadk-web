@@ -104,6 +104,24 @@ describe('history/live merge', () => {
       .toEqual(['inbox:accepted-command', 'other']);
   });
 
+  it('does not float an admitted wire input through a newer durable history window', () => {
+    const [question, answer, nextQuestion, nextAnswer] = rounds();
+    const local = { ...question, id: 'wire-input', invocationId: 'wire-run', commandId: 'accepted-1',
+      eventType: 'optimistic_user_message', historyOrder: undefined };
+    const following = { ...nextQuestion, commandId: 'accepted-2' };
+    const current = [local, answer, following, nextAnswer];
+    // The older answer enters before its owning durable user row is paged in.
+    const partial = [answer, following, nextAnswer];
+    expect(ids(mergeHistoryWithLive(partial, current, current))).toEqual(['a1', 'q2', 'a2']);
+    // The admitted input is durable, and its own page restores the question.
+    const complete = [{ ...question, commandId: 'accepted-1' }, ...partial];
+    expect(ids(mergeHistoryWithLive(complete, current, current))).toEqual(['q1', 'a1', 'q2', 'a2']);
+    // Never discard an input whose admission is still unknown.
+    const unsent = { ...local, commandId: undefined };
+    expect(mergeHistoryWithLive(partial, [unsent, ...current.slice(1)], [unsent, ...current.slice(1)]))
+      .toContain(unsent);
+  });
+
   it('keeps an earlier local input before a newer partial history window after resume', () => {
     const [first, firstAnswer, second, secondAnswer] = rounds();
     const local = { ...first, id: 'local-1', eventType: 'optimistic_user_message', historyOrder: undefined };
