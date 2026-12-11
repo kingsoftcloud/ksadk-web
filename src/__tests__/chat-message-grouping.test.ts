@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 
 import { ChatMessageList } from '../components/chat/ChatMessageList.js';
-import { continuesAssistantTurn } from '../utils/chat-message-grouping.js';
+import { continuesAssistantTurn, continuesAssistantTurnAt } from '../utils/chat-message-grouping.js';
 import type { Message } from '../components/chat/types.js';
 
 const message = (overrides: Partial<Message>): Message => ({
@@ -56,4 +56,25 @@ describe('continuesAssistantTurn', () => {
     expect(html.split(header).length - 1).toBe(Number(showAgentHeader));
     expect(html).not.toContain('懒加载正文');
   });
+});
+
+
+it('keeps one assistant header across a same-run submitted A2UI card, while preserving user/run boundaries', () => {
+  const first = message({ id: 'tool', runId: 'original-run', content: '正在生成表单' });
+  const surface = message({ id: 'form', role: 'a2ui', runId: 'original-run',
+    aguiActivity: { surfaceId: 'confirmed', messages: [] } });
+  const answer = message({ id: 'resumed', runId: 'original-run', content: '已收到填写结果' });
+  expect(continuesAssistantTurnAt([first, surface, answer], 2)).toBe(true);
+  expect(continuesAssistantTurnAt([surface, answer], 1)).toBe(false);
+  expect(continuesAssistantTurnAt([first, { ...surface, runId: 'other-run' }, answer], 2)).toBe(false);
+  expect(continuesAssistantTurnAt([first, message({ role: 'user', runId: 'original-run' }), surface, answer], 3)).toBe(false);
+  const html = renderToStaticMarkup(createElement(ChatMessageList, {
+    agentName: 'Test agent', messages: [first, surface, answer], isMobile: false, isStreaming: false,
+    activity: null, contextIndicator: null, scrollRef: { current: null },
+    onOpenAttachmentPreview: () => {}, onRespondToApproval: () => {},
+    onSubmitFeedback: () => {}, onDeleteFeedback: () => {},
+  }));
+  expect(html.split('data-slot="assistant-header"').length - 1).toBe(1);
+  expect(html).toContain('正在生成表单');
+  expect(html).toContain('已收到填写结果');
 });

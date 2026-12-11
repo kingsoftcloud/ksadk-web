@@ -44,7 +44,7 @@ import { copyTextToClipboard } from '../../utils/clipboard.js';
 import { formatDate } from '../../utils/session-helpers.js';
 import { calculateVirtualMessageWindow, createVirtualMessageLayout } from '../../utils/message-virtualization.js';
 import { distanceFromBottom, shouldShowScrollToBottom } from '../../utils/chat-scroll.js';
-import { continuesAssistantTurn } from '../../utils/chat-message-grouping.js';
+import { continuesAssistantTurnAt } from '../../utils/chat-message-grouping.js';
 
 import type { RunActivity } from '../../stores/streaming.js';
 import type { SessionCheckpoint } from '../../stores/checkpoint.js';
@@ -1235,7 +1235,7 @@ export function ChatMessageList({
   const remainingDistance = distanceFromBottom(viewport);
   const showScrollToBottom = shouldShowScrollToBottom(viewport);
   const showAssistantHeaderAt = (index: number) =>
-    showAgentHeader && !continuesAssistantTurn(messages[index - 1], messages[index]);
+    showAgentHeader && !continuesAssistantTurnAt(messages, index);
 
   return (
     <div
