@@ -314,6 +314,11 @@ export class AguiRunClient {
       events.push({ type: 'text_delta', messageId: this.runMessageIds.get(runId) || messageId, delta: String(payload.delta || '') });
     } else if (type === 'TEXT_MESSAGE_END') {
       events.push({ type: 'activity', phase: '生成回复内容', status: 'running' });
+    } else if (type === 'REASONING_MESSAGE_START') {
+      // Reasoning can precede the first text item. Give that row the same
+      // logical turn identity so tools and text do not create another heading.
+      events.push({ type: 'assistant_message_created',
+        messageId: this.runMessageIds.get(runId) || messageId, invocationId: logicalRunId });
     } else if (type === 'REASONING_MESSAGE_CONTENT') {
       events.push({ type: 'reasoning_delta', messageId: this.runMessageIds.get(runId) || messageId,
         itemId: messageId, delta: String(payload.delta || '') });
@@ -334,7 +339,11 @@ export class AguiRunClient {
     } else if (type === 'TOOL_CALL_RESULT') {
       const toolCallId = String(payload.toolCallId || 'tool');
       const tool = this.tools.get(toolCallId) || { name: 'tool', args: '' };
-      events.push({ type: 'tool_result', messageId: this.runMessageIds.get(runId) || `${runId}:assistant`, name: tool.name, output: String(payload.content || '') });
+      const toolMessageId = this.runMessageIds.get(runId) || `${runId}:assistant`;
+      events.push(
+        { type: 'assistant_message_created', messageId: toolMessageId, invocationId: logicalRunId },
+        { type: 'tool_result', messageId: toolMessageId, name: tool.name, output: String(payload.content || '') },
+      );
     } else if (type === 'CUSTOM' && payload.name === 'ksadk.session_event') {
       const envelope = asObject(payload.value);
       const isAuthorization = envelope.family === 'control'
@@ -393,9 +402,11 @@ export class AguiRunClient {
             ?? metadata.args
             ?? tool?.args,
           );
+          const approvalMessageId = this.runMessageIds.get(runId) || `${runId}:assistant`;
+          events.push({ type: 'assistant_message_created', messageId: approvalMessageId, invocationId: logicalRunId });
           events.push({
             type: 'approval_requested',
-            messageId: this.runMessageIds.get(runId) || `${runId}:assistant`,
+            messageId: approvalMessageId,
             approvalRequestId: interrupt.id,
             protocol: 'ag-ui',
             ...(interrupt.responseSchema ? { requestSchema: interrupt.responseSchema } : {}),

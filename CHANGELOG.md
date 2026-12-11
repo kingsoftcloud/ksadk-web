@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.3.24 - 2026-12-11
+
+- Keep reasoning, text and tool rows in their original order when reading grouped conversation history across pages.
+- Apply authoritative AG-UI reasoning corrections to their existing blocks without duplicating thinking or replacing unrelated messages.
+- Show one assistant heading for each user turn across streamed reasoning, tools, text and approval recovery.
+
 ## 0.3.23 - 2026-12-10
 
 - Load long conversation timelines without waiting for the full reasoning text. Open a reasoning row to read its complete text on demand.
