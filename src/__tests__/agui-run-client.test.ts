@@ -237,7 +237,7 @@ describe('AguiRunClient', () => {
       forwardedProps: { injectA2UITool: true },
     });
     expect(projected).toContainEqual({ type: 'text_delta', messageId: 'message-1', delta: 'hello' });
-    expect(projected).toContainEqual({ type: 'reasoning_delta', messageId: 'reasoning-1', delta: 'plan' });
+    expect(projected).toContainEqual({ type: 'reasoning_delta', messageId: 'reasoning-1', itemId: 'reasoning-1', delta: 'plan' });
     expect(projected).toContainEqual({ type: 'tool_result', messageId: 'message-1', name: 'lookup', output: 'ok' });
     expect(projected).toContainEqual({
       type: 'agui_activity',
