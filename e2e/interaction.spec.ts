@@ -1,5 +1,25 @@
 import { expect, test } from '@playwright/test';
 
+test('AG-UI shows an expandable A2A card while the remote agent is running and keeps it after completion', async ({ page }, info) => {
+  await page.goto('/e2e/fixtures/agui-agent-block.html');
+  await page.getByRole('button', { name: 'Run A2A', exact: true }).click();
+  const card = page.getByTestId('agent-block');
+  await expect(card).toHaveCount(1);
+  await expect(card.getByRole('status')).toHaveText('正在处理');
+  await expect(page.getByText('Root final answer', { exact: true })).toHaveCount(0);
+  await card.getByRole('button').first().click();
+  await expect(card.getByTestId('agent-block-summary')).toHaveCount(0);
+  await expect(card.getByRole('button', { name: /query_metrics/ })).toBeVisible();
+  await page.screenshot({ path: info.outputPath('a2a-card-while-running.png'), fullPage: true });
+  await page.getByRole('button', { name: 'Complete remote run', exact: true }).click();
+  await expect(card).toHaveCount(1);
+  await expect(card.getByRole('status')).toHaveText('已完成');
+  await card.getByRole('button').first().click();
+  await expect(card.getByTestId('agent-block-summary')).toBeVisible();
+  await expect(page.getByText('Root final answer', { exact: true })).toHaveCount(1);
+  await expect(page.locator('[data-slot="assistant-header"]')).toHaveCount(1);
+});
+
 for (const width of [1280, 390]) {
   test(`assistant fragments stay compact during streaming and history replay (${width}px)`, async ({ page }, info) => {
     await page.setViewportSize({ width, height: 1000 });

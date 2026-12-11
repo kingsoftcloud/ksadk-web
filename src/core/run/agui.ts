@@ -9,6 +9,7 @@ import type { RunEvent } from './types.js';
 import { a2uiAgentContext, normalizeA2uiOperations } from './a2ui.js';
 import { defaultA2uiCatalogRegistry, type A2uiCatalogRegistry } from '../a2ui/registry.js';
 import { isTerminalInteraction, type Interaction } from '../interaction/types.js';
+import { createRunReplay } from './replay.js';
 
 type AguiRunStatus = 'completed' | 'interrupted' | 'failed' | 'cancelled' | 'incomplete';
 
@@ -87,6 +88,8 @@ export class AguiRunClient {
   private readonly threadId: string;
   private forwardedProps: Record<string, unknown>;
   private catalogRegistry: A2uiCatalogRegistry;
+  private runtimeReplay?: ReturnType<typeof createRunReplay>;
+  private runtimeReplayRunId = '';
 
   constructor(options: AguiRunClientOptions) {
     this.agent = new HttpAgent({
@@ -135,6 +138,8 @@ export class AguiRunClient {
   async run(text: string, runId: string, signal?: AbortSignal, onAdmission?: (commandId: string) => void): Promise<AguiRunResult> {
     this.activeRunId = runId;
     this.logicalRunId = runId;
+    this.runtimeReplay = undefined;
+    this.runtimeReplayRunId = '';
     this.agent.addMessage({
       id: `${runId}:user`,
       role: 'user',
@@ -224,6 +229,13 @@ export class AguiRunClient {
         // approval recovery replaces this prefix instead of painting it twice.
         const payload = event as unknown as Record<string, unknown>;
         const envelope = asObject(payload.value);
+        const frame = asObject(envelope.payload);
+        const isRuntimeFact = asObject(this.forwardedProps['ksadk.presentation']).profile === 'agent-block-v1'
+          && eventType(event) === 'CUSTOM' && payload.name === 'ksadk.session_event'
+          && envelope.session_id === this.threadId && envelope.family === 'runtime' && envelope.family_version === 2
+          && Number.isSafeInteger(envelope.seq) && Number(envelope.seq) > 0
+          && frame.schema_version === 2 && frame.run_id === envelope.run_id
+          && typeof frame.event_type === 'string' && /^(item|run)\./.test(frame.event_type);
         const isSessionFact = eventType(event) === 'CUSTOM' && payload.name === 'ksadk.session_event'
           && envelope.session_id === this.threadId && envelope.family_version === 1
           && typeof envelope.event_type === 'string' && Number.isSafeInteger(envelope.seq)
@@ -236,7 +248,7 @@ export class AguiRunClient {
             .filter(metadata => metadata.interaction_v1 === true)
             .map(metadata => metadata.run_id)
           : [];
-        const candidate = isSessionFact ? envelope.run_id
+        const candidate = isSessionFact || isRuntimeFact ? envelope.run_id
           : barrierIds.length > 0 && new Set(barrierIds).size === 1 ? barrierIds[0] : undefined;
         if (typeof candidate === 'string' && candidate.trim()) {
           // Never let a late/unrelated run take over an already-bound stream.
@@ -248,6 +260,22 @@ export class AguiRunClient {
             logicalRunId = candidate;
             this.logicalRunId = candidate;
           }
+        }
+        if (isRuntimeFact && typeof envelope.run_id === 'string' && envelope.run_id.trim()) {
+          if (!this.runtimeReplay || this.runtimeReplayRunId !== envelope.run_id) {
+            this.runtimeReplayRunId = envelope.run_id;
+            this.runtimeReplay = createRunReplay(this.threadId, envelope.run_id, 'agent-block-v1');
+          }
+          // The same admitted AG-UI response carries the durable items. Once
+          // accepted, this reducer owns the transcript; the standard AG-UI
+          // events remain available to HttpAgent without painting a second lane.
+          this.runtimeReplay({ EventId: String(envelope.event_id || ''), EventType: String(envelope.event_type || ''),
+            SessionId: this.threadId, InvocationId: envelope.run_id, SeqId: Number(envelope.seq),
+            Content: { runtime_event: frame } }, result => this.onEvent({
+              type: 'conversation_snapshot', sessionId: this.threadId, result,
+              replacesInvocationId: parameters.runId,
+            }));
+          return;
         }
         if (eventType(event) === 'TEXT_MESSAGE_START') messageIds.add(eventMessageId(event, `${parameters.runId}:assistant`));
         if (eventType(event) === 'REASONING_MESSAGE_START') reasoningIds.add(eventMessageId(event, ''));
@@ -291,7 +319,10 @@ export class AguiRunClient {
           });
         }
         if (result.status) status = result.status;
-        result.events.forEach((item) => this.onEvent(item));
+        result.events.filter(item => !this.runtimeReplay || ![
+          'assistant_message_created', 'text_delta', 'text_replace', 'text_final',
+          'reasoning_delta', 'reasoning_snapshot', 'tool_upsert', 'tool_result', 'agui_activity',
+        ].includes(item.type)).forEach((item) => this.onEvent(item));
       },
       onCustomEvent: ({ event, messages }) => {
         const snapshot = textSnapshot(event);

@@ -333,6 +333,8 @@ export class RunEngineImpl implements RunEngine {
       modelMetadata: this.config.selectedModelMetadata || undefined,
       modelOptions: buildModelOptionsFromThinkingMode(normalizeThinkingMode(this.config.thinkingMode)),
       toolApprovalMode: this.config.permissionMode || 'risk',
+      ...(this.config.kernelSessionEventsEnabled && this.config.presentationProfile === 'agent-block-v1'
+        ? { 'ksadk.presentation': { profile: 'agent-block-v1' } } : {}),
     }, this.config.a2uiCatalogRegistry);
     return this.aguiClient;
   }
