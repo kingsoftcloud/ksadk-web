@@ -629,7 +629,10 @@ export function rebuildPersistedSessionHistory(
         state, presentation, runId,
         cursor: Math.max(...frames.map(frame => Number(frame.seq || 0))),
       }).messages.map((message, index) => {
-        const first = frames.find(frame => frame.item_id === message.itemId
+        // Agent-block rows use a qualified [run, scope, item] identity. Both
+        // profiles must retain the item's position, not the root run's start.
+        const first = frames.find(frame => (frame.item_id === message.itemId
+          || JSON.stringify([frame.run_id, frame.scope_id, frame.item_id]) === message.itemId)
           && (!message.scopeId || frame.scope_id === message.scopeId)) || frames[0];
         return { ...message, invocationId: runId, timestamp: timestamp + index,
           historyOrder: { seq: Number(first.seq), index } };

@@ -10,9 +10,9 @@ the KSADK embedded static UI.
   and keeps private deployment shell files such as Docker, nginx, Helm, image
   tags, and runtime environment injection outside this repository.
 
-## Upgrade to 0.3.23
+## Upgrade to 0.3.24
 
-Install the release with `npm install --save-exact @kingsoftcloud/ksadk-web@0.3.23`. This release speeds up long conversation history by loading reasoning when expanded, while preserving the order of messages and tool calls. See the [changelog](CHANGELOG.md) for details.
+Install the release with `npm install --save-exact @kingsoftcloud/ksadk-web@0.3.24`. This release preserves reasoning, tool and text order in grouped history, applies AG-UI reasoning corrections, and keeps one assistant heading per user turn. Complete reasoning remains available on demand. See the [changelog](CHANGELOG.md) for details.
 
 ## Public Demo
 

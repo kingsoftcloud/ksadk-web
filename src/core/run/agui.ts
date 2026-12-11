@@ -201,6 +201,8 @@ export class AguiRunClient {
     const logicalRunId = this.logicalRunId || parameters.runId;
     let acceptSnapshots = true;
     const messageIds = new Set<string>();
+    const reasoningIds = new Set<string>();
+    const reasoningSegments: Array<{ messageId: string; itemId: string; length: number }> = [];
     const textSnapshot = (event: BaseEvent): TextSnapshot | null => {
       if (!acceptSnapshots || epoch !== this.executionEpoch || this.activeRunId !== parameters.runId
         || parameters.abortController?.signal.aborted) return null;
@@ -217,6 +219,7 @@ export class AguiRunClient {
       onEvent: ({ event, messages }) => {
         if (parameters.abortController?.signal.aborted || epoch !== this.executionEpoch) return;
         if (eventType(event) === 'TEXT_MESSAGE_START') messageIds.add(eventMessageId(event, `${parameters.runId}:assistant`));
+        if (eventType(event) === 'REASONING_MESSAGE_START') reasoningIds.add(eventMessageId(event, ''));
         const snapshot = textSnapshot(event);
         if (snapshot && messages.some(message => message.id === snapshot.messageId && message.role === 'assistant')) {
           this.onEvent({ type: 'text_replace', messageId: snapshot.messageId, text: snapshot.content, sessionId: this.threadId });
@@ -230,6 +233,33 @@ export class AguiRunClient {
           });
         }
         const result = this.project(event, parameters.runId, Boolean(parameters.resume?.length), logicalRunId);
+        for (const item of result.events) {
+          if (item.type !== 'reasoning_delta' || !item.itemId) continue;
+          const last = reasoningSegments.at(-1);
+          if (last?.messageId === item.messageId && last.itemId === item.itemId) last.length += item.delta.length;
+          else reasoningSegments.push({ messageId: item.messageId, itemId: item.itemId, length: item.delta.length });
+        }
+        const payload = event as unknown as Record<string, unknown>;
+        const value = asObject(payload.value);
+        if (acceptSnapshots && epoch === this.executionEpoch && this.activeRunId === parameters.runId
+          && eventType(event) === 'CUSTOM' && payload.name === 'ksadk.reasoning_message_snapshot'
+          && value.version === 1 && value.threadId === this.threadId && value.runId === parameters.runId
+          && typeof value.messageId === 'string' && reasoningIds.has(value.messageId)
+          && typeof value.content === 'string') {
+          const segments = reasoningSegments.filter(segment => segment.itemId === value.messageId);
+          const owners = new Map<string, string>();
+          let offset = 0;
+          for (const [index, segment] of segments.entries()) {
+            const end = index === segments.length - 1 ? value.content.length : offset + segment.length;
+            const text = value.content.slice(offset, end);
+            offset = end;
+            segment.length = text.length;
+            owners.set(segment.messageId, (owners.get(segment.messageId) || '') + text);
+          }
+          for (const [messageId, text] of owners) this.onEvent({
+            type: 'reasoning_snapshot', messageId, itemId: value.messageId, text, sessionId: this.threadId,
+          });
+        }
         if (result.status) status = result.status;
         result.events.forEach((item) => this.onEvent(item));
       },
@@ -284,8 +314,14 @@ export class AguiRunClient {
       events.push({ type: 'text_delta', messageId: this.runMessageIds.get(runId) || messageId, delta: String(payload.delta || '') });
     } else if (type === 'TEXT_MESSAGE_END') {
       events.push({ type: 'activity', phase: '生成回复内容', status: 'running' });
+    } else if (type === 'REASONING_MESSAGE_START') {
+      // Reasoning can precede the first text item. Give that row the same
+      // logical turn identity so tools and text do not create another heading.
+      events.push({ type: 'assistant_message_created',
+        messageId: this.runMessageIds.get(runId) || messageId, invocationId: logicalRunId });
     } else if (type === 'REASONING_MESSAGE_CONTENT') {
-      events.push({ type: 'reasoning_delta', messageId: this.runMessageIds.get(runId) || messageId, delta: String(payload.delta || '') });
+      events.push({ type: 'reasoning_delta', messageId: this.runMessageIds.get(runId) || messageId,
+        itemId: messageId, delta: String(payload.delta || '') });
     } else if (type === 'TOOL_CALL_START') {
       const toolCallId = String(payload.toolCallId || 'tool');
       this.tools.set(toolCallId, { name: String(payload.toolCallName || 'tool'), args: '' });
@@ -303,7 +339,11 @@ export class AguiRunClient {
     } else if (type === 'TOOL_CALL_RESULT') {
       const toolCallId = String(payload.toolCallId || 'tool');
       const tool = this.tools.get(toolCallId) || { name: 'tool', args: '' };
-      events.push({ type: 'tool_result', messageId: this.runMessageIds.get(runId) || `${runId}:assistant`, name: tool.name, output: String(payload.content || '') });
+      const toolMessageId = this.runMessageIds.get(runId) || `${runId}:assistant`;
+      events.push(
+        { type: 'assistant_message_created', messageId: toolMessageId, invocationId: logicalRunId },
+        { type: 'tool_result', messageId: toolMessageId, name: tool.name, output: String(payload.content || '') },
+      );
     } else if (type === 'CUSTOM' && payload.name === 'ksadk.session_event') {
       const envelope = asObject(payload.value);
       const isAuthorization = envelope.family === 'control'
@@ -362,9 +402,11 @@ export class AguiRunClient {
             ?? metadata.args
             ?? tool?.args,
           );
+          const approvalMessageId = this.runMessageIds.get(runId) || `${runId}:assistant`;
+          events.push({ type: 'assistant_message_created', messageId: approvalMessageId, invocationId: logicalRunId });
           events.push({
             type: 'approval_requested',
-            messageId: this.runMessageIds.get(runId) || `${runId}:assistant`,
+            messageId: approvalMessageId,
             approvalRequestId: interrupt.id,
             protocol: 'ag-ui',
             ...(interrupt.responseSchema ? { requestSchema: interrupt.responseSchema } : {}),
