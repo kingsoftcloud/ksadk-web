@@ -682,6 +682,32 @@ test('rebuilds persisted canonical history once instead of rendering every cumul
   await expect(page.getByText('唯一思考过程', { exact: true })).toHaveCount(1);
 });
 
+test('opens the latest visible reply when terminal-only pages fill the initial history window', async ({ page }) => {
+  await installReconnectFixture(page, { completedSession: true });
+  const answer = '最新预算已核对。';
+  const cursors = [];
+  await page.route('**/ListSessionMessages', async route => {
+    const req = route.request().postDataJSON();
+    if (req.SessionId !== SESSION_ID) return route.fallback();
+    const seq = req.ItemCursor === undefined ? 6 : Number(req.ItemCursor);
+    cursors.push(seq);
+    if (req.ItemCursor) {
+      expect(req.HistoryEpoch).toBe('pinned');
+      expect(req.SnapshotSeqId).toBe(6);
+    }
+    const Event = canonicalRuntimeRecord(seq === 1
+      ? { seqId: seq, eventType: 'item.completed', itemId: 'answer', itemKind: 'message', nativeKind: 'agentMessage', text: answer }
+      : { seqId: seq, eventType: 'run.completed', frame: { scope_id: 'root' } });
+    await route.fulfill({ json: envelope({ HistoryView: 'items-v1', HistoryEpoch: 'pinned',
+      SnapshotSeqId: 6, LatestSeqId: seq, CursorSource: 'runtime', Messages: [],
+      Items: [{ ItemId: Event.EventId, SeqId: seq, EventType: Event.EventType, Event }],
+      HasMore: seq > 1, NextItemCursor: seq > 1 ? String(seq - 1) : null }) });
+  });
+  await page.goto('/');
+  await expect(page.getByText(answer, { exact: true })).toHaveCount(1);
+  expect(cursors).toEqual([6, 5, 4, 3, 2, 1]);
+});
+
 test('paging through one assistant item preserves both tool boundaries and results', async ({ page }) => {
   await installReconnectFixture(page, { completedSession: true });
   const input = '请检查备份并确认恢复点。';

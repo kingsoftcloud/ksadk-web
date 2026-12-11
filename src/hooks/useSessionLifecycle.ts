@@ -799,7 +799,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
           includeAttachments: true,
           signal,
         };
-        const messagesData = await readPreparedHistory(
+        let messagesData = await readPreparedHistory(
           () => api.listSessionMessages(sessionId, messageOptions),
           { isCurrent: isStillCurrentSession, signal, onPreparing: () => {
             const previous = useSessionStore.getState().messageHistory[sessionId];
@@ -897,6 +897,21 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         const pinned = sameLog && prior.snapshot === messagesData.SnapshotSeqId && prior.continuation
           ? eventHistoryBySessionRef.current.get(sessionId) : undefined;
         let itemTranscript = pinned?.itemProjection ?? (items && prependItemHistory(items, api, sessionId, messagesData, profile));
+        // A byte-limited tail can contain only terminal or internal records.
+        // Keep the initial loading state until the pinned history yields a row.
+        while (!pinned && items && itemTranscript && !itemTranscript.messages.length && messagesData.HasMore) {
+          const options = { ...messageOptions, historyView: messagesData.HistoryView,
+            itemCursor: messagesData.NextItemCursor!, historyEpoch: messagesData.HistoryEpoch,
+            snapshotSeqId: messagesData.SnapshotSeqId, cursorSource: messagesData.CursorSource };
+          const read = (request: ListSessionMessagesOptions) => readPreparedHistory(
+            () => api.listSessionMessages(sessionId, request), { isCurrent: isStillCurrentSession, signal });
+          const older = await readOlderItemBatch(api, sessionId, options, itemTranscript, profile, read, await read(options));
+          if (!isStillCurrentSession()) return;
+          items = older.items.concat(items);
+          itemTranscript = older.projection;
+          messagesData = { ...messagesData, Items: items, HasMore: older.page.HasMore,
+            NextItemCursor: older.page.NextItemCursor, NextCursor: older.page.NextCursor };
+        }
         // Joining raw deltas across an unobserved interval could manufacture
         // an incomplete canonical snapshot. Keep those older turns as rows
         // until the newer snapshot's opaque cursor actually fills the gap.
