@@ -575,6 +575,9 @@ export function FeedbackControls({
   const [comment, setComment] = useState(message.feedback?.comment || '');
   const feedbackAvailable = shouldRenderFeedbackControls(message, isStreaming, isLastMessage);
   const copyAvailable = message.role === 'model' && Boolean(message.content?.trim()) && !(isStreaming && isLastMessage);
+  // Intermediate text fragments still offer copy on hover/focus, but an
+  // invisible copy-only toolbar must not create a blank row between tools.
+  const floatingCopy = !alwaysVisible && !feedbackAvailable && !isLastMessage;
   const pending = Boolean(message.feedback?.pending);
   const rating = message.feedback?.rating;
 
@@ -594,8 +597,10 @@ export function FeedbackControls({
 
   return (
     <div
+      data-slot="message-actions"
       className={cn(
-        'mt-2 flex flex-col gap-2 transition-opacity duration-150 focus-within:opacity-100',
+        'flex flex-col gap-2 transition-opacity duration-150 focus-within:opacity-100',
+        floatingCopy ? 'absolute right-4 top-0 z-10 rounded-full bg-background/95' : 'mt-2',
         alwaysVisible ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
       )}
     >
@@ -704,7 +709,7 @@ function AssistantMessageFrame({ agentName, showAgentHeader, children }: {
   children: ReactNode;
 }) {
   return (
-    <div data-slot="assistant-message" className="group mx-auto mb-3 w-full max-w-[60rem] px-2 sm:px-4">
+    <div data-slot="assistant-message" className="group relative mx-auto mb-3 w-full max-w-[60rem] px-2 sm:px-4">
       {showAgentHeader && (
         <div data-slot="assistant-header" className="mb-1.5 flex items-center gap-2 text-xs text-text-muted">
           <Bot className="w-3.5 h-3.5" />

@@ -452,7 +452,7 @@ export function ProcessingBlocksView({
 }: ProcessingBlocksViewProps) {
   const blocks: ProcessingBlock[] = message.blocks ?? [];
   return (
-    <div className={cn('mb-3 min-w-0', className)} data-slot="processing-blocks">
+    <div className={cn('min-w-0', className)} data-slot="processing-blocks">
       {blocks.map((block) => {
         const rendered = renderProcessingBlock?.(block, message);
         if (rendered !== undefined) return <Fragment key={block.id}>{rendered}</Fragment>;
