@@ -104,6 +104,18 @@ describe('history/live merge', () => {
       .toEqual(['inbox:accepted-command', 'other']);
   });
 
+  it('keeps an earlier local input before a newer partial history window after resume', () => {
+    const [first, firstAnswer, second, secondAnswer] = rounds();
+    const local = { ...first, id: 'local-1', eventType: 'optimistic_user_message', historyOrder: undefined };
+    const current = [local, firstAnswer, second, secondAnswer];
+    const history = [second, secondAnswer];
+    const merged = mergeHistoryWithLive(history, current, current);
+    expect(ids(merged)).toEqual(['local-1', 'q2', 'a2']);
+    expect(merged[0]).toBe(local);
+    // Hydrating the earlier durable page replaces only its own local echo.
+    expect(ids(mergeHistoryWithLive(rounds(), merged, merged))).toEqual(['q1', 'a1', 'q2', 'a2']);
+  });
+
   it('keeps cached inputs across a stale session reload and replaces each with its own durable echo', () => {
     const [first, firstAnswer, second, secondAnswer] = rounds();
     const local = { ...second, id: 'local-2', eventType: 'optimistic_user_message', historyOrder: undefined };

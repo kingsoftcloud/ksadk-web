@@ -143,8 +143,17 @@ export function mergeHistoryWithLive(
     for (const input of pending) {
       const run = runOf(input);
       const first = run ? history.findIndex(message => runOf(message) === run) : -1;
-      if (first < 0) history.push(input);
-      else history.splice(first, 0, input);
+      if (first >= 0) history.splice(first, 0, input);
+      else {
+        // A newest-first page may omit this earlier submitted turn entirely.
+        // Retain its position before the next visible turn instead of moving
+        // the question behind that turn's answer after an approval resumes.
+        const following = current.slice(current.indexOf(input) + 1).find(row =>
+          history.some(item => item.id === row.id || (runOf(row) && runOf(item) === runOf(row))));
+        const next = following ? history.findIndex(item => item.id === following.id
+          || (runOf(following) && runOf(item) === runOf(following))) : -1;
+        history.splice(next < 0 ? history.length : next, 0, input);
+      }
     }
     history = orderTranscript(history);
   }

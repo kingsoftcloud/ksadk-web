@@ -7,6 +7,7 @@
 - Keep reasoning, text and tool rows in their original order when reading grouped conversation history across pages.
 - Apply authoritative AG-UI reasoning corrections to their existing blocks without duplicating thinking or replacing unrelated messages.
 - Show one assistant heading for each user turn across streamed reasoning, tools, text and approval recovery.
+- Keep earlier local user inputs before newer history pages when approval recovery refreshes a partial transcript.
 
 ## 0.3.23 - 2026-12-10
 
