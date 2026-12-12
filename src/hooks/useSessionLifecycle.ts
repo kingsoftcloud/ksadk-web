@@ -449,7 +449,17 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       const nativeRecovery = capabilities.KernelSessionEventsByCommand === true;
       const profile = bootstrapPresentationProfile(capabilities.ConversationSurface, agentBlockRendererCatalog);
       const replay = createRunReplay(options.sessionId, options.invocationId, profile);
-      const itemsHistory = useSessionStore.getState().messageHistory[options.sessionId]?.historyView === 'items-v1';
+      const history = useSessionStore.getState().messageHistory[options.sessionId];
+      const itemsHistory = history?.historyView === 'items-v1';
+      // Kernel replay needs the run descriptor from sequence zero, but its
+      // early snapshots must not replace a newer, already painted item page.
+      // Control-plane cursors and server anchors have a different sequence.
+      const pinnedRuntime = (itemsHistory || history?.historyView === 'timeline-v1')
+        && history.cursorSource === 'runtime' && history.cursorCompatibleWithRuntime !== false
+        && history.historyEpochSource !== 'server-event-anchor';
+      const visibleThrough = nativeRecovery
+        ? (pinnedRuntime ? history.snapshotSeqId ?? 0 : 0)
+        : options.afterSeqId;
       const cache = eventHistoryBySessionRef.current.get(options.sessionId);
       const frames = itemsHistory && !nativeRecovery
         ? (cache?.events || []).filter(event => event.InvocationId === options.invocationId
@@ -487,9 +497,8 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         useStreamingStore.getState().updateActivity({
           sessionId: options.sessionId, status: 'running', phase: '正在处理', countEvent: false,
         });
-        const transcriptOwned = (nativeRecovery || itemsHistory) && replay(event, result => {
-          // During catch-up, the visible history already covers this prefix.
-          if (nativeRecovery || seq >= options.afterSeqId) dispatchRunEventToStores({
+        const transcriptOwned = (nativeRecovery || itemsHistory) && replay(event, seq < visibleThrough ? undefined : result => {
+          dispatchRunEventToStores({
             type: 'conversation_snapshot', sessionId: options.sessionId, result,
           });
         });
