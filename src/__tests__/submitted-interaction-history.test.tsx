@@ -63,6 +63,27 @@ describe('approval identities on replayed tool blocks', () => {
     }
   });
 
+  it('does not rescan every message and approval for each history row', () => {
+    const count = 400;
+    let messageReads = 0;
+    let recordReads = 0;
+    const records = Array.from({ length: count }, (_, i) => ({
+      ...review('review-' + i, 'run-' + i),
+      extensions: { get call_id() { recordReads++; return i % 2 ? 'call-1' : 'different'; } },
+    }));
+    const messages = records.map((_, i) => ({
+      ...toolRow('row-' + i),
+      get runId() { messageReads++; return 'run-' + i; },
+    }));
+    // Half already have a matching tool. The other half need a fallback row.
+    const result = missingSubmittedInputHistory(messages, records);
+    expect(result.size).toBe(count / 2);
+    expect(result.get('row-0')?.[0].interaction.interactionId).toBe('review-0');
+    expect(result.has('row-1')).toBe(false);
+    expect(messageReads).toBeLessThan(count * 12);
+    expect(recordReads).toBeLessThan(count * 12);
+  });
+
   it('uses an invocation alias and leaves an ambiguous call unbound without an explicit review ID', () => {
     const current = { ...toolRow('alias'), invocationId: 'newer' };
     const blocks = (records: Interaction[]) => renderToStaticMarkup(
