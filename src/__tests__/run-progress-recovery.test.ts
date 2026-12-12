@@ -133,6 +133,15 @@ const aguiCaps = {
   },
 } as UiCapabilities;
 
+const responsesCaps = {
+  ...caps,
+  HostedChat: {
+    Enabled: true, PreferredTransport: 'responses',
+    Transports: [{ Protocol: 'responses', Runtime: 'ksadk', Endpoint: '/v1/responses',
+      Version: 'v1', Capabilities: { Interrupt: true, Cancel: false } }],
+  },
+} as UiCapabilities;
+
 function kernelStatus(fields: Record<string, unknown>) {
   return {
     schema_version: 1,
@@ -159,10 +168,10 @@ function terminalStream() {
   });
 }
 
-describe('Kernel AG-UI restore after a page reload', () => {
+describe.each([['AG-UI', aguiCaps], ['Responses', responsesCaps]] as const)('Kernel %s restore after a page reload', (_, transportCaps) => {
   beforeEach(() => {
     useBootstrapStore.getState().setAgentId('agent');
-    useBootstrapStore.getState().setCapabilities(aguiCaps);
+    useBootstrapStore.getState().setCapabilities(transportCaps);
     useSessionStore.getState().setCurrentSessionId('a');
     useMessageStore.getState().setMessages([]);
     useStreamingStore.getState().resetRun();
@@ -174,7 +183,7 @@ describe('Kernel AG-UI restore after a page reload', () => {
       active_run_state: 'running', active_run_id: 'kernel-run', session_event_seq: 20,
     }));
     const { actions, api } = lifecycle({ getSession, getAgentStatus,
-      subscribeRunEvents: vi.fn().mockImplementation(async () => terminalStream()) }, aguiCaps);
+      subscribeRunEvents: vi.fn().mockImplementation(async () => terminalStream()) }, transportCaps);
     await actions.loadSession('a');
     expect(getAgentStatus).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ agentId: 'agent', sessionId: 'a' }));
     expect(api.subscribeRunEvents).toHaveBeenCalledExactlyOnceWith({
@@ -184,12 +193,12 @@ describe('Kernel AG-UI restore after a page reload', () => {
     expect(api.runAgent).not.toHaveBeenCalled();
   });
 
-  it('waits for a queued AG-UI command to acquire its Run identity', async () => {
+  it('waits for a queued command to acquire its Run identity', async () => {
     const getAgentStatus = vi.fn()
       .mockResolvedValueOnce(kernelStatus({ active_run_state: 'pending', inbox_depth: 1 }))
       .mockResolvedValue(kernelStatus({ active_run_state: 'running', active_run_id: 'kernel-run' }));
     const { actions, api } = lifecycle({ getAgentStatus,
-      subscribeRunEvents: vi.fn().mockImplementation(async () => terminalStream()) }, aguiCaps);
+      subscribeRunEvents: vi.fn().mockImplementation(async () => terminalStream()) }, transportCaps);
     await actions.loadSession('a');
     await vi.waitFor(() => expect(getAgentStatus).toHaveBeenCalledTimes(2), { timeout: 2_000 });
     expect(api.subscribeRunEvents).toHaveBeenCalledExactlyOnceWith({
@@ -204,7 +213,7 @@ describe('Kernel AG-UI restore after a page reload', () => {
       const getAgentStatus = vi.fn(({ sessionId }: { sessionId?: string; signal?: AbortSignal }) => Promise.resolve(
         kernelStatus(sessionId === 'a' ? { active_run_state: 'pending', inbox_depth: 1 } : { session_id: sessionId }),
       ));
-      const { actions, api } = lifecycle({ getAgentStatus }, aguiCaps);
+      const { actions, api } = lifecycle({ getAgentStatus }, transportCaps);
       await actions.loadSession('a');
       expect(getAgentStatus).toHaveBeenCalledTimes(1);
       const [initialRequest] = getAgentStatus.mock.calls[0];
@@ -225,7 +234,7 @@ describe('Kernel AG-UI restore after a page reload', () => {
       const getAgentStatus = vi.fn()
         .mockResolvedValueOnce(kernelStatus({ active_run_state: 'pending', inbox_depth: 1 }))
         .mockResolvedValue(kernelStatus({ inbox_depth: 0 }));
-      const { actions, api } = lifecycle({ getAgentStatus }, aguiCaps);
+      const { actions, api } = lifecycle({ getAgentStatus }, transportCaps);
       await actions.loadSession('a');
       await vi.advanceTimersByTimeAsync(10_000);
       expect(getAgentStatus).toHaveBeenCalledTimes(2);
@@ -240,7 +249,7 @@ describe('Kernel AG-UI restore after a page reload', () => {
     try {
       const getAgentStatus = vi.fn().mockRejectedValue(new ApiError(503, 'unavailable'));
       const getSession = vi.fn().mockResolvedValue({});
-      const { actions, api } = lifecycle({ getAgentStatus, getSession }, aguiCaps);
+      const { actions, api } = lifecycle({ getAgentStatus, getSession }, transportCaps);
       await actions.loadSession('a');
       expect(getAgentStatus).toHaveBeenCalledTimes(1);
       expect(getSession).not.toHaveBeenCalled();
@@ -257,7 +266,7 @@ describe('Kernel AG-UI restore after a page reload', () => {
   it.each([403, 404, 409, 501])('uses the legacy session status without retrying HTTP %i', async code => {
     const getAgentStatus = vi.fn().mockRejectedValue(new ApiError(code, 'Kernel status unavailable'));
     const getSession = vi.fn().mockResolvedValue({});
-    const { actions } = lifecycle({ getAgentStatus, getSession }, aguiCaps);
+    const { actions } = lifecycle({ getAgentStatus, getSession }, transportCaps);
     await actions.loadSession('a');
     expect(getAgentStatus).toHaveBeenCalledTimes(1);
     expect(getSession).toHaveBeenCalledExactlyOnceWith('a');
@@ -271,7 +280,7 @@ describe('Kernel AG-UI restore after a page reload', () => {
       .mockResolvedValueOnce({ ...history, Messages: [user], LatestSeqId: 20, SnapshotSeqId: 20 })
       .mockResolvedValue({ ...history, Messages: [user, answer], LatestSeqId: 22, SnapshotSeqId: 22 });
     const { actions, api } = lifecycle({ listSessionMessages,
-      getAgentStatus: vi.fn().mockResolvedValue(kernelStatus({ session_event_seq: 23 })) }, aguiCaps);
+      getAgentStatus: vi.fn().mockResolvedValue(kernelStatus({ session_event_seq: 23 })) }, transportCaps);
     await actions.loadSession('a');
     expect(listSessionMessages).toHaveBeenCalledTimes(2);
     expect(useMessageStore.getState().messages.map(message => message.id)).toEqual(['user', 'assistant']);
@@ -283,7 +292,7 @@ describe('Kernel AG-UI restore after a page reload', () => {
     start('agui-wire-run', 'run');
     const { actions, api } = lifecycle({
       getAgentStatus: vi.fn().mockResolvedValue(kernelStatus({ active_run_state: 'running', active_run_id: 'kernel-run' })),
-    }, aguiCaps);
+    }, transportCaps);
     await actions.loadSession('a');
     expect(api.subscribeRunEvents).not.toHaveBeenCalled();
     expect(useStreamingStore.getState().getSessionActivity('a')?.runId).toBe('agui-wire-run');

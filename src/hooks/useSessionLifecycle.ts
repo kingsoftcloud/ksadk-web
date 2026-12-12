@@ -771,8 +771,13 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       const canResume = capabilities.RunLifecycle.Enabled && capabilities.RunLifecycle.Resume;
       const transport = resolveHostedChatTransport(capabilities);
       const dshReplay = isReplayableDshTransport(transport);
-      const kernelAgui = capabilities.KernelSessionEventsByCommand === true && transport?.Protocol === 'ag-ui'
-        && transport.Capabilities.SessionEventReplay === true;
+      // A kernel-owned Responses command can still be running when GetSession
+      // has no active invocation. Follow the same run identity as AG-UI.
+      const kernelRestore = capabilities.KernelSessionEventsByCommand === true && (
+        (transport?.Protocol === 'ag-ui' && transport.Capabilities.SessionEventReplay === true)
+        || (canResume && transport?.Protocol === 'responses' && transport.Runtime === 'ksadk'
+          && capabilities.HostedChat?.Transports?.some(t => t.Protocol === 'responses' && t.Runtime === 'ksadk'))
+      );
       type SessionRunState = Partial<Awaited<ReturnType<ApiFacade['getSession']>>>;
       const settleCurrentRun = (session: SessionRunState) => {
         if (!isStillCurrentSession() || !session.ActiveInvocationId) return;
@@ -818,11 +823,11 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         const freshDshStatus = dshReplay && messagesData.CursorSource === 'runtime'
           && !!messagesData.HistoryEpoch && messagesData.HistoryEpochSource !== 'server-event-anchor';
         let onDeferredKernelStatus: (() => void) | undefined;
-        const deferredKernelStatus = kernelAgui ? new Promise<void>(resolve => { onDeferredKernelStatus = resolve; }) : undefined;
-        const liveRunState = (dshReplay || canResume || kernelAgui) ? (async (): Promise<{
+        const deferredKernelStatus = kernelRestore ? new Promise<void>(resolve => { onDeferredKernelStatus = resolve; }) : undefined;
+        const liveRunState = (dshReplay || canResume || kernelRestore) ? (async (): Promise<{
           session: SessionRunState; kernelSeq?: number;
         }> => {
-          if (kernelAgui) {
+          if (kernelRestore) {
             const statusController = new AbortController();
             kernelStatusAbortRef.current = statusController;
             const cancelStatus = () => statusController.abort();
