@@ -28,79 +28,98 @@ function appendPayload(
   return payload;
 }
 
-/**
- * Apply one item operation using wire identity only.
- *
- * Reconnect replay is idempotent per `(itemId, sourceEventId)`. The reducer
- * never compares authors or payload text, so two items with identical content
- * remain distinct. Once an item is terminal, a late streaming replay cannot
- * make it non-terminal again.
- */
-export function reduceConversationItem(
-  state: ConversationItemReducerState,
-  incoming: ConversationItem,
-): ConversationItemReducerState {
-  const sourceKeys = incoming.sourceEventIds.map(
+function sourceKeys(incoming: ConversationItem): string[] {
+  return incoming.sourceEventIds.map(
     // JSON encodes the tuple boundaries, unlike delimiter concatenation where
     // a valid identifier containing the delimiter can collide with another
     // `(itemId, sourceEventId)` pair.
     (source) => JSON.stringify([incoming.itemId, source]),
   );
-  const seen = new Set(state.appliedSources);
-  if (sourceKeys.every((key) => seen.has(key))) return state;
-  sourceKeys.forEach((key) => seen.add(key));
+}
 
-  const index = state.items.findIndex((item) => item.itemId === incoming.itemId);
-  const previous = index >= 0 ? state.items[index] : undefined;
+// Both reducers use the same validation and content rules. They accumulate
+// accepted source IDs separately so a stream need only copy them on read.
+function mergeItem(
+  previous: ConversationItem | undefined,
+  incoming: ConversationItem,
+): ConversationItem | undefined {
   validateAgentItem(incoming, previous);
-  if (previous && (previous.runId !== incoming.runId || previous.parentItemId !== incoming.parentItemId)) throw new Error('Conversation item locator changed');
-  if (previous && (previous.nativeRef.scopeId || previous.nativeRef.scope_id) !== (incoming.nativeRef.scopeId || incoming.nativeRef.scope_id)) throw new Error('Conversation item scope changed');
-  if (previous?.payload.callId && incoming.payload.callId && previous.payload.callId !== incoming.payload.callId) throw new Error('Conversation call identity changed');
-  if (previous && terminal(previous) && !terminal(incoming)) {
-    return { ...state, appliedSources: [...seen] };
+  if (!previous) return incoming;
+  if (previous.runId !== incoming.runId || previous.parentItemId !== incoming.parentItemId) {
+    throw new Error('Conversation item locator changed');
   }
+  if ((previous.nativeRef.scopeId || previous.nativeRef.scope_id)
+    !== (incoming.nativeRef.scopeId || incoming.nativeRef.scope_id)) {
+    throw new Error('Conversation item scope changed');
+  }
+  if (previous.payload.callId && incoming.payload.callId && previous.payload.callId !== incoming.payload.callId) {
+    throw new Error('Conversation call identity changed');
+  }
+  if (terminal(previous) && !terminal(incoming)) return;
+  if (previous.kind !== incoming.kind) {
+    return {
+      ...incoming,
+      kind: 'unknown',
+      operation: 'replace',
+      payloadSchemaRef: 'conversation.item.unknown/v1',
+      payload: { summary: 'The content type changed for the same item and was safely degraded.' },
+    };
+  }
+  return incoming.operation === 'append'
+    ? { ...incoming, payload: appendPayload(previous.payload, incoming.payload) }
+    : incoming;
+}
 
+/**
+ * Replays are idempotent per (itemId, sourceEventId). Different items with
+ * identical content remain distinct and late deltas cannot reopen a terminal.
+ */
+export function reduceConversationItem(
+  state: ConversationItemReducerState,
+  incoming: ConversationItem,
+): ConversationItemReducerState {
+  const keys = sourceKeys(incoming);
+  const seen = new Set(state.appliedSources);
+  if (keys.every(key => seen.has(key))) return state;
+  keys.forEach(key => seen.add(key));
+  const index = state.items.findIndex(item => item.itemId === incoming.itemId);
+  const previous = state.items[index];
+  const next = mergeItem(previous, incoming);
+  if (!next) return { ...state, appliedSources: [...seen] };
   const items = [...state.items];
-  if (!previous) {
-    items.push(incoming);
+  if (previous) {
+    const ids = new Set([...previous.sourceEventIds, ...incoming.sourceEventIds]);
+    items[index] = { ...next, sourceEventIds: [...ids] };
   } else {
-    const sourceEventIds = [
-      ...new Set([...previous.sourceEventIds, ...incoming.sourceEventIds]),
-    ];
-    if (previous.kind !== incoming.kind) {
-      items[index] = {
-        ...incoming,
-        kind: 'unknown',
-        operation: 'replace',
-        payloadSchemaRef: 'conversation.item.unknown/v1',
-        payload: {
-          summary: 'The content type changed for the same item and was safely degraded.',
-        },
-        sourceEventIds,
-      };
-    } else if (incoming.operation === 'append') {
-      items[index] = {
-        ...incoming,
-        payload: appendPayload(previous.payload, incoming.payload),
-        sourceEventIds,
-      };
-    } else {
-      items[index] = { ...incoming, sourceEventIds };
-    }
+    items.push(next);
   }
   return { items, appliedSources: [...seen] };
 }
 
-/** Small stateful facade for applications that do not keep their own store. */
+/** A run-local index for stream consumers that do not need intermediate snapshots. */
 export class ConversationItemReducer {
-  private state: ConversationItemReducerState = createConversationItemState();
+  private readonly items = new Map<string, { item: ConversationItem; sources?: Set<string> }>();
+  private readonly seen = new Set<string>();
 
   apply(item: ConversationItem): boolean {
-    const next = reduceConversationItem(this.state, item);
-    if (next === this.state) return false;
-    const changed = next.items !== this.state.items;
-    this.state = next;
-    return changed;
+    const keys = sourceKeys(item);
+    if (keys.every(key => this.seen.has(key))) return false;
+    const entry = this.items.get(item.itemId);
+    const next = mergeItem(entry?.item, item);
+    // A rejected locator must be retryable. A late delta is seen but does
+    // not become one of the terminal item's contributing sources.
+    keys.forEach(key => this.seen.add(key));
+    if (!next) return false;
+    const stored = { ...next, nativeRef: { ...next.nativeRef }, payload: { ...next.payload } };
+    if (entry) {
+      entry.sources ??= new Set(entry.item.sourceEventIds);
+      for (const id of item.sourceEventIds) entry.sources.add(id);
+      entry.item = stored;
+    } else {
+      stored.sourceEventIds = [...item.sourceEventIds];
+      this.items.set(item.itemId, { item: stored });
+    }
+    return true;
   }
 
   applyAll(items: Iterable<ConversationItem>): void {
@@ -109,13 +128,13 @@ export class ConversationItemReducer {
 
   snapshot(): ConversationItemReducerState {
     return {
-      items: this.state.items.map((item) => ({
+      items: Array.from(this.items.values(), ({ item, sources }) => ({
         ...item,
-        sourceEventIds: [...item.sourceEventIds],
+        sourceEventIds: [...(sources ?? item.sourceEventIds)],
         payload: { ...item.payload },
         nativeRef: { ...item.nativeRef },
       })),
-      appliedSources: [...this.state.appliedSources],
+      appliedSources: [...this.seen],
     };
   }
 }

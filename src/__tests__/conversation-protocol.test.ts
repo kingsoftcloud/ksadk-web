@@ -36,6 +36,64 @@ function decodedItem(overrides: Record<string, unknown> = {}): ConversationItem 
   return decoded;
 }
 
+it('indexes prior items without rereading the entire transcript for each frame', () => {
+  const reducer = new ConversationItemReducer();
+  let reads = 0;
+  const n = 128;
+  for (let index = 0; index < n; index++) {
+    const row = decodedItem({ itemId: 'item-' + index });
+    reducer.apply({ ...row, get itemId() { reads++; return row.itemId; } });
+  }
+  expect(reducer.snapshot().items).toHaveLength(n);
+  expect(reads).toBeLessThan(12 * n);
+});
+
+it('does not retain a caller-owned locator after a terminal update', () => {
+  const reducer = new ConversationItemReducer();
+  const original = decodedItem();
+  reducer.apply(original);
+  original.itemId = 'changed';
+  original.sourceEventIds.length = 0;
+  const revision = decodedItem({ operation: 'completed', lifecycle: 'completed', sourceEventIds: ['done'] });
+  reducer.apply(revision);
+  revision.itemId = 'different';
+  revision.nativeRef.scopeId = 'other';
+  expect(reducer.snapshot().items[0]).toMatchObject({ itemId: 'item-1', sourceEventIds: ['event-1', 'done'] });
+  expect(reducer.snapshot().items[0].nativeRef.scopeId).not.toBe('other');
+});
+
+it('keeps indexed snapshots equivalent to immutable reduction across replay and corrections', () => {
+  const reducer = new ConversationItemReducer();
+  let state = createConversationItemState();
+  const rows = [
+    decodedItem({ sourceEventIds: ['one', 'two'] }),
+    decodedItem({ sourceEventIds: ['two', 'three'] }),
+    decodedItem({ itemId: 'other', sourceEventIds: ['one'] }),
+    decodedItem({ sourceEventIds: ['one'] }),
+    decodedItem({ operation: 'completed', lifecycle: 'completed', sourceEventIds: ['done'] }),
+    decodedItem({ sourceEventIds: ['stale'] }),
+    decodedItem({ operation: 'completed', lifecycle: 'completed', sourceEventIds: ['stale', 'revision'] }),
+    decodedItem({ kind: 'reasoning', sourceEventIds: ['changed'], operation: 'completed',
+      lifecycle: 'completed', payloadSchemaRef: 'conversation.item.reasoning/v1' }),
+  ];
+  for (const row of rows) {
+    const next = reduceConversationItem(state, row);
+    expect(reducer.apply(row)).toBe(next.items !== state.items);
+    state = next;
+    const snapshot = reducer.snapshot();
+    expect(snapshot).toEqual(state);
+    snapshot.items[0].sourceEventIds.push('mutated');
+    snapshot.appliedSources.length = 0;
+    expect(reducer.snapshot()).toEqual(state);
+  }
+  const rejected = decodedItem({ runId: 'other', sourceEventIds: ['retry'] });
+  expect(() => reducer.apply(rejected)).toThrow(/locator/);
+  expect(reducer.snapshot()).toEqual(state);
+  const retry = decodedItem({ sourceEventIds: ['retry'], lifecycle: 'completed', operation: 'completed' });
+  expect(reducer.apply(retry)).toBe(true);
+  expect(reducer.snapshot()).toEqual(reduceConversationItem(state, retry));
+});
+
 it('projects ordinary long histories without scanning every row for each message', () => {
   const size = 256;
   let reads = 0;
