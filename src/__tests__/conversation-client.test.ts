@@ -68,6 +68,13 @@ function stream(body: string, status = 200): Response {
   });
 }
 
+function terminalFrame(id: number, overrides: Record<string, unknown> = {}) {
+  return frame(id, 'run.completed', item('stop-' + id, '', {
+    itemId: 'run-end-' + id, kind: 'progress', operation: 'completed', lifecycle: 'completed',
+    payloadSchemaRef: 'conversation.item.progress/v1', payload: { status: 'completed' }, ...overrides,
+  }));
+}
+
 describe('ConversationInput/v1', () => {
   it('builds and decodes the frozen provider-neutral input fixture', () => {
     const built = buildConversationInput({
@@ -147,6 +154,32 @@ describe('HttpConversationClient', () => {
       surface: SURFACE,
     });
   });
+
+  it.each(['\r\n', '\r', '\n'])('uses blank lines for %j streams', async eol => {
+    const body = (frame(1, 'message.delta', item('s1', '🌙')) + terminalFrame(2)).replaceAll('\n', eol);
+    const fetch = vi.fn(async () => stream(body));
+    const client = new HttpConversationClient({ fetch, maxReconnects: 0 });
+    const result = await client.streamTurn({ bootstrap: { buildId: 'b', surface: SURFACE }, input: input() });
+    expect(result.presentation.output).toBe('🌙');
+    expect(result.cursor).toBe(2);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([terminalFrame(2).trimEnd(), terminalFrame(2).slice(0, -11)])(
+    'resumes after the last complete event when EOF cuts a terminal frame',
+    async cut => {
+      const fetch = vi.fn(async (url: string) => url.includes('conversation:stream')
+        ? stream(frame(1, 'message.delta', item('s1', 'before')) + cut)
+        : stream(frame(2, 'message.delta', item('s2', ' after')) + terminalFrame(3)));
+      const client = new HttpConversationClient({ fetch, sleep: async () => {} });
+      const result = await client.streamTurn({ bootstrap: { buildId: 'b', surface: SURFACE }, input: input() });
+      expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+        '/api/v1/builds/b/conversation:stream', '/api/v1/runs/run-1/events?after=1',
+      ]);
+      expect(result.presentation.output).toBe('before after');
+      expect(result.cursor).toBe(3);
+    },
+  );
 
   it('POSTs once, then resumes by cursor and canonical item run id', async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];

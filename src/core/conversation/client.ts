@@ -1,3 +1,4 @@
+import { splitSseBuffer } from '../transport/sse-parser.js';
 import { agentBlockProfile } from './agent.js';
 import { RuntimeConversationIngress } from './runtime-ingress.js';
 import {
@@ -124,8 +125,7 @@ type StreamContext = {
 function processFrame(frame: string, context: StreamContext): void {
   let id: number | undefined;
   const dataLines: string[] = [];
-  for (const rawLine of frame.split(/\r?\n/)) {
-    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+  for (const line of frame.split(/\r\n?|\n/)) {
     if (!line || line.startsWith(':')) continue;
     const separator = line.indexOf(':');
     const field = separator < 0 ? line : line.slice(0, separator);
@@ -233,18 +233,12 @@ async function consumeEventStream(
       aborted(context.options.signal);
       const { value, done } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let boundary = /\r?\n\r?\n/.exec(buffer);
-      while (boundary?.index !== undefined) {
-        const end = boundary.index;
-        const length = boundary[0].length;
-        processFrame(buffer.slice(0, end), context);
-        buffer = buffer.slice(end + length);
-        boundary = /\r?\n\r?\n/.exec(buffer);
-      }
+      const split = splitSseBuffer(buffer + decoder.decode(value, { stream: true }));
+      buffer = split.remainder;
+      for (const frame of split.chunks) processFrame(frame, context);
     }
-    buffer += decoder.decode();
-    if (buffer.trim()) processFrame(buffer, context);
+    // Only a blank line commits an SSE id. A cut frame must be replayed
+    // from the last complete cursor, even if its JSON happened to parse.
   } catch (error) {
     if (error instanceof ConversationClientError) throw error;
     if (isAbortFailure(error, context.options.signal)) aborted(context.options.signal);

@@ -19,6 +19,35 @@ describe('splitSseBuffer', () => {
     expect(chunks).toEqual([]);
     expect(remainder).toBe('');
   });
+
+  it.each(['\n', '\r\n', '\r'])('decodes complete events across any byte boundary with %j', eol => {
+    const bytes = new TextEncoder().encode([
+      ': keepalive', '', 'event: response.output_text.delta', 'data: {', 'data: "delta":"半句🌙"}',
+      '', 'data: [DONE]', '', 'data: incomplete',
+    ].join(eol));
+    for (let i = 0; i <= bytes.length; i++) {
+      const decoder = new TextDecoder();
+      const first = splitSseBuffer(decoder.decode(bytes.slice(0, i), { stream: true }));
+      const rest = splitSseBuffer(first.remainder + decoder.decode(bytes.slice(i)));
+      expect([...first.chunks, ...rest.chunks].flatMap(parseSseChunk)).toEqual([
+        { eventName: '__ping__', data: null },
+        { eventName: 'response.output_text.delta', data: { delta: '半句🌙' } },
+        { eventName: '__done__', data: null },
+      ]);
+      expect(rest.remainder.trim()).toBe('data: incomplete');
+    }
+  });
+
+  it('keeps a split CRLF as one line and permits mixed line endings', () => {
+    const first = splitSseBuffer('event: first\r\ndata: one\r');
+    expect(first.chunks).toEqual([]);
+    const second = splitSseBuffer(first.remainder + '\ndata: two\r\n\rdata: 2\n\r\n');
+    expect(second.chunks.flatMap(parseSseChunk)).toEqual([
+      { eventName: 'first', data: 'one\ntwo' },
+      { eventName: 'message', data: 2 },
+    ]);
+    expect(second.remainder).toBe('');
+  });
 });
 
 describe('parseSseChunk', () => {
