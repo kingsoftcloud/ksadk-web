@@ -175,6 +175,7 @@ function mergeTimelineItem(
 function projectFlatTimeline(items: ConversationItem[]): ConversationTimelineEntry[] {
   const entries: ConversationTimelineEntry[] = [];
   const indices = new Map<string, number>();
+  const toolCalls = new Set<string>();
   const a2uiOwners = new Map<string, Array<A2uiActivityOwner & { index: number }>>();
   // A native ToolNode reports its result one graph scope below the model
   // call. Prefer exact matches. Join across that edge only when unambiguous.
@@ -201,6 +202,9 @@ function projectFlatTimeline(items: ConversationItem[]): ConversationTimelineEnt
     const parent = parentKey(item);
     const key = parent && !calls.has(exact) && !exactResults.has(parent) && calls.get(parent) === 1 && childResults.get(parent) === 1
       ? parent : exact;
+    // Bare item IDs can repeat in another turn. Use the same run/scope/call
+    // identity as the merge, including when the result arrives first.
+    if (item.kind === 'tool_call' && item.payload.sourceKind === 'tool_call') toolCalls.add(key);
     const activity = item.kind === 'a2ui' ? {
       surfaceId: payloadString(item, 'surfaceId') || '', messages: [],
       ...(payloadString(item, 'interactionId') ? { interactionId: payloadString(item, 'interactionId')! } : {}),
@@ -223,7 +227,11 @@ function projectFlatTimeline(items: ConversationItem[]): ConversationTimelineEnt
       sourceItemIds: [...new Set([...previous.sourceItemIds, item.itemId])],
     };
   }
-  return entries.map(entry => entry.item.kind === 'tool_call' ? { ...entry, item:{...entry.item, payload:{...entry.item.payload, ...(entry.item.payload.sourceKind === 'tool_result' ? {orphan:!items.some(item => entry.sourceItemIds.includes(item.itemId) && item.payload.sourceKind === 'tool_call')} : {})}}} : entry);
+  return entries.map(entry => {
+    const { item } = entry;
+    if (item.kind !== 'tool_call' || item.payload.sourceKind !== 'tool_result') return entry;
+    return { ...entry, item: { ...item, payload: { ...item.payload, orphan: !toolCalls.has(entry.key) } } };
+  });
 }
 
 function triggerFamily(agent: ConversationItem, items: ConversationItem[]): ConversationItem[] {

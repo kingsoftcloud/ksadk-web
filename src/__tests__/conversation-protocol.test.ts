@@ -50,6 +50,41 @@ it('projects ordinary long histories without scanning every row for each message
   expect(reads).toBeLessThan(size * 64);
 });
 
+it('only pairs tool results with calls from their own timeline entry in long histories', () => {
+  let reads = 0;
+  const rows = Array.from({ length: 120 }, (_, index) => {
+    const pair = ['tool_call', 'tool_result'].map((sourceKind, part) => {
+      const row = decodedItem({
+        itemId: index + '-' + part, runId: 'turn-' + Math.floor(index / 32),
+        kind: 'tool_call', operation: 'completed', lifecycle: 'completed',
+        payloadSchemaRef: 'conversation.item.tool-call/v1',
+        payload: { sourceKind, callId: 'call-' + index % 32, name: 'lookup' },
+        nativeRef: { framework: 'langgraph', scopeId: part ? 'tools' : 'main',
+          ...(part ? { parentScopeId: 'main' } : {}) },
+      });
+      return { ...row, get itemId() { reads++; return row.itemId; } };
+    });
+    if (index % 15 === 0) pair.shift();
+    return index % 7 === 0 ? pair.reverse() : pair;
+  }).flat();
+  const { timeline } = projectConversationItems({ items: rows, appliedSources: [] });
+  expect(timeline).toHaveLength(120);
+  expect(timeline.filter(row => row.item.payload.orphan)).toHaveLength(8);
+  expect(reads).toBeLessThan(rows.length * 16);
+});
+
+it('does not borrow a tool call when another run reuses the same native item id', () => {
+  const items = ['tool_call', 'tool_result'].map((sourceKind, index) => decodedItem({
+    itemId: 'shared', runId: 'turn-' + index, kind: 'tool_call', operation: 'completed',
+    lifecycle: 'completed', payloadSchemaRef: 'conversation.item.tool-call/v1',
+    payload: { sourceKind, callId: 'call', name: 'lookup' },
+    nativeRef: { framework: 'langgraph', scopeId: 'root' },
+  }));
+  const { timeline } = projectConversationItems({ items, appliedSources: [] });
+  expect(timeline).toHaveLength(2);
+  expect(timeline[1].item.payload.orphan).toBe(true);
+});
+
 describe('ConversationSurface/v1', () => {
   it('decodes the frozen fixture shape and never guesses unavailable inputs', () => {
     const surface = decodeConversationSurface({
