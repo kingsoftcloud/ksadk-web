@@ -1,3 +1,4 @@
+import { cancelReaderOnAbort } from '../transport/abort-reader.js';
 import { splitSseBuffer } from '../transport/sse-parser.js';
 import { agentBlockProfile } from './agent.js';
 import { RuntimeConversationIngress } from './runtime-ingress.js';
@@ -113,6 +114,7 @@ function createResult(
 }
 
 type StreamContext = {
+  sessionId: string;
   profile: 'flat-v1' | 'agent-block-v1';
   lane: 'native' | 'runtime';
   runtime: RuntimeConversationIngress;
@@ -122,7 +124,7 @@ type StreamContext = {
   options: ConversationStreamTurnOptions;
 };
 
-function processFrame(frame: string, context: StreamContext): void {
+function processFrame(frame: string, context: StreamContext, after?: number): boolean | undefined {
   let id: number | undefined;
   const dataLines: string[] = [];
   for (const line of frame.split(/\r\n?|\n/)) {
@@ -144,6 +146,9 @@ function processFrame(frame: string, context: StreamContext): void {
     }
   }
   if (dataLines.length === 0) return;
+  // Some reconnects include the last committed page. Ignore that prefix
+  // before reducing anything, even if a producer regenerated source IDs.
+  if (after !== undefined && id !== undefined && id <= after) return;
   const data = dataLines.join('\n');
   if (!data || data === '[DONE]') return;
 
@@ -159,6 +164,15 @@ function processFrame(frame: string, context: StreamContext): void {
   }
   const raw = object(payload);
   const runtimeFrame = object(raw?.runtimeEvent) || object(raw?.runtime_event) || (raw?.schema_version === 2 ? raw : null);
+  for (const record of [raw, runtimeFrame, object(raw?.conversationItem)]) {
+    if ([record?.session_id, record?.sessionId].some(id => id !== undefined && id !== context.sessionId)) {
+      throw new ConversationClientError(
+        'conversation_session_mismatch',
+        'Conversation stream changed session identity.',
+        { runId: context.runId || undefined, cursor: context.cursor },
+      );
+    }
+  }
   if (!raw || (raw.conversationItem === undefined && !runtimeFrame)) {
     if (id !== undefined) context.cursor = Math.max(context.cursor, id);
     return;
@@ -206,6 +220,7 @@ function processFrame(frame: string, context: StreamContext): void {
   ) {
     context.options.onItem?.(item);
   }
+  aborted(context.options.signal);
   context.options.onUpdate?.(createResult(
     context.reducer,
     context.cursor,
@@ -213,6 +228,7 @@ function processFrame(frame: string, context: StreamContext): void {
     context.profile,
     context.lane === 'runtime' ? context.runtime : undefined,
   ));
+  return changed && item.visibility === 'public' && conversationTerminalStatus(item) !== undefined;
 }
 
 async function consumeEventStream(
@@ -226,16 +242,27 @@ async function consumeEventStream(
     );
   }
   const reader = response.body.getReader();
+  const detach = cancelReaderOnAbort(reader, context.options.signal);
+  const after = context.runId ? context.cursor : undefined;
   const decoder = new TextDecoder();
   let buffer = '';
+  let eof = false;
   try {
     while (true) {
       aborted(context.options.signal);
       const { value, done } = await reader.read();
-      if (done) break;
+      aborted(context.options.signal);
+      if (done) {
+        eof = true;
+        break;
+      }
       const split = splitSseBuffer(buffer + decoder.decode(value, { stream: true }));
       buffer = split.remainder;
-      for (const frame of split.chunks) processFrame(frame, context);
+      for (const frame of split.chunks) {
+        const settled = processFrame(frame, context, after);
+        aborted(context.options.signal);
+        if (settled) return;
+      }
     }
     // Only a blank line commits an SSE id. A cut frame must be replayed
     // from the last complete cursor, even if its JSON happened to parse.
@@ -248,12 +275,14 @@ async function consumeEventStream(
       { cause: error, runId: context.runId || undefined, cursor: context.cursor },
     );
   } finally {
+    detach();
+    if (!eof) void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }
 
 function terminal(result: ConversationStreamResult): boolean {
-  return result.state.items.some((item) => conversationTerminalStatus(item) !== undefined);
+  return result.presentation.terminalStatus !== undefined;
 }
 
 /**
@@ -374,6 +403,9 @@ export class HttpConversationClient {
         'Conversation surface response does not match conversation.ksadk.io/v1.',
       );
     }
+    if (surface.sessionId !== sessionId) {
+      throw new ConversationClientError('conversation_session_mismatch', 'Surface belongs to a different session.');
+    }
     return { buildId: raw.buildId, surface };
   }
 
@@ -388,6 +420,7 @@ export class HttpConversationClient {
     const lane = declaredLane || this.ingressLane || 'native';
     const reducer = new ConversationItemReducer();
     const context: StreamContext = {
+      sessionId: input.sessionId,
       profile,
       lane,
       runtime: new RuntimeConversationIngress(input.sessionId, reducer, profile),
@@ -459,7 +492,7 @@ export class HttpConversationClient {
           throw error;
         }
         if (error instanceof ConversationClientError
-          && error.code === 'conversation_contract_mismatch') {
+          && (error.code === 'conversation_contract_mismatch' || error.code === 'conversation_session_mismatch')) {
           throw error;
         }
         if (error instanceof ConversationClientError
