@@ -33,9 +33,22 @@ it('restores a bounded semantic history page into one remote card and retains th
   expect(read).toHaveBeenCalledTimes(2);
 });
 
+it('restores a remote card when the first page only includes child events and the final reply', async () => {
+  const read = vi.fn().mockResolvedValueOnce({ ...scope, Events: records.slice(0, 1) })
+    .mockResolvedValueOnce({ ...scope, Events: records.slice(0, 13).reverse() });
+  const api = { listSessionEvents: read } as unknown as ApiFacade;
+  const tail = prependItemHistory(page.Items, api, 'session', page, 'agent-block-v1');
+  expect(tail.messages.some(row => row.agentBlock)).toBe(false);
+  const hydrated = await hydrateRemoteItemHistory(api, 'session', page, tail.messages, () => true);
+  expect(hydrated).toBeDefined();
+  const restored = prependItemHistory(hydrated!, api, 'session', page, 'agent-block-v1');
+  expect(restored.messages.filter(row => row.agentBlock)).toHaveLength(1);
+  expect(restored.messages.at(-1)?.content).toBe('Root final answer');
+});
+
 it('does not hydrate ordinary chats, existing cards, control history or switched sessions', async () => {
   const read = vi.fn(); const api = { listSessionEvents: read } as unknown as ApiFacade;
-  expect(await hydrateRemoteItemHistory(api, 'session', page, [], () => true)).toBeUndefined();
+  expect(await hydrateRemoteItemHistory(api, 'session', { ...page, Items: items.slice(-3) }, [], () => true)).toBeUndefined();
   expect(await hydrateRemoteItemHistory(api, 'session', { ...page, CursorSource: 'control' }, remote, () => true)).toBeUndefined();
   expect(await hydrateRemoteItemHistory(api, 'session', page, remote, () => false)).toBeUndefined();
   expect(read).not.toHaveBeenCalled();

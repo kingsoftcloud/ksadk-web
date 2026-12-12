@@ -7,6 +7,16 @@ import {
 } from '../api/client.js';
 
 describe('AgentEngine action response parsing', () => {
+  it('retries the same pinned event page after a rate limit', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'retry-after': '0' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ Code: 0, Data: { Events: [] } })));
+    const client = new AgentEngineClient({ fetch });
+    const page = { SessionId: 's', BeforeSeqId: 42, SnapshotSeqId: 100, HistoryEpoch: 'epoch' };
+    await expect(client.postJsonAction('ListSessionEvents', page)).resolves.toEqual({ Events: [] });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls[1][1].body).toBe(fetch.mock.calls[0][1].body);
+  });
+
   it('does not repeat a throttled session mutation', async () => {
     const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 429, headers: { 'retry-after': '0' } }));
     const client = new AgentEngineClient({ fetch });

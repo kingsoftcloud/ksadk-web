@@ -172,7 +172,7 @@ export class AgentEngineClient {
       return parseActionResponse<T>(response);
     };
     try {
-      if (action === 'GetAgentUiBootstrap' || action === 'ListSessions') {
+      if (action === 'GetAgentUiBootstrap' || action === 'ListSessions' || action === 'ListSessionEvents') {
         return await retryThrottledRead(read, options?.signal);
       }
       return await read();

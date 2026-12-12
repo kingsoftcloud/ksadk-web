@@ -1,6 +1,7 @@
 import type { ApiFacade } from '../core/api/types.js';
 import type { Message } from '../components/chat/types.js';
 import type { SessionHistoryItem } from '../api/messages.js';
+import { persistedRuntimeFrame } from './persisted-session-history.js';
 import { hydrateKernelRunHistory } from './kernel-run-history.js';
 
 type Page = Awaited<ReturnType<ApiFacade['listSessionMessages']>>;
@@ -13,8 +14,16 @@ export async function hydrateRemoteItemHistory(
   if (page.CursorSource !== 'runtime' || !page.Items?.length) return;
   const remote = [...messages].reverse().find(message =>
     message.agentBlock || Object.values(message.tools || {}).some(tool => tool.name === 'call_a2a_agent'));
-  const runId = remote?.runId || remote?.invocationId;
-  if (!runId || remote?.agentBlock) return;
+  // The bounded tail may include remote child events after the parent tool call
+  // has already fallen off the page. Its run identity still locates the descriptor.
+  const lastChild = page.Items.findLast(item => {
+    const frame = persistedRuntimeFrame(item.Event);
+    const source = frame?.source;
+    return frame?.parent_scope_id && source && typeof source === 'object'
+      && 'framework' in source && source.framework === 'a2a';
+  });
+  const runId = lastChild?.InvocationId || remote?.runId || remote?.invocationId;
+  if (!runId || messages.some(row => row.agentBlock && (row.runId || row.invocationId) === runId)) return;
   const events = await hydrateKernelRunHistory(api, sessionId, runId, {
     Events: page.Items.filter(item => !item.ContentRef && !item.ReasoningRef).map(item => item.Event),
     CursorSource: page.CursorSource, HistoryEpoch: page.HistoryEpoch, SnapshotSeqId: page.SnapshotSeqId,
