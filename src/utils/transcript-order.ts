@@ -7,6 +7,20 @@ import { coalesceHistoryToolCalls } from './history-tool-facts.js';
 const runOf = (message: Message) => message.runId || message.invocationId;
 const isPendingInput = (message: Message) => message.role === 'user' && message.eventType === 'optimistic_user_message';
 
+export function bindSubmittedInput(
+  rows: Message[], id: string, binding: Pick<Message, 'commandId' | 'invocationId'>,
+): Message[] {
+  const input = rows.find(row => row.id === id);
+  if (!input) return rows;
+  const bound = { ...input, ...binding };
+  // Admission may complete after the history request has already rendered the inbox row.
+  if (isPendingInput(bound) && bound.commandId && rows.some(row =>
+    row.role === 'user' && !isPendingInput(row) && row.commandId === bound.commandId)) {
+    return rows.filter(row => row.id !== id);
+  }
+  return rows.map(row => row.id === id ? bound : row);
+}
+
 export function preserveRecoveredUserInput(history: Message[], input?: Message): Message[] {
   if (!input) return history;
   const runId = runOf(input);
@@ -198,7 +212,14 @@ export function mergeHistoryWithLive(
       : run.some(message => message.role === 'user') ? []
       : original.filter(message => message.role === 'user');
     result = result.filter(message => runOf(message) !== runId);
-    const insertion = first < 0 ? result.length : Math.min(first, result.length);
+    let insertion = first;
+    if (insertion < 0) {
+      // An inbox question may have a command identity before its durable run is assigned.
+      // Insert its streaming reply before any later queued questions.
+      const command = currentMessages.find(row => isPendingInput(row) && runOf(row) === runId)?.commandId;
+      const question = command ? result.findIndex(row => row.role === 'user' && row.commandId === command) : -1;
+      insertion = question >= 0 ? question + 1 : result.length;
+    }
     result.splice(insertion, 0, ...input, ...run.map(message => ({ ...message,
       historyOrder: message.historyOrder || original.find(row => row.id === message.id)?.historyOrder,
     })));

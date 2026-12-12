@@ -7,6 +7,7 @@ import { ApiError } from '../api/errors.js';
 import { MCP_AUTHORIZATION_CAPABILITY as oauth } from '../core/mcp-authorization/contract.js';
 import type { RunEvent } from '../core/run/types.js';
 import { useStreamingStore } from '../stores/streaming.js';
+import { mergeHistoryWithLive } from '../utils/transcript-order.js';
 import { useMessageStore } from '../stores/message.js';
 import { useSessionStore } from '../stores/session.js';
 import { useExecutionPermissionStore } from '../stores/execution-permission.js';
@@ -627,6 +628,30 @@ describe('RunEngineImpl', () => {
         'first question', 'canonical answer', 'second question', 'third question',
       ]);
     }
+  });
+
+  it('reconciles the live question with its inbox row when history returns after a stream snapshot', () => {
+    const store = useMessageStore.getState();
+    useSessionStore.getState().setCurrentSessionId('session-canonical');
+    const input = { id: 'local', role: 'user' as const, content: 'repeat', timestamp: 1,
+      eventType: 'optimistic_user_message', commandId: 'accepted', invocationId: 'wire' };
+    const queued = { ...input, id: 'queued', commandId: 'other', invocationId: undefined };
+    store.setMessages([input, queued]);
+    dispatchRunEventToStores({ type: 'conversation_snapshot', sessionId: 'session-canonical',
+      optimisticMessageId: input.id, replacesInvocationId: 'wire', result: canonicalResult() });
+    const admitted = { ...input, id: 'inbox:accepted', eventType: 'user_message', invocationId: undefined };
+    const live = useMessageStore.getState().messages;
+    const restored = mergeHistoryWithLive([admitted], [input, queued], live);
+    expect(restored.filter(row => row.role === 'user').map(row => row.id)).toEqual([admitted.id, queued.id]);
+    expect(restored.map(row => row.content)).toEqual(['repeat', 'canonical answer', 'repeat']);
+  });
+
+  it('keeps an earlier local question attached to its own run during another run replay', () => {
+    useSessionStore.getState().setCurrentSessionId('session-canonical');
+    useMessageStore.getState().setMessages([{ id: 'prior', role: 'user', content: 'earlier turn',
+      timestamp: 1, invocationId: 'prior-run', eventType: 'optimistic_user_message' }]);
+    dispatchRunEventToStores({ type: 'conversation_snapshot', sessionId: 'session-canonical', result: canonicalResult() });
+    expect(useMessageStore.getState().messages[0]).toMatchObject({ id: 'prior', invocationId: 'prior-run' });
   });
 
   it('preserves the restored question and queued turn when replay replaces the wire reply', () => {

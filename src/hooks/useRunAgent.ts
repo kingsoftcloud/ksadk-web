@@ -5,6 +5,7 @@ import { useStreamingStore } from '../stores/streaming.js';
 import { useBootstrapStore } from '../stores/bootstrap.js';
 import { useUIStore } from '../stores/ui.js';
 import { useSessionStore } from '../stores/session.js';
+import { bindSubmittedInput } from '../utils/transcript-order.js';
 import { useMessageStore } from '../stores/message.js';
 import type { RuntimeApiFormat } from '../types/api.js';
 import type { UiCapabilities } from '../types/capabilities.js';
@@ -302,8 +303,7 @@ export function useRunAgent(ctx: RunAgentContext) {
       if (owner.sessionId && ctx.agentIdRef.current === owner.agentId) {
         onUserInputBound?.(owner.sessionId, messageId, binding);
       }
-      if (owner.isVisible()) useMessageStore.getState().patchMessages(rows => rows.map(message =>
-        message.id === messageId ? { ...message, ...binding } : message));
+      if (owner.isVisible()) useMessageStore.getState().patchMessages(rows => bindSubmittedInput(rows, messageId, binding));
     };
 
     const launch = (): boolean => {

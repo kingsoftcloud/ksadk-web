@@ -475,15 +475,17 @@ export function mergeConversationRunMessages(
     inputIndex = runIndex >= 0
       ? cleanPrevious.findIndex(message => message.role === 'user' && belongsToRun(message))
       : !optimisticMessageId
-        ? cleanPrevious.findLastIndex(message => message.role === 'user' && message.eventType === 'optimistic_user_message')
+        ? cleanPrevious.findLastIndex(message => message.role === 'user' && message.eventType === 'optimistic_user_message'
+          && !message.runId && !message.invocationId)
         : -1;
   }
   const input = cleanPrevious[inputIndex];
   const retained = cleanPrevious.filter((message, index) => index !== inputIndex && !belongsToRun(message));
   const positions = [inputIndex, runIndex].filter(index => index >= 0);
   const insertionIndex = positions.length ? Math.min(...positions) : retained.length;
+  // An output snapshot binds the local question to a run. Its inbox row can still arrive later.
   const preserveInput = input && !projected.some(message => message.role === 'user')
-    ? [{ ...input, invocationId: result.runId, eventType: undefined }]
+    ? [{ ...input, invocationId: result.runId }]
     : [];
   return [
     ...retained.slice(0, insertionIndex),

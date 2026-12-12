@@ -1,4 +1,4 @@
-import { localSubmittedTurns, mergeHistoryWithLive, orderTranscript, preserveRecoveredUserInput, restoreEarlierTurns, restoreResponsesTranscript } from '../utils/transcript-order.js';
+import { bindSubmittedInput, localSubmittedTurns, mergeHistoryWithLive, orderTranscript, preserveRecoveredUserInput, restoreEarlierTurns, restoreResponsesTranscript } from '../utils/transcript-order.js';
 import { isHistoryPreparing, readPreparedHistory } from '../utils/history-preparation.js';
 import { bootstrapPresentationProfile } from '../core/conversation/agent.js';
 import { agentBlockRendererCatalog } from '../core/conversation/renderer-registry.js';
@@ -1285,9 +1285,8 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
   const bindCachedUserInput = useCallback((sessionId: string, messageId: string, binding: Pick<Message, 'commandId' | 'invocationId'>) => {
     const cache = sessionTranscriptCacheRef.current;
     const transcript = cache.get(sessionId);
-    if (transcript?.some(message => message.id === messageId)) {
-      cache.set(sessionId, transcript.map(message => message.id === messageId
-        ? { ...message, ...binding } : message));
+    if (transcript) {
+      cache.set(sessionId, bindSubmittedInput(transcript, messageId, binding));
     }
   }, []);
 
