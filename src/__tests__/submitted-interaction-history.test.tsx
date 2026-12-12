@@ -2,6 +2,9 @@ import { createRef } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { ChatMessageList } from '../components/chat/ChatMessageList.js';
+import { ProcessingBlocksView } from '../components/chat/ProcessingBlocksView.js';
+import { interactionFromAguiInterrupt } from '../core/interaction/adapters/agui.js';
+import { interactionFromSessionEvent } from '../core/interaction/adapters/session-events.js';
 import { A2UIActivityMessage } from '../components/chat/A2UIActivityMessage.js';
 import { interactionForA2uiActivity, missingSubmittedInputHistory } from '../components/chat/submitted-interaction-history.js';
 import { a2uiManifest } from '../core/a2ui/catalog.js';
@@ -21,6 +24,60 @@ const render = (messages: Message[], records = [interaction]) => renderToStaticM
   agentName="Agent" isMobile={false} isStreaming={false} activity={null} contextIndicator={null} messages={messages}
   interactionRecords={records} scrollRef={createRef()} onOpenAttachmentPreview={() => {}}
   onRespondToApproval={() => {}} onSubmitFeedback={() => {}} onDeleteFeedback={() => {}} />);
+
+describe('approval identities on replayed tool blocks', () => {
+  const review = (id: string, runId: string): Interaction => ({
+    ...interaction, interactionId: id, runId, title: id, kind: 'approval', outcome: 'approved',
+    extensions: { call_id: 'call-1' }, requestSchema: { properties: { decision: { enum: ['approve', 'reject'] } } },
+  });
+  const first = review('older-review', 'older');
+  const second = { ...review('newer-review', 'newer'), outcome: 'rejected' as const };
+  const toolRow = (run: string): Message => ({
+    ...row(run, run), blocks: [{ id: 'block', type: 'tool', toolName: 'save',
+      args: '{}', status: 'completed', extra: { callId: 'call-1' } }],
+  });
+
+  it('never borrows a decision from a previous run that reused the provider call ID', () => {
+    const current = toolRow('newer');
+    const html = render([current], [first]);
+    expect(html).not.toContain('older-review');
+    const both = render([toolRow('older'), current], [first, second]);
+    expect(both.match(/data-interaction-id="older-review"/g)).toHaveLength(1);
+    expect(both.match(/data-interaction-id="newer-review"/g)).toHaveLength(1);
+    expect(missingSubmittedInputHistory([current], [first, second]).size).toBe(0);
+  });
+
+  it('uses matching call identities from both AG-UI and session events', () => {
+    const agui = interactionFromAguiInterrupt({
+      sessionId: 'session', runId: 'newer', interruptId: 'agui-review', toolCallId: 'call-1',
+    })!;
+    const native = interactionFromSessionEvent({
+      family: 'interaction', session_id: 'session', run_id: 'newer', event_type: 'interaction.requested',
+      payload: { kind: 'approval', interaction_id: 'native-review', call_id: 'call-1' },
+    })!;
+    for (const record of [agui, native]) {
+      const html = render([toolRow('newer')], [first, record]);
+      expect(html).toContain(`data-interaction-id="${record.interactionId}"`);
+      expect(html).not.toContain('older-review');
+      expect(html).not.toContain('interaction-approve');
+    }
+  });
+
+  it('uses an invocation alias and leaves an ambiguous call unbound without an explicit review ID', () => {
+    const current = { ...toolRow('alias'), invocationId: 'newer' };
+    const blocks = (records: Interaction[]) => renderToStaticMarkup(
+      <ProcessingBlocksView message={current} isStreaming={false} interactionRecords={records} />);
+    expect(blocks([first, second])).toContain('newer-review');
+    const repeated = [second, review('next-review', 'newer')];
+    expect(blocks(repeated)).not.toContain('interaction-history-anchor');
+    expect(missingSubmittedInputHistory([current], repeated).get('alias')).toHaveLength(2);
+    const block = current.blocks![0];
+    if (block.type !== 'tool') throw new Error('missing tool block');
+    block.extra = { callId: 'call-1', approvalRequestId: 'next-review' };
+    expect(blocks(repeated)).toContain('next-review');
+    expect(missingSubmittedInputHistory([current], repeated).get('alias')).toHaveLength(1);
+  });
+});
 
 describe('unprojected submitted node input history', () => {
   it('keeps each resolved native decision on its own run when the graph returned text directly', () => {

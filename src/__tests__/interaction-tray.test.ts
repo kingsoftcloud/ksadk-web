@@ -208,7 +208,8 @@ describe('InteractionTray contract', () => {
   it('keeps all streamed tool approvals read-only', () => {
     const source = readSource('components/chat/ProcessingBlocksView.tsx');
     expect(source).toContain('interactionRecord={record}');
-    expect(source).toContain("entry.extensions.call_id");
+    expect(source).toContain('toolBlockBinding(');
+    expect(readSource('components/chat/approval-status.ts')).toContain('entry.extensions.call_id');
     expect(source).toContain("status === 'error' && !cancelledByInteraction");
     expect(source).toContain('output && !cancelledByInteraction');
     expect(source).not.toContain('tool-approval-card');

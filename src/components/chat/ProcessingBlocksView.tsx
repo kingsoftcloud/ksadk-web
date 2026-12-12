@@ -18,7 +18,7 @@ import type { Message } from './types';
 import type { ProcessingBlock, ThinkingBlock, ToolBlock, TextBlock } from '../../core/run/blocks';
 import { InteractionHistoryAnchor } from './InteractionHistoryAnchor';
 import type { Interaction } from '../../core/interaction/types';
-import { interactionApprovalStatus, interactionInputOutcome } from './approval-status.js';
+import { interactionApprovalStatus, interactionInputOutcome, toolBlockBinding } from './approval-status.js';
 import { useDeferredHistoryContent } from '../../hooks/useDeferredHistoryContent.js';
 import type { ReadHistoryContent } from '../../utils/history-content.js';
 
@@ -461,20 +461,7 @@ export function ProcessingBlocksView({
           return <ThinkingRow key={block.id} block={block} generating={isStreaming && block === blocks.at(-1) && block.status === 'streaming'} />;
         }
         if (block.type === 'tool') {
-          const blockExtra = (block.extra || {}) as Record<string, unknown>;
-          const callId = String(blockExtra.callId || blockExtra.call_id || '');
-          const named = message.tools?.[block.toolName];
-          const tool = (callId && message.tools?.[callId])
-            || Object.values(message.tools || {}).find(entry =>
-              (blockExtra.approvalRequestId && entry.approvalRequestId === blockExtra.approvalRequestId)
-              || (callId && entry.callId === callId))
-            || (!callId || !named?.callId || named.callId === callId ? named : undefined);
-          const approvalId = String(blockExtra.approvalRequestId || tool?.approvalRequestId || '');
-          const record = approvalId
-            ? interactionRecords?.find((entry) => entry.interactionId === approvalId)
-            : callId
-              ? interactionRecords?.find((entry) => String(entry.extensions.call_id || '') === callId)
-              : undefined;
+          const { tool, record } = toolBlockBinding(message, block, interactionRecords);
           return (
             <div key={block.id}>
               <ToolRow
