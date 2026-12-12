@@ -10,9 +10,16 @@ const FILE_PATH_RE = new RegExp(
   "g",
 );
 
-// a/script/style stay skipped (no nested links, never execute); code blocks
-// are linkified too — agents report created files inside tool output code.
-const SKIP_ANCESTORS = new Set(["a", "script", "style", "head"]);
+// Consume the full network path and query before considering local paths.
+// Keep the URL in the surrounding text, including its original percent encoding.
+const PATH_OR_URL_RE = new RegExp(
+  String.raw`//[^\s\x60'"<>，。；！？、：·…]+|(${FILE_PATH_RE.source})`,
+  "g",
+);
+
+// Fenced blocks are passed to the highlighter and clipboard as plain text.
+// Inline code can still contain clickable workspace paths.
+const SKIP_ANCESTORS = new Set(["a", "script", "style", "head", "pre"]);
 
 interface HastNode {
   type: string;
@@ -23,26 +30,15 @@ interface HastNode {
 }
 
 function splitPathTokens(value: string): Array<HastNode> {
-  const nodes: Array<HastNode> = [];
-  let lastIndex = 0;
-  FILE_PATH_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = FILE_PATH_RE.exec(value))) {
-    if (match.index > lastIndex) {
-      nodes.push({ type: "text", value: value.slice(lastIndex, match.index) });
-    }
-    nodes.push({
+  return splitWorkspaceFilePaths(value).map((segment): HastNode => {
+    if (segment.type === "text") return segment;
+    return {
       type: "element",
       tagName: "a",
-      properties: { href: "#", "dataWorkspaceFile": match[0] },
-      children: [{ type: "text", value: match[0] }],
-    });
-    lastIndex = match.index + match[0].length;
-  }
-  if (lastIndex < value.length) {
-    nodes.push({ type: "text", value: value.slice(lastIndex) });
-  }
-  return nodes.length ? nodes : [{ type: "text", value }];
+      properties: { href: "#", "dataWorkspaceFile": segment.value },
+      children: [{ type: "text", value: segment.value }],
+    };
+  });
 }
 
 /** Turn file paths appearing in markdown prose into preview links.
@@ -56,8 +52,7 @@ export function rehypeWorkspaceFilePaths() {
       const nextChildren: Array<HastNode> = [];
       for (const child of node.children) {
         if (!skipped && child.type === "text" && typeof child.value === "string") {
-          FILE_PATH_RE.lastIndex = 0;
-          if (FILE_PATH_RE.test(child.value)) {
+          if (child.value.includes("/")) {
             nextChildren.push(...splitPathTokens(child.value));
             continue;
           }
@@ -83,9 +78,8 @@ export type WorkspaceFilePathSegment =
 export function splitWorkspaceFilePaths(value: string): WorkspaceFilePathSegment[] {
   const segments: WorkspaceFilePathSegment[] = [];
   let lastIndex = 0;
-  FILE_PATH_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = FILE_PATH_RE.exec(value))) {
+  for (const match of value.matchAll(PATH_OR_URL_RE)) {
+    if (!match[1]) continue;
     if (match.index > lastIndex) {
       segments.push({ type: "text", value: value.slice(lastIndex, match.index) });
     }
