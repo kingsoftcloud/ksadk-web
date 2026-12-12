@@ -171,13 +171,14 @@ const CHAT_EVENT_TYPES = new Set([
   'run_status', 'run.started', 'run.progress', 'run.completed', 'run.interrupted', 'run.failed', 'run.canceled',
 ]);
 
-function internalValuesSnapshot(event: SessionEventRecord): boolean {
+function internalGraphSnapshot(event: SessionEventRecord): boolean {
   const frame = persistedRuntimeFrame(event);
   const source = object(frame?.source);
   const metadata = object(source.metadata);
   return frame?.schema_version === 2 && frame.event_type === event.EventType
     && (frame.event_type === 'item.completed' || frame.event_type === 'item.snapshot_replaced')
-    && frame.item_kind === 'data' && source.framework === 'langgraph' && metadata.channel === 'values'
+    && frame.item_kind === 'data' && source.framework === 'langgraph'
+    && (metadata.channel === 'values' || metadata.channel === 'updates')
     && ['hidden', 'internal'].includes(String(metadata.conversation_visibility ?? metadata.visibility))
     && !source.protocol && !metadata.protocol;
 }
@@ -228,7 +229,7 @@ function deferredItemMessage(
     && (item.EventType === 'item.completed' || item.EventType === 'item.snapshot_replaced');
   const read: NonNullable<Message['readHistoryContent']> = async (signal, checkpoint) => {
     const event = await loadEvent(signal, checkpoint);
-    if (internalValuesSnapshot(event)) return '';
+    if (internalGraphSnapshot(event)) return '';
     const projected = rebuildPersistedSessionHistory(
       buildMessagesFromSessionEvents(legacyRows([event])) as Message[], [event], sessionId, profile);
     return projected.messages.flatMap(row => [
@@ -284,7 +285,7 @@ function projectSemanticItems(
   const legacy = legacyRows([...records, ...inputs].sort((a, b) => Number(a.SeqId) - Number(b.SeqId)));
   const fallback = [...buildMessagesFromSessionEvents(legacy, { preserveDistinctEvents: true }), ...legacyApprovalRows(legacy), ...legacyActivityRows(legacy)] as Message[];
   const result = rebuildPersistedSessionHistory(fallback, records, sessionId, profile, firstSourceSeqId);
-  const deferred = transcriptItems.filter(item => item.ContentRef && (item.ToolRef || !internalValuesSnapshot(item.Event)))
+  const deferred = transcriptItems.filter(item => item.ContentRef && (item.ToolRef || !internalGraphSnapshot(item.Event)))
     .map(item => deferredItemMessage(item, api, sessionId, scope, profile, result.messages));
   for (const item of transcriptItems) {
     const reasoning = item.ReasoningRef;

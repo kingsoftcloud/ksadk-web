@@ -194,9 +194,9 @@ it('opens deferred arguments independently from the result and rejects an unrela
   expect(JSON.parse(await tool.deferredArgs!.read(signal))).toEqual({ value: '长参数' });
 });
 
-it('keeps visible content in place across lazy legacy snapshots and skips identified private state', async () => {
+it.each(['values', 'updates'])('keeps visible content across lazy snapshots and skips private %s data', async channel => {
   const frame = { schema_version: 2, event_type: 'item.completed', item_kind: 'data', run_id: 'run',
-    source: { framework: 'langgraph', metadata: { channel: 'values', visibility: 'internal' } } };
+    source: { framework: 'langgraph', metadata: { channel, visibility: 'internal' } } };
   const reads: number[] = [];
   const client = { listSessionMessages: async (_: string, options: { contentSeqId: number }) => {
     reads.push(options.contentSeqId);
