@@ -21,6 +21,20 @@ const label = (overrides: Partial<Parameters<typeof runProgressLabel>[0]> = {}) 
   runProgressLabel({ isStreaming: true, activity, messages, ...overrides });
 
 describe('minimal trailing run feedback', () => {
+  it('announces the restored decision while a quiet subscription has no newer events', () => {
+    const request = interactionFromSessionEvent({ family: 'interaction', session_id: 'session',
+      event_type: 'interaction.requested', payload: { interaction_id: 'a', run_id: 'current', kind: 'approval' } })!;
+    const restored = { ...activity, source: 'restore' as const, phase: '正在同步任务进展' };
+    const pending = { ...request, runId: 'current', status: 'pending' as const };
+    const resolving = { ...pending, status: 'resolving' as const };
+    expect(label({ activity: restored, interactions: [pending] })).toBe('等待你的确认…');
+    expect(label({ activity: restored, interactions: [resolving] })).toBeNull();
+    expect(label({ activity: restored, interactions: [{ ...pending, runId: 'stale' }] })).toBe('正在同步任务进展…');
+    expect(label({ activity: { ...restored, runId: '' }, interactions: [pending] })).toBe('正在同步任务进展…');
+    expect(label({ activity: { ...restored, phase: '网络异常，尝试重连' }, interactions: [pending] }))
+      .toBe('连接中断，正在重连…');
+  });
+
   it('leaves submission progress to the tray unless another decision is actionable', () => {
     const request = interactionFromSessionEvent({ family: 'interaction', session_id: 'session',
       event_type: 'interaction.requested', payload: { interaction_id: 'a', run_id: 'current', kind: 'approval' } })!;
