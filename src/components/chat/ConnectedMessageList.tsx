@@ -93,6 +93,8 @@ export function ConnectedMessageList({
   const stickToBottomRef = useRef(true);
   const userDetachedFromBottomRef = useRef(false);
   const previousScrollTopRef = useRef(0);
+  const previousRangeRef = useRef(0);
+  const lastUpwardInputRef = useRef(-Infinity);
   const isStreamingRef = useRef(isStreaming);
   const loadingOlderRef = useRef(false);
   const revealOlderRef = useRef(false);
@@ -124,11 +126,18 @@ export function ConnectedMessageList({
   ));
   const showWaitingIndicator = isStreaming && !messages.slice(lastUserIndex + 1).some(hasModelOutput);
 
+  const pinBottom = useCallback((node: HTMLElement) => {
+    node.scrollTop = node.scrollHeight;
+    previousScrollTopRef.current = node.scrollTop;
+    previousRangeRef.current = node.scrollHeight - node.clientHeight;
+  }, []);
+
   const scrollToBottom = useCallback(() => {
     const node = scrollRef.current;
     if (!node) return;
     stickToBottomRef.current = true;
     userDetachedFromBottomRef.current = false;
+    lastUpwardInputRef.current = -Infinity;
     const previousScrollBehavior = node.style.scrollBehavior;
     node.style.scrollBehavior = 'auto';
     let frameCount = 0;
@@ -136,8 +145,7 @@ export function ConnectedMessageList({
     let lastScrollHeight = -1;
     const pin = () => {
       if (scrollRef.current !== node) return;
-      node.scrollTop = node.scrollHeight;
-      previousScrollTopRef.current = node.scrollTop;
+      pinBottom(node);
       node.dispatchEvent(new Event('scroll'));
       stableCount = node.scrollHeight === lastScrollHeight ? stableCount + 1 : 0;
       lastScrollHeight = node.scrollHeight;
@@ -149,7 +157,7 @@ export function ConnectedMessageList({
       requestAnimationFrame(pin);
     };
     pin();
-  }, []);
+  }, [pinBottom]);
 
   useEffect(() => {
     isStreamingRef.current = isStreaming;
@@ -165,6 +173,8 @@ export function ConnectedMessageList({
     stickToBottomRef.current = true;
     userDetachedFromBottomRef.current = false;
     previousScrollTopRef.current = 0;
+    previousRangeRef.current = 0;
+    lastUpwardInputRef.current = -Infinity;
     loadingOlderRef.current = false;
     revealOlderRef.current = false;
     olderLoadTokenRef.current = null;
@@ -238,11 +248,16 @@ export function ConnectedMessageList({
     if (!scroller) return undefined;
 
     const updateStickiness = (event?: Event) => {
-      const distanceFromBottom =
-        scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-      // Remeasuring a virtual row can shrink the scroll range. The browser
-      // then clamps scrollTop to the new bottom without any reader input.
-      const scrolledUp = distanceFromBottom > 2 && scroller.scrollTop < previousScrollTopRef.current - 2;
+      const range = scroller.scrollHeight - scroller.clientHeight;
+      const distanceFromBottom = range - scroller.scrollTop;
+      // Measuring a virtual row can clamp scrollTop, then the next tool
+      // can grow the list before the browser delivers a single scroll event.
+      // Only infer a reader gesture from the offset alone on a stable range.
+      const layoutShift = stickToBottomRef.current && range !== previousRangeRef.current
+        && performance.now() - lastUpwardInputRef.current > 250;
+      previousRangeRef.current = range;
+      const scrolledUp = !layoutShift && distanceFromBottom > 2
+        && scroller.scrollTop < previousScrollTopRef.current - 2;
       const scrolledDown = scroller.scrollTop > previousScrollTopRef.current + 2;
       previousScrollTopRef.current = scroller.scrollTop;
       // A short viewport may be at both edges while older messages load.
@@ -281,7 +296,13 @@ export function ConnectedMessageList({
       stickToBottomRef.current = distanceFromBottom < 96;
     };
 
+    const markInput = () => { lastUpwardInputRef.current = performance.now(); };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.shiftKey && event.key === ' ')) markInput();
+    };
+    const onDrag = (event: PointerEvent) => { if (event.buttons) markInput(); };
     const loadAtTop = () => {
+      markInput();
       if (canAutoLoadHistory && scroller.scrollTop <= 1) loadOlderHistory(true);
     };
     const onWheel = (event: WheelEvent) => {
@@ -297,11 +318,17 @@ export function ConnectedMessageList({
     };
     updateStickiness();
     scroller.addEventListener('scroll', updateStickiness, { passive: true });
+    scroller.addEventListener('keydown', onKeyDown);
+    scroller.addEventListener('pointerdown', markInput, { passive: true });
+    scroller.addEventListener('pointermove', onDrag, { passive: true });
     scroller.addEventListener('wheel', onWheel, { passive: true });
     scroller.addEventListener('touchstart', onTouchStart, { passive: true });
     scroller.addEventListener('touchmove', onTouchMove, { passive: true });
     return () => {
       scroller.removeEventListener('scroll', updateStickiness);
+      scroller.removeEventListener('keydown', onKeyDown);
+      scroller.removeEventListener('pointerdown', markInput);
+      scroller.removeEventListener('pointermove', onDrag);
       scroller.removeEventListener('wheel', onWheel);
       scroller.removeEventListener('touchstart', onTouchStart);
       scroller.removeEventListener('touchmove', onTouchMove);
@@ -318,8 +345,7 @@ export function ConnectedMessageList({
     // flips stickToBottomRef and leaves the viewport alone.
     const keepAttachedToBottom = () => {
       if (loadingOlderRef.current || (!needsInitialScrollRef.current && !stickToBottomRef.current)) return;
-      scroller.scrollTop = scroller.scrollHeight;
-      previousScrollTopRef.current = scroller.scrollTop;
+      pinBottom(scroller);
       scroller.dispatchEvent(new Event('scroll'));
     };
     const observer = new ResizeObserver(keepAttachedToBottom);
@@ -328,7 +354,7 @@ export function ConnectedMessageList({
       observer.observe(scroller.firstElementChild, { box: 'border-box' });
     }
     return () => observer.disconnect();
-  }, [currentSessionId]);
+  }, [currentSessionId, pinBottom]);
 
   useEffect(() => {
     const scroller = scrollRef.current;
@@ -348,8 +374,7 @@ export function ConnectedMessageList({
       const prevScrollBehavior = node ? node.style.scrollBehavior : '';
       if (node) {
         node.style.scrollBehavior = 'auto';
-        node.scrollTop = node.scrollHeight;
-        previousScrollTopRef.current = node.scrollTop;
+        pinBottom(node);
       }
       let stableCount = 0;
       let lastScrollHeight = node?.scrollHeight ?? -1;
@@ -358,8 +383,7 @@ export function ConnectedMessageList({
       const pinToBottom = () => {
         const el = scrollRef.current;
         if (!el) return;
-        el.scrollTop = el.scrollHeight;
-        previousScrollTopRef.current = el.scrollTop;
+        pinBottom(el);
         // Programmatic scrollTop updates are not guaranteed to dispatch a
         // scroll event before React reads ChatMessageList's viewport state.
         // Dispatch one explicitly so the bottom-arrow calculation observes
@@ -421,9 +445,8 @@ export function ConnectedMessageList({
     }
 
     if (!stickToBottomRef.current) return;
-    scroller.scrollTop = scroller.scrollHeight;
-    previousScrollTopRef.current = scroller.scrollTop;
-  }, [messages, isStreaming, revealMessage]);
+    pinBottom(scroller);
+  }, [messages, isStreaming, revealMessage, pinBottom]);
 
   const openAttachmentPreview = (attachment: MessageAttachment) => {
     useUIStore.getState().setPreviewAttachment(attachment);
