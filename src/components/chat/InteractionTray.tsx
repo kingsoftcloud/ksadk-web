@@ -1,4 +1,5 @@
 import { McpAuthorizationCard } from './McpAuthorizationCard.js';
+import { approvalRiskLabels, batchApproval } from './batch-approval.js';
 import type { McpAuthorizationRequest, McpAuthorizationSnapshot } from '../../core/mcp-authorization/types.js';
 import { useA2uiCatalogRegistry } from '../../core/a2ui/provider.js';
 import { jsonValue, type JsonValue } from '../../types/json-value.js';
@@ -127,16 +128,39 @@ function approvalSummary(interaction: Interaction): {
   };
 }
 
-const RISK_LABELS = new Map([
-  ['low', '低风险'], ['medium', '中等风险'], ['high', '高风险'], ['critical', '极高风险'],
-]);
+function BatchReview({ batch }: { batch: NonNullable<ReturnType<typeof batchApproval>> }) {
+  return (
+    <div className="space-y-1.5 text-xs">
+      <p>{batch.risk && <strong>{batch.risk} · </strong>}本次决定适用于以下全部操作</p>
+      <ol data-testid="approval-action-list" aria-label="待确认的操作" tabIndex={0}
+        className="max-h-48 space-y-1 overflow-y-auto rounded-xl bg-[var(--ksadk-interaction-muted-background)] px-3 py-2">
+        {batch.actions.map((action, index) => (
+          <li key={index} className="flex min-w-0 gap-2 py-0.5 leading-5">
+            <span aria-hidden="true" className="tabular-nums text-[var(--ksadk-interaction-muted)]">{index + 1}.</span>
+            <div className="min-w-0 break-all">
+              <strong>{action.name}</strong>
+              <dl className="flex flex-wrap gap-x-4 font-normal">
+                {Object.entries(action.args).map(([key, value]) => (
+                  <div key={key} className="flex min-w-0 gap-1.5">
+                    <dt className="text-[var(--ksadk-interaction-muted)]">{key}</dt>
+                    <dd className="min-w-0 whitespace-pre-wrap font-mono">{JSON.stringify(value)}</dd>
+                  </div>
+                ))}
+              </dl>
+            </div>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
 
 function ApprovalMessage({ message }: { message: string }) {
   // Render only the public preview. Unknown fields may be important safety
   // information, so keep the original text for any unrecognized shape.
   const preview = parseRecord(message);
   const args = asRecord(preview?.arguments);
-  const risk = typeof preview?.risk === 'string' ? RISK_LABELS.get(preview.risk) : undefined;
+  const risk = typeof preview?.risk === 'string' ? approvalRiskLabels.get(preview.risk) : undefined;
   if (!preview || !args || ('risk' in preview && !risk)
     || ('previewTruncated' in preview && typeof preview.previewTruncated !== 'boolean')
     || Object.keys(preview).some(key => !['arguments', 'risk', 'previewTruncated'].includes(key))) {
@@ -192,6 +216,7 @@ export function InteractionTray({
   const accepted = active.status === 'resolving' && Boolean(active.extensions.submit_command_id);
   const submitError = readSubmitError(active);
   const summary = approvalSummary(active);
+  const batch = batchApproval(active);
   const approvalPreview = validatedApprovalA2ui(active, registry);
   const approvalKey = JSON.stringify([active.sessionId, active.interactionId, active.revision]);
   const comment = feedback.key === approvalKey ? feedback.text : '';
@@ -318,7 +343,8 @@ export function InteractionTray({
           snapshot={oauth} request={mcpAuthorization} /> : <>
         {active.message && active.message !== summary.command ? (
           <div className="mt-2 whitespace-pre-wrap break-words text-sm font-medium leading-5 text-[var(--ksadk-interaction-foreground)]" data-testid="interaction-tray-message">
-            {active.kind === 'approval' ? <ApprovalMessage message={active.message} /> : active.message}
+            {batch ? <BatchReview batch={batch} />
+              : active.kind === 'approval' ? <ApprovalMessage message={active.message} /> : active.message}
           </div>
         ) : null}
 
@@ -401,7 +427,7 @@ export function InteractionTray({
               className="group flex min-h-9 w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left text-sm font-medium text-[var(--ksadk-interaction-foreground)] transition hover:bg-[var(--ksadk-interaction-muted-background)] disabled:cursor-not-allowed disabled:opacity-55"
             >
               <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--ksadk-interaction-muted-background)] text-xs text-[var(--ksadk-interaction-muted)]">1</span>
-              <span className="min-w-0 flex-1">批准并继续</span>
+              <span className="min-w-0 flex-1">{batch ? '批准全部并继续' : '批准并继续'}</span>
               <ArrowRight className="h-3.5 w-3.5 text-[var(--ksadk-interaction-muted)] opacity-0 transition group-hover:opacity-100" aria-hidden="true" />
             </button> : null}
             {!customReject ? <button
@@ -412,7 +438,7 @@ export function InteractionTray({
               className="group flex min-h-9 w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left text-sm font-medium text-[var(--ksadk-interaction-foreground)] transition hover:bg-[var(--ksadk-interaction-muted-background)] disabled:cursor-not-allowed disabled:opacity-55"
             >
               <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--ksadk-interaction-muted-background)] text-xs text-[var(--ksadk-interaction-muted)]">2</span>
-              <span className="min-w-0 flex-1">拒绝</span>
+              <span className="min-w-0 flex-1">{batch ? '拒绝全部' : '拒绝'}</span>
               <ArrowRight className="h-3.5 w-3.5 text-[var(--ksadk-interaction-muted)] opacity-0 transition group-hover:opacity-100" aria-hidden="true" />
             </button> : null}
             <label className="mt-0.5 flex min-w-0 items-center gap-2.5 rounded-xl bg-[var(--ksadk-interaction-muted-background)]/60 px-2.5 py-1.5">

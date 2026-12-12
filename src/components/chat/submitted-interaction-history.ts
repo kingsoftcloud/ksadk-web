@@ -1,4 +1,5 @@
 import { validatedApprovalA2ui } from '../../core/interaction/a2ui-validate.js';
+import { batchApproval } from './batch-approval.js';
 import type { Interaction } from '../../core/interaction/types.js';
 import { submittedResponse } from '../../core/interaction/response-snapshot.js';
 import type { Message } from './types.js';
@@ -73,7 +74,8 @@ export function missingSubmittedInputHistory(
   const byMessage = new Map<string, MissingSubmittedInputHistory[]>();
   const seen = new Set<string>();
   for (const interaction of interactions) {
-    const approvalHistory = ['resolved', 'expired'].includes(interaction.status) && validatedApprovalA2ui(interaction, registry);
+    const approvalHistory = ['resolved', 'expired'].includes(interaction.status)
+      && (validatedApprovalA2ui(interaction, registry) || batchApproval(interaction));
     if (!interaction.runId || (!submittedResponse(interaction) && !approvalHistory) || seen.has(interaction.interactionId)) continue;
     seen.add(interaction.interactionId);
     const anchor = !anchors.has(interaction.interactionId);
