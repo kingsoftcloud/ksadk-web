@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { mapBackendMessages } from '../utils/messages.js';
 import { rebuildPersistedSessionHistory } from '../utils/persisted-session-history.js';
-import { mergeHistoryWithLive, orderTranscript, preserveRecoveredUserInput } from '../utils/transcript-order.js';
+import { bindSubmittedInput, mergeHistoryWithLive, orderTranscript, preserveRecoveredUserInput } from '../utils/transcript-order.js';
 import type { Message } from '../components/chat/types.js';
 import type { ApiFacade } from '../core/api/types.js';
 import { prependItemHistory } from '../utils/session-items.js';
@@ -102,6 +102,26 @@ describe('history/live merge', () => {
     const equalPrompt = { ...local, id: 'other', invocationId: 'later-wire', commandId: 'later-command' };
     expect(ids(mergeHistoryWithLive(history, [local, equalPrompt], [local, equalPrompt]).filter(row => row.role === 'user')))
       .toEqual(['inbox:accepted-command', 'other']);
+  });
+
+  it('reconciles a late admission with the existing inbox row and leaves a repeated submission intact', () => {
+    const input: Message = { id: 'local', role: 'user', content: 'repeat', timestamp: 1,
+      eventType: 'optimistic_user_message' };
+    const admitted = { ...input, id: 'inbox:accepted', eventType: 'user_message', commandId: 'accepted' };
+    const queued = { ...input, id: 'queued', commandId: 'later' };
+    expect(bindSubmittedInput([admitted, input, queued], input.id, { commandId: 'accepted' }))
+      .toEqual([admitted, queued]);
+  });
+
+  it('keeps only the admitted question when a pending form restores its local input', () => {
+    const input: Message = { id: 'local', role: 'user', content: 'repeat', timestamp: 1,
+      commandId: 'accepted', invocationId: 'run', eventType: 'optimistic_user_message' };
+    const admitted = { ...input, id: 'inbox:accepted', invocationId: undefined, eventType: 'user_message' };
+    const form: Message = { id: 'form', role: 'a2ui', content: '', timestamp: 2, invocationId: 'run' };
+    const history = [admitted, form];
+    expect(preserveRecoveredUserInput(history, input)).toBe(history);
+    expect(ids(preserveRecoveredUserInput([{ ...admitted, commandId: 'other' }, form], input)))
+      .toEqual(['inbox:accepted', 'local', 'form']);
   });
 
   it('does not float an admitted wire input through a newer durable history window', () => {

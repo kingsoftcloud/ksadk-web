@@ -80,3 +80,33 @@ describe("splitWorkspaceFilePaths", () => {
     expect(segments).toEqual([{ type: "text", value: "命令执行完成" }]);
   });
 });
+
+describe("download URLs and code samples", () => {
+  const url = "https://files.example.invalid/bucket/report.csv?Expires=123&name=a%2Fb&Signature=fake%2Bvalue";
+  const local = "/tmp/report.csv";
+
+  it("keeps URLs intact in code spans and tool output", () => {
+    expect(collectAnchors(process("`" + url + "`"))).toEqual([]);
+    expect(splitWorkspaceFilePaths(url)).toEqual([{ type: "text", value: url }]);
+  });
+
+  it("leaves a fenced block literal even when it also contains a local file", () => {
+    const sample = [url, local, "cat ./file.txt"].join("\n");
+    const tree = process(["```text", sample, "```"].join("\n"));
+    const code = tree.children?.[0]?.children?.[0];
+    expect(code?.tagName).toBe("code");
+    expect(code?.children).toEqual([expect.objectContaining({ type: "text", value: sample + "\n" })]);
+  });
+
+  it("keeps local previews next to network URLs, including URL query paths", () => {
+    const text = url + "&next=/sub/file.csv 和 //cdn.example.invalid/file.png ";
+    const mixed = text + local;
+    expect(splitWorkspaceFilePaths(mixed)).toEqual([{ type: "text", value: text }, { type: "file", value: local }]);
+    expect(collectAnchors(process(mixed)).map(a => a.dataWorkspaceFile)).toEqual([local]);
+  });
+
+  it("retains previews in inline code and ordinary text", () => {
+    const anchors = collectAnchors(process("`cat " + local + "` 以及 ./draft.md"));
+    expect(anchors.map(a => a.dataWorkspaceFile)).toEqual([local, "./draft.md"]);
+  });
+});

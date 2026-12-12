@@ -1,9 +1,10 @@
-import { localSubmittedTurns, mergeHistoryWithLive, orderTranscript, preserveRecoveredUserInput, restoreEarlierTurns, restoreResponsesTranscript } from '../utils/transcript-order.js';
+import { bindSubmittedInput, localSubmittedTurns, mergeHistoryWithLive, orderTranscript, preserveRecoveredUserInput, restoreEarlierTurns, restoreResponsesTranscript } from '../utils/transcript-order.js';
 import { isHistoryPreparing, readPreparedHistory } from '../utils/history-preparation.js';
 import { bootstrapPresentationProfile } from '../core/conversation/agent.js';
 import { agentBlockRendererCatalog } from '../core/conversation/renderer-registry.js';
 import { createRunReplay } from '../core/run/replay.js';
 import { hydrateKernelRunHistory } from '../utils/kernel-run-history.js';
+import { hydrateRemoteItemHistory } from '../utils/remote-item-history.js';
 import { hydrateVisibleInteractionHistory } from '../utils/interaction-history.js';
 import { useCallback, useEffect, useRef } from 'react';
 import { useSessionStore, type SessionMessageHistory } from '../stores/session.js';
@@ -448,7 +449,17 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       const nativeRecovery = capabilities.KernelSessionEventsByCommand === true;
       const profile = bootstrapPresentationProfile(capabilities.ConversationSurface, agentBlockRendererCatalog);
       const replay = createRunReplay(options.sessionId, options.invocationId, profile);
-      const itemsHistory = useSessionStore.getState().messageHistory[options.sessionId]?.historyView === 'items-v1';
+      const history = useSessionStore.getState().messageHistory[options.sessionId];
+      const itemsHistory = history?.historyView === 'items-v1';
+      // Kernel replay needs the run descriptor from sequence zero, but its
+      // early snapshots must not replace a newer, already painted item page.
+      // Control-plane cursors and server anchors have a different sequence.
+      const pinnedRuntime = (itemsHistory || history?.historyView === 'timeline-v1')
+        && history.cursorSource === 'runtime' && history.cursorCompatibleWithRuntime !== false
+        && history.historyEpochSource !== 'server-event-anchor';
+      const visibleThrough = nativeRecovery
+        ? (pinnedRuntime ? history.snapshotSeqId ?? 0 : 0)
+        : options.afterSeqId;
       const cache = eventHistoryBySessionRef.current.get(options.sessionId);
       const frames = itemsHistory && !nativeRecovery
         ? (cache?.events || []).filter(event => event.InvocationId === options.invocationId
@@ -486,9 +497,8 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         useStreamingStore.getState().updateActivity({
           sessionId: options.sessionId, status: 'running', phase: '正在处理', countEvent: false,
         });
-        const transcriptOwned = (nativeRecovery || itemsHistory) && replay(event, result => {
-          // During catch-up, the visible history already covers this prefix.
-          if (nativeRecovery || seq >= options.afterSeqId) dispatchRunEventToStores({
+        const transcriptOwned = (nativeRecovery || itemsHistory) && replay(event, seq < visibleThrough ? undefined : result => {
+          dispatchRunEventToStores({
             type: 'conversation_snapshot', sessionId: options.sessionId, result,
           });
         });
@@ -770,8 +780,13 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       const canResume = capabilities.RunLifecycle.Enabled && capabilities.RunLifecycle.Resume;
       const transport = resolveHostedChatTransport(capabilities);
       const dshReplay = isReplayableDshTransport(transport);
-      const kernelAgui = capabilities.KernelSessionEventsByCommand === true && transport?.Protocol === 'ag-ui'
-        && transport.Capabilities.SessionEventReplay === true;
+      // A kernel-owned Responses command can still be running when GetSession
+      // has no active invocation. Follow the same run identity as AG-UI.
+      const kernelRestore = capabilities.KernelSessionEventsByCommand === true && (
+        (transport?.Protocol === 'ag-ui' && transport.Capabilities.SessionEventReplay === true)
+        || (canResume && transport?.Protocol === 'responses' && transport.Runtime === 'ksadk'
+          && capabilities.HostedChat?.Transports?.some(t => t.Protocol === 'responses' && t.Runtime === 'ksadk'))
+      );
       type SessionRunState = Partial<Awaited<ReturnType<ApiFacade['getSession']>>>;
       const settleCurrentRun = (session: SessionRunState) => {
         if (!isStillCurrentSession() || !session.ActiveInvocationId) return;
@@ -798,7 +813,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
           includeAttachments: true,
           signal,
         };
-        const messagesData = await readPreparedHistory(
+        let messagesData = await readPreparedHistory(
           () => api.listSessionMessages(sessionId, messageOptions),
           { isCurrent: isStillCurrentSession, signal, onPreparing: () => {
             const previous = useSessionStore.getState().messageHistory[sessionId];
@@ -817,11 +832,11 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         const freshDshStatus = dshReplay && messagesData.CursorSource === 'runtime'
           && !!messagesData.HistoryEpoch && messagesData.HistoryEpochSource !== 'server-event-anchor';
         let onDeferredKernelStatus: (() => void) | undefined;
-        const deferredKernelStatus = kernelAgui ? new Promise<void>(resolve => { onDeferredKernelStatus = resolve; }) : undefined;
-        const liveRunState = (dshReplay || canResume || kernelAgui) ? (async (): Promise<{
+        const deferredKernelStatus = kernelRestore ? new Promise<void>(resolve => { onDeferredKernelStatus = resolve; }) : undefined;
+        const liveRunState = (dshReplay || canResume || kernelRestore) ? (async (): Promise<{
           session: SessionRunState; kernelSeq?: number;
         }> => {
-          if (kernelAgui) {
+          if (kernelRestore) {
             const statusController = new AbortController();
             kernelStatusAbortRef.current = statusController;
             const cancelStatus = () => statusController.abort();
@@ -886,7 +901,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
           }
           return { session };
         })().catch(error => ({ error })) : undefined;
-        const items = messagesData.HistoryView === 'items-v1' || messagesData.HistoryView === 'timeline-v1'
+        let items = messagesData.HistoryView === 'items-v1' || messagesData.HistoryView === 'timeline-v1'
           ? itemPageRecords(messagesData, sessionId) : undefined;
         const prior = visitedItemsRef.current.get(sessionId);
         const sameLog = !historyReload && cachedHistory && prior && prior.agentId === agentIdRef.current
@@ -895,7 +910,22 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
           && prior.snapshot <= (messagesData.SnapshotSeqId ?? -1);
         const pinned = sameLog && prior.snapshot === messagesData.SnapshotSeqId && prior.continuation
           ? eventHistoryBySessionRef.current.get(sessionId) : undefined;
-        const itemTranscript = pinned?.itemProjection ?? (items && prependItemHistory(items, api, sessionId, messagesData, profile));
+        let itemTranscript = pinned?.itemProjection ?? (items && prependItemHistory(items, api, sessionId, messagesData, profile));
+        // A byte-limited tail can contain only terminal or internal records.
+        // Keep the initial loading state until the pinned history yields a row.
+        while (!pinned && items && itemTranscript && !itemTranscript.messages.length && messagesData.HasMore) {
+          const options = { ...messageOptions, historyView: messagesData.HistoryView,
+            itemCursor: messagesData.NextItemCursor!, historyEpoch: messagesData.HistoryEpoch,
+            snapshotSeqId: messagesData.SnapshotSeqId, cursorSource: messagesData.CursorSource };
+          const read = (request: ListSessionMessagesOptions) => readPreparedHistory(
+            () => api.listSessionMessages(sessionId, request), { isCurrent: isStillCurrentSession, signal });
+          const older = await readOlderItemBatch(api, sessionId, options, itemTranscript, profile, read, await read(options));
+          if (!isStillCurrentSession()) return;
+          items = older.items.concat(items);
+          itemTranscript = older.projection;
+          messagesData = { ...messagesData, Items: items, HasMore: older.page.HasMore,
+            NextItemCursor: older.page.NextItemCursor, NextCursor: older.page.NextCursor };
+        }
         // Joining raw deltas across an unobserved interval could manufacture
         // an incomplete canonical snapshot. Keep those older turns as rows
         // until the newer snapshot's opaque cursor actually fills the gap.
@@ -909,7 +939,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
           input: sameLog ? prior.input : undefined };
         if (visited) rememberSessionCache(visitedItemsRef.current, sessionId, visited, sessionId, SESSION_TRANSCRIPT_CACHE_SIZE);
         else visitedItemsRef.current.delete(sessionId);
-        const visibleItems = prefix.length && itemTranscript
+        let visibleItems = prefix.length && itemTranscript
           ? prependItemHistory(prefix.flat(), api, sessionId, messagesData, profile, itemTranscript) : itemTranscript;
         const fallbackHistory = mapBackendMessages(messagesData.Messages) as Message[];
         rememberSessionCache(
@@ -950,6 +980,18 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         // ListSessionMessages rows are cumulative snapshots and therefore only
         // a compatibility fallback for runs without canonical item identity.
         if (items) {
+          if (!pinned && profile === 'agent-block-v1' && capabilities.KernelSessionEventsByCommand === true) {
+            const hydrated = await hydrateRemoteItemHistory(api, sessionId, messagesData, history, isStillCurrentSession, signal);
+            if (!isStillCurrentSession()) return;
+            if (hydrated) {
+              items = hydrated;
+              itemTranscript = prependItemHistory(items, api, sessionId, messagesData, profile);
+              visibleItems = itemTranscript;
+              if (visited) visited.pages = [items];
+              history = preserveRecoveredUserInput(restoreEarlierTurns(itemTranscript.messages, earlierTurns, items[0]?.InvocationId), recoveredInput);
+              canonicalRunIds = itemTranscript.canonicalRunIds;
+            }
+          }
           const records = items.filter(item => !item.ContentRef).map(item => item.Event);
           rememberSessionCache(eventHistoryBySessionRef.current, sessionId, pinned ?? {
             itemProjection: itemTranscript, events: records, hasMore: messagesData.HasMore, loadedCount: items.length, total: items.length,
@@ -1126,6 +1168,11 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
             if (!isStillCurrentSession()) {
               return;
             }
+            // The approval can be accepted while the initial status read is in
+            // flight. A newly attached observer owns subsequent progress. A
+            // stale waiting snapshot must not reload history and abort it.
+            const observer = runSubscriptionAbortRef.current;
+            if (observer && !observer.signal.aborted) return;
             const status = String(session.ActiveRunStatus || '').toLowerCase();
             const isActive = !!session.ActiveInvocationId && (
               ACTIVE_RUN_STATUSES.has(status)
@@ -1257,9 +1304,8 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
   const bindCachedUserInput = useCallback((sessionId: string, messageId: string, binding: Pick<Message, 'commandId' | 'invocationId'>) => {
     const cache = sessionTranscriptCacheRef.current;
     const transcript = cache.get(sessionId);
-    if (transcript?.some(message => message.id === messageId)) {
-      cache.set(sessionId, transcript.map(message => message.id === messageId
-        ? { ...message, ...binding } : message));
+    if (transcript) {
+      cache.set(sessionId, bindSubmittedInput(transcript, messageId, binding));
     }
   }, []);
 

@@ -727,6 +727,10 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
     }
 
     case 'conversation_snapshot': {
+      // The durable AG-UI reader and its command replay use the same
+      // session sequence. A reconnect may start before the visible answer.
+      if (event.replacesInvocationId && wire?.replay?.runId === event.result.runId
+        && event.result.cursor < wire.replay.cursor) break;
       const projected = projectConversationStreamForHostedUi(event.result);
       for (const interaction of projected.interactions) {
         sharedInteractionStore.upsert(interaction);

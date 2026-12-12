@@ -228,6 +228,7 @@ for (const [kind, question, value] of [
         timing.businessToolObservedAt = Date.now();
       }
       await expect(page.getByText(`Completed: ${value}`, { exact: true })).toHaveCount(1);
+      await expect(page.locator('[data-slot="assistant-header"]')).toHaveCount(1);
       timing.completedVisibleAt = Date.now();
       await info.attach('interaction-latency', { contentType: 'application/json',
         body: JSON.stringify(timing) });

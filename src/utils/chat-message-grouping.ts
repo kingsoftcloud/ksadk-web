@@ -17,3 +17,13 @@ export function continuesAssistantTurn(
   const previousTurnId = turnId(previous);
   return Boolean(previousTurnId && previousTurnId === turnId(current));
 }
+
+/** A submitted UI surface belongs to its run; it does not start a user turn. */
+export function continuesAssistantTurnAt(messages: readonly Message[], index: number): boolean {
+  const current = messages[index];
+  if (!current || !isAssistantActivity(current) || !turnId(current)) return false;
+  let previous = index - 1;
+  while (previous >= 0 && messages[previous].role === 'a2ui'
+    && turnId(messages[previous]) === turnId(current)) previous -= 1;
+  return continuesAssistantTurn(messages[previous], current);
+}

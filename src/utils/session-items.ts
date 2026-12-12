@@ -171,6 +171,18 @@ const CHAT_EVENT_TYPES = new Set([
   'run_status', 'run.started', 'run.progress', 'run.completed', 'run.interrupted', 'run.failed', 'run.canceled',
 ]);
 
+function internalGraphSnapshot(event: SessionEventRecord): boolean {
+  const frame = persistedRuntimeFrame(event);
+  const source = object(frame?.source);
+  const metadata = object(source.metadata);
+  return frame?.schema_version === 2 && frame.event_type === event.EventType
+    && (frame.event_type === 'item.completed' || frame.event_type === 'item.snapshot_replaced')
+    && frame.item_kind === 'data' && source.framework === 'langgraph'
+    && (metadata.channel === 'values' || metadata.channel === 'updates')
+    && ['hidden', 'internal'].includes(String(metadata.conversation_visibility ?? metadata.visibility))
+    && !source.protocol && !metadata.protocol;
+}
+
 function deferredItemMessage(
   item: SessionHistoryItem, api: ApiFacade, sessionId: string, scope: PageScope,
   profile: 'flat-v1' | 'agent-block-v1', messages: Message[],
@@ -213,15 +225,38 @@ function deferredItemMessage(
       tools: { [ref.CallId]: { callId: ref.CallId, name: ref.Name || 'tool', args: '', status: ref.Status,
         ...(isResult ? { deferredOutput: { key: bodyKey, read } } : { deferredArgs: { key: bodyKey, read } }) } } };
   }
-  return { ...base, role: 'system', content: item.EventType,
-    readHistoryContent: async (signal, checkpoint) => {
-      const event = await loadEvent(signal, checkpoint);
-      const projected = rebuildPersistedSessionHistory(
-        buildMessagesFromSessionEvents(legacyRows([event])) as Message[], [event], sessionId, profile);
-      return projected.messages.flatMap(row => [
-        row.content, row.reasoning, ...Object.values(row.tools || {}).map(tool => JSON.stringify(tool, null, 2)),
-      ]).filter(Boolean).join('\n') || '此事件没有可展示的正文。';
-    } };
+  const unknownSnapshot = !persistedRuntimeFrame(item.Event)
+    && (item.EventType === 'item.completed' || item.EventType === 'item.snapshot_replaced');
+  const read: NonNullable<Message['readHistoryContent']> = async (signal, checkpoint) => {
+    const event = await loadEvent(signal, checkpoint);
+    if (internalGraphSnapshot(event)) return '';
+    const projected = rebuildPersistedSessionHistory(
+      buildMessagesFromSessionEvents(legacyRows([event])) as Message[], [event], sessionId, profile);
+    return projected.messages.flatMap(row => [
+      row.content, row.reasoning, ...Object.values(row.tools || {}).map(tool => JSON.stringify(tool, null, 2)),
+    ]).filter(Boolean).join('\n') || '此事件没有可展示的正文。';
+  };
+  if (unknownSnapshot) {
+    return { ...base, role: 'system', content: '更多历史详情',
+      historyDetails: [{ seq: item.SeqId, read }] };
+  }
+  return { ...base, role: 'system', content: item.EventType, readHistoryContent: read };
+}
+
+// A legacy manifest can omit the entire frame. Keep a lazy entry for each
+// original sequence and group only neighbors, never across a visible row.
+function groupHistoryDetails(messages: Message[]): Message[] {
+  const grouped: Message[] = [];
+  for (const row of messages) {
+    const previous = grouped.at(-1);
+    if (row.historyDetails && previous?.historyDetails && row.invocationId
+      && previous.invocationId === row.invocationId) {
+      previous.historyDetails.push(...row.historyDetails);
+    } else {
+      grouped.push(row.historyDetails ? { ...row, historyDetails: [...row.historyDetails] } : row);
+    }
+  }
+  return grouped;
 }
 
 function projectSemanticItems(
@@ -250,7 +285,7 @@ function projectSemanticItems(
   const legacy = legacyRows([...records, ...inputs].sort((a, b) => Number(a.SeqId) - Number(b.SeqId)));
   const fallback = [...buildMessagesFromSessionEvents(legacy, { preserveDistinctEvents: true }), ...legacyApprovalRows(legacy), ...legacyActivityRows(legacy)] as Message[];
   const result = rebuildPersistedSessionHistory(fallback, records, sessionId, profile, firstSourceSeqId);
-  const deferred = transcriptItems.filter(item => item.ContentRef)
+  const deferred = transcriptItems.filter(item => item.ContentRef && (item.ToolRef || !internalGraphSnapshot(item.Event)))
     .map(item => deferredItemMessage(item, api, sessionId, scope, profile, result.messages));
   for (const item of transcriptItems) {
     const reasoning = item.ReasoningRef;
@@ -275,6 +310,10 @@ function projectSemanticItems(
   const extensions = new Map<string, SessionEventRecord[]>();
   for (const event of legacy) {
     if (!event.EventType || CHAT_EVENT_TYPES.has(event.EventType) || event.Content?.session_event) continue;
+    // A timeline anchor can retain its sequence after its final snapshot cleared
+    // all reasoning. Its envelope has no display content or deferred reference.
+    if ((event.EventType === 'item.started' || event.EventType === 'item.completed')
+      && !Object.keys(event.Content || {}).length) continue;
     const run = event.InvocationId || '';
     const group = extensions.get(run);
     if (group) group.push(event);
@@ -288,7 +327,7 @@ function projectSemanticItems(
         return [event.SeqId, event.EventType, detail].filter(Boolean).join('  ');
       }).join('\n') });
   }
-  return { ...result, messages: deferred.length ? coalesceHistoryToolCalls(orderTranscript([...result.messages, ...deferred])) : result.messages };
+  return { ...result, messages: deferred.length ? groupHistoryDetails(coalesceHistoryToolCalls(orderTranscript([...result.messages, ...deferred]))) : result.messages };
 }
 
 type ProgressChunk = { events: SessionEventRecord[]; count: number; newer?: ProgressChunk };

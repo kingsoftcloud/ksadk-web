@@ -690,6 +690,27 @@ describe('interleaved canonical message history', () => {
         item_kind: 'tool_result', snapshot: { parts: [result] } }),
     ];
   };
+  it.each([true, false])('settles only unconfirmed tools after root backend timeout (partial=%s)', partial => {
+    const render = (reason: string, parent?: string) => {
+      const rows = [
+        ...(partial ? [] : [event(1, { event_type: 'run.started', scope_id: 'root', item_id: undefined })]),
+        ...tool(2, 'done'), ...tool(5, 'pending').slice(0, 2),
+        event(7, { event_type: 'run.interrupted', scope_id: 'recovery', item_id: undefined,
+          parent_scope_id: parent, reason }),
+      ];
+      const { messages } = rebuildPersistedSessionHistory([], rows, sessionId, 'agent-block-v1', rows[0].SeqId);
+      return {
+        tools: messages.flatMap(m => Object.values(m.tools || {})).map(t => t.status),
+        blocks: messages.flatMap(m => m.blocks || []).filter(b => b.type === 'tool').map(b => b.status),
+      };
+    };
+    const active = ['completed', 'running'];
+    expect(render('input_required')).toEqual({ tools: active, blocks: active });
+    expect(render('runtime_backend_timeout', 'root')).toEqual({ tools: active, blocks: active });
+    const ended = ['completed', 'unknown'];
+    expect(render('runtime_backend_timeout')).toEqual({ tools: ended, blocks: ended });
+  });
+
   const append = (seq: number, value: string, op = 'append') =>
     event(seq, { op, update: text(value) });
   const records = (finalText = 'Start. Middle. End.', scopeId = 'node') => [
@@ -708,6 +729,22 @@ describe('interleaved canonical message history', () => {
     { id: 'legacy-answer', role: 'model', content: 'Start. Middle. End.', timestamp: 1_800_000_000_014,
       invocationId: runId, responseId: 'feedback-target', historyOrder: { seq: 16 } },
   ];
+  it.each(['flat-v1', 'agent-block-v1'] as const)('keeps text before its tool on a partial timeline (%s)', profile => {
+    const rows = [
+      event(10, { event_type: 'item.started', initial: { parts: [] } }),
+      ...tool(11, 'one').slice(0, 2),
+      event(13, { event_type: 'item.completed', snapshot: { parts: [text('Checking')] } }),
+      tool(12, 'one')[2],
+      event(15, { event_type: 'item.started', item_id: 'reply', initial: { parts: [] } }),
+      event(16, { event_type: 'item.completed', item_id: 'reply', snapshot: { parts: [text('Done')] } }),
+      event(17, { event_type: 'run.completed', scope_id: 'root', item_id: undefined }),
+    ];
+    const full = [event(9, { event_type: 'run.started', scope_id: 'root', item_id: undefined }), ...rows];
+    for (const page of [rows, [append(10, 'Check'), ...rows.slice(1)], full]) {
+      const { messages } = rebuildPersistedSessionHistory([], page, sessionId, profile);
+      expect(timeline(messages)).toEqual(['Checking', 'one', 'Done']);
+    }
+  });
   it.each([false, true])('attaches a LangGraph tool exception to its original call (child=%s)', child => {
     const location = child ? { scope_id: 'tools', parent_scope_id: 'node' } : { scope_id: 'node' };
     const source = { framework: 'langgraph', native_item_id: 'lookup', metadata: { channel: 'tools', tool_name: 'search' } };

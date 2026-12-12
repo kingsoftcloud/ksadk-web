@@ -39,17 +39,17 @@ async def seed_deferred_tool(service, namespace):
         await connection.execute(f"""
             INSERT INTO {KSADK_PG_EVENTS_TABLE}
                 (namespace,session_id,id,author,event_type,content_json,metadata_json,timestamp,seq_id,invocation_id)
-            SELECT $1,$2,'deferred-'||n,CASE WHEN n=1 THEN 'user' WHEN n=61 THEN 'tool' ELSE 'assistant' END,
-                   CASE n WHEN 1 THEN 'user_message' WHEN 2 THEN 'tool_call' WHEN 61 THEN 'tool_result'
-                        WHEN 62 THEN 'assistant_message' ELSE 'progress' END,
+            SELECT $1,$2,'deferred-'||n,CASE WHEN n=1 THEN 'user' WHEN n=161 THEN 'tool' ELSE 'assistant' END,
+                   CASE n WHEN 1 THEN 'user_message' WHEN 2 THEN 'tool_call' WHEN 161 THEN 'tool_result'
+                        WHEN 162 THEN 'assistant_message' ELSE 'progress' END,
                    jsonb_build_object('parts', jsonb_build_array(jsonb_build_object('text',
-                        CASE n WHEN 1 THEN 'deferred-user-question' WHEN 62 THEN 'deferred-final-answer' ELSE '' END))),
+                        CASE n WHEN 1 THEN 'deferred-user-question' WHEN 162 THEN 'deferred-final-answer' ELSE '' END))),
                    CASE n WHEN 2 THEN jsonb_build_object('tool_name','large_lookup','tool_call_id','large-call',
                                   'tool_args',jsonb_build_object('query','deferred-question'))
-                          WHEN 61 THEN jsonb_build_object('tool_name','large_lookup','tool_call_id','large-call',
+                          WHEN 161 THEN jsonb_build_object('tool_name','large_lookup','tool_call_id','large-call',
                                   'tool_output',repeat('结果',110000)||'DEFERRED_TOOL_END')
                           ELSE '{{}}'::jsonb END,
-                   n,n,'deferred-run' FROM generate_series(1,62) n
+                   n,n,'deferred-run' FROM generate_series(1,162) n
         """, namespace, session)
 
 

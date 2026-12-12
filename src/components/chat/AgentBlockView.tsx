@@ -113,7 +113,7 @@ export function AgentBlockView({ block, actions }: AgentBlockViewProps) {
           <span role="status">{STATUS_LABELS[status] || '状态未知'}</span>
         </span>
       </button>
-      {block.summary && (
+      {!open && block.summary && (
         <p
           data-testid="agent-block-summary"
           className="mt-1 line-clamp-2 text-xs text-slate-500"

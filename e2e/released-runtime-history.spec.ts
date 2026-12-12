@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Locator, type Page, type Response } from '@playwright/test';
 
 // Seed the disposable Runtime database with e2e/fixtures/seed-released-runtime-history.py.
 test.skip(!process.env.KSADK_RELEASED_RUNTIME_FACADE && !process.env.KSADK_HISTORY_FACADES,
@@ -14,6 +14,32 @@ test.beforeEach(async ({ page }, testInfo) => {
     await route.fulfill({ response });
   });
 });
+
+// A single user action can read several wire pages before publishing a visible row
+// and the final cursor together. Keep every response so sequence checks span the batch.
+async function readHistoryBatch(page: Page, slot: string, button: Locator) {
+  const sessionId = 'local-heavy-' + slot;
+  const previous = await page.evaluate(id => {
+    const h = (window as any).localHistoryProbe().history[id];
+    return h?.nextItemCursor ?? h?.nextCursor ?? null;
+  }, sessionId);
+  const responses: Response[] = [];
+  const matches = (r: Response) => r.url().endsWith('/ListSessionMessages')
+    && r.request().postDataJSON()?.SessionId === sessionId && !r.request().postDataJSON()?.ContentSeqId;
+  const collect = (r: Response) => { if (matches(r)) responses.push(r); };
+  page.on('response', collect);
+  try {
+    await Promise.all([page.waitForResponse(matches), button.evaluate(el => (el as HTMLButtonElement).click())]);
+    await page.waitForFunction(({ sessionId, previous }) => {
+      const h = (window as any).localHistoryProbe().history[sessionId];
+      return h && !h.error && !h.isLoadingInitial && !h.isLoadingOlder
+        && (!h.hasMore || (h.nextItemCursor ?? h.nextCursor) !== previous);
+    }, { sessionId, previous });
+    return responses;
+  } finally {
+    page.off('response', collect);
+  }
+}
 
 test('retains chat messages and their negotiated page cursor across an older-page timeout', async ({ page }) => {
   const cursors: unknown[] = [];
@@ -55,14 +81,21 @@ test('retains chat messages and their negotiated page cursor across an older-pag
   const retry = page.getByTestId('history-reload-error').getByRole('button', { name: '重试' });
   await expect(retry).toBeVisible();
   expect(await messages()).toEqual(before);
-  const nextRead = nextPage();
-  await retry.click();
-  const next = await nextRead;
-  await expect.poll(messages).toHaveLength(countMarkers(first) + countMarkers(next));
-  await older.click();
+  const expectedCursors = [null, cursor(first)];
+  let previous = first;
+  let button = retry;
+  while (previous.HasMore) {
+    for (const response of await readHistoryBatch(page, 'B', button)) {
+      expectedCursors.push(cursor(previous));
+      const body = await response.json();
+      expect(body.Code).toBe(0);
+      previous = body.Data;
+    }
+    button = older;
+  }
   await expect.poll(messages).toHaveLength(120);
   expect(await messages()).toEqual(Array.from({ length: 120 }, (_, i) => 'ordinary-marker-' + (i + 1)));
-  expect(cursors).toEqual([null, cursor(first), cursor(first), cursor(next)]);
+  expect(cursors).toEqual(expectedCursors);
 });
 
 test('opens the giant call and exhausts every compatible item page', async ({ page }) => {
@@ -71,32 +104,24 @@ test('opens the giant call and exhausts every compatible item page', async ({ pa
   let cursor: string | null = null;
   let total = 0;
   let boundary = 17329;
-  for (;;) {
-    const response = page.waitForResponse(r => r.url().endsWith('/ListSessionMessages'));
-    await page.getByRole('button', { name: total ? 'Older A' : 'Open A', exact: true })
-      .evaluate(element => (element as HTMLButtonElement).click());
-    const received = await response;
-    const { Code, Data } = await received.json();
-    expect(Code).toBe(0);
-    if (Data.HistoryView !== 'items-v1') {
-      expect(Data.HasMore).toBe(false);
-      expect(Data.Messages).toHaveLength(2);
-      break;
+  do {
+    const button = page.getByRole('button', { name: total ? 'Older A' : 'Open A', exact: true });
+    for (const received of await readHistoryBatch(page, 'A', button)) {
+      const { Code, Data } = await received.json();
+      expect(Code).toBe(0);
+      if (Data.HistoryView !== 'items-v1') {
+        expect(Data.HasMore).toBe(false);
+        expect(Data.Messages).toHaveLength(2);
+        break;
+      }
+      expect(received.request().postDataJSON().ItemCursor ?? null).toBe(cursor);
+      expect(Data.Items.length).toBeGreaterThan(0);
+      for (const item of [...Data.Items].reverse()) expect(item.SeqId).toBe(--boundary);
+      total += Data.Items.length;
+      cursor = Data.NextItemCursor;
     }
-    expect(received.request().postDataJSON().ItemCursor ?? null).toBe(cursor);
-    expect(Data.Items.length).toBeGreaterThan(0);
-    for (const item of [...Data.Items].reverse()) expect(item.SeqId).toBe(--boundary);
-    total += Data.Items.length;
-    cursor = Data.NextItemCursor;
-    await page.waitForFunction(next => {
-      const state = (window as any).localHistoryProbe().history['local-heavy-A'];
-      return state && !state.isLoadingOlder && state.nextItemCursor === next;
-    }, cursor);
-    if (!Data.HasMore) {
-      expect(total).toBe(17328);
-      break;
-    }
-  }
+  } while (cursor);
+  if (total) expect(total).toBe(17328);
   await expect(page.getByText('browser-marker-1', { exact: true })).toBeVisible();
   await expect(page.getByText('browser-marker-17328', { exact: true })).toBeVisible();
   if (total) {
@@ -121,24 +146,19 @@ test('displays a rich giant invocation in sequence order with distinct same-name
     fail = false;
     await route.fulfill({ json: { Code: 504, Message: 'History timeout', Data: null } });
   });
-  const nextResponse = () => page.waitForResponse(r => r.url().endsWith('/ListSessionMessages'));
-  const apply = async (received: Awaited<ReturnType<typeof nextResponse>>) => {
-    const { Code, Data } = await received.json();
-    expect(Code).toBe(0);
-    expect(Data.HistoryView).toBe('items-v1');
-    expect(Data.Items.length).toBeGreaterThan(0);
-    expect(received.request().postDataJSON().ItemCursor ?? null).toBe(cursor);
-    for (const item of [...Data.Items].reverse()) expect(item.SeqId).toBe(--boundary);
-    cursor = Data.NextItemCursor;
-    await page.waitForFunction(next => {
-      const state = (window as any).localHistoryProbe().history['local-heavy-C'];
-      return state && !state.isLoadingOlder && state.nextItemCursor === next;
-    }, cursor);
+  const apply = async (button: Locator) => {
+    for (const received of await readHistoryBatch(page, 'C', button)) {
+      const { Code, Data } = await received.json();
+      expect(Code).toBe(0);
+      expect(Data.HistoryView).toBe('items-v1');
+      expect(Data.Items.length).toBeGreaterThan(0);
+      expect(received.request().postDataJSON().ItemCursor ?? null).toBe(cursor);
+      for (const item of [...Data.Items].reverse()) expect(item.SeqId).toBe(--boundary);
+      cursor = Data.NextItemCursor;
+    }
   };
   const started = Date.now();
-  const first = nextResponse();
-  await page.getByRole('button', { name: 'Open C', exact: true }).click();
-  await apply(await first);
+  await apply(page.getByRole('button', { name: 'Open C', exact: true }));
   await expect(page.getByText('rich-model-final', { exact: true })).toBeVisible();
   const firstPaintMs = Date.now() - started;
   const readModel = () => page.evaluate(() => (window as any).localHistoryProbe().messages.map((m: any) => ({
@@ -146,6 +166,8 @@ test('displays a rich giant invocation in sequence order with distinct same-name
     tools: Object.values(m.tools || {}).map((tool: any) => ({ id: tool.callId, name: tool.name,
       args: tool.args, output: tool.output, status: tool.status })),
   })));
+  // The first user input is hydrated independently of the item page.
+  await expect(page.getByText('rich-user-opening', { exact: true })).toBeVisible();
   const late = await readModel();
   expect(late.flatMap((row: any) => row.tools).map((tool: any) => tool.id)).toEqual(['lookup-B', 'lookup-A']);
   fail = true;
@@ -153,15 +175,11 @@ test('displays a rich giant invocation in sequence order with distinct same-name
   const retry = page.getByTestId('history-reload-error').getByRole('button', { name: '重试' });
   await expect(retry).toBeVisible();
   expect(await readModel()).toEqual(late);
-  let firstOlder = true;
   let checkedPartialCalls = false;
-  while (cursor) {
-    const then = Date.now();
-    const response = nextResponse();
-    const button = firstOlder ? retry : page.getByRole('button', { name: 'Older C', exact: true });
-    await button.evaluate(el => (el as HTMLButtonElement).click());
-    await apply(await response);
-    pages.push(Date.now() - then);
+  let button = retry;
+  // Depending on the negotiated page size, the initial page can already contain
+  // B's arguments and result while A still has only its result.
+  do {
     if (boundary <= 17232 && boundary > 17199) {
       const partial = (await readModel()).flatMap((row: any) => row.tools);
       expect(partial).toHaveLength(2);
@@ -173,8 +191,11 @@ test('displays a rich giant invocation in sequence order with distinct same-name
       });
       checkedPartialCalls = true;
     }
-    firstOlder = false;
-  }
+    const then = Date.now();
+    await apply(button);
+    pages.push(Date.now() - then);
+    button = page.getByRole('button', { name: 'Older C', exact: true });
+  } while (cursor);
   expect(requests[1]).toBe(requests[2]);
   expect(boundary).toBe(1);
   expect(checkedPartialCalls).toBe(true);
@@ -232,43 +253,39 @@ test('expands the exact large tool result on its earlier call without eager cont
   const offsets: number[] = [];
   page.on('request', req => {
     if (req.url().endsWith('/ListSessionMessages') && req.postDataJSON()?.ContentSeqId) {
-      expect(req.postDataJSON().ContentSeqId).toBe(61);
+      expect(req.postDataJSON().ContentSeqId).toBe(161);
       offsets.push(req.postDataJSON().ContentOffset);
     }
   });
   await page.goto('/e2e/fixtures/local-heavy-history.html');
-  const firstRead = page.waitForResponse(r => r.url().endsWith('/ListSessionMessages'));
-  await page.getByRole('button', { name: 'Open D', exact: true }).click();
-  let { Data } = await (await firstRead).json();
-  await expect(page.getByText('deferred-final-answer', { exact: true })).toBeVisible();
+  let cursor: string | null = null;
   let callPage = -1;
   let resultPage = -1;
-  let boundary = 63;
-  for (let index = 0; ; index++) {
-    expect(Data.HistoryView).toBe('items-v1');
-    expect(Data.Items.length).toBeGreaterThan(0);
-    for (const item of [...Data.Items].reverse()) {
-      expect(item.SeqId).toBe(--boundary);
-      if (item.SeqId === 2) callPage = index;
-      if (item.SeqId === 61) {
-        resultPage = index;
-        expect(item).toMatchObject({ ContentRef: { SeqId: 61 },
-          ToolRef: { CallId: 'large-call', Kind: 'result', Status: 'completed' } });
-        expect(item.Event.Metadata?.tool_output).toBeUndefined();
+  let pageIndex = 0;
+  let boundary = 163;
+  do {
+    const button = page.getByRole('button', { name: pageIndex ? 'Older D' : 'Open D', exact: true });
+    for (const received of await readHistoryBatch(page, 'D', button)) {
+      const { Code, Data } = await received.json();
+      expect(Code).toBe(0);
+      expect(Data.HistoryView).toBe('items-v1');
+      expect(received.request().postDataJSON().ItemCursor ?? null).toBe(cursor);
+      expect(Data.Items.length).toBeGreaterThan(0);
+      for (const item of [...Data.Items].reverse()) {
+        expect(item.SeqId).toBe(--boundary);
+        if (item.SeqId === 2) callPage = pageIndex;
+        if (item.SeqId === 161) {
+          resultPage = pageIndex;
+          expect(item).toMatchObject({ ContentRef: { SeqId: 161 },
+            ToolRef: { CallId: 'large-call', Kind: 'result', Status: 'completed' } });
+          expect(item.Event.Metadata?.tool_output).toBeUndefined();
+        }
       }
+      cursor = Data.NextItemCursor;
+      pageIndex++;
     }
-    await page.waitForFunction(next => {
-      const state = (window as any).localHistoryProbe().history['local-heavy-D'];
-      return state && !state.isLoadingOlder && state.nextItemCursor === next;
-    }, Data.NextItemCursor);
-    if (!Data.HasMore) break;
-    const before = Data.NextItemCursor;
-    const older = page.waitForResponse(r => r.url().endsWith('/ListSessionMessages'));
-    await page.getByRole('button', { name: 'Older D', exact: true }).evaluate(el => (el as HTMLButtonElement).click());
-    const received = await older;
-    expect(received.request().postDataJSON().ItemCursor).toBe(before);
-    Data = (await received.json()).Data;
-  }
+    await expect(page.getByText('deferred-final-answer', { exact: true })).toBeVisible();
+  } while (cursor);
   expect(boundary).toBe(1);
   expect(resultPage).toBeGreaterThanOrEqual(0);
   expect(callPage).toBeGreaterThan(resultPage);

@@ -388,7 +388,10 @@ test('remote AgentBlock expands live tool observations without ending its root',
   await expect(block.getByTestId('agent-block-elapsed')).toHaveText('15 秒');
   await page.clock.runFor(30000);
   await expect(block.getByTestId('agent-block-elapsed')).toHaveText('15 秒');
+  await expect(block.getByTestId('agent-block-summary')).toHaveCount(0);
+  await block.getByRole('button',{name:'finance',exact:true}).click();
   await expect(block.getByTestId('agent-block-summary')).toHaveText('second answer');
+  await block.getByRole('button',{name:'finance',exact:true}).click();
   await expect(page.getByTestId('root-status')).toHaveText('running');
   await expect(block.getByTestId('agent-block-detail').getByText('second answer',{exact:true})).toBeVisible();
   await page.getByRole('button',{name:'Sequence 22'}).click();

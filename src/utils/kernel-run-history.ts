@@ -36,7 +36,7 @@ export async function hydrateKernelRunHistory(
   while (isCurrent() && !signal?.aborted && events.length) {
     const oldest = Math.min(...events.map(e => Number(e.SeqId)));
     if (oldest <= startSeq) break;
-    const page = await api.listSessionEvents(sessionId, { ...source, limit: 64, beforeSeqId: oldest, afterSeqId: startSeq - 1 });
+    const page = await api.listSessionEvents(sessionId, { ...source, limit: 200, beforeSeqId: oldest, afterSeqId: startSeq - 1 });
     sameSnapshot(page);
     const older = page.Events as SessionEventRecord[];
     if (!older.length || older.some(e => !Number.isSafeInteger(e.SeqId) || Number(e.SeqId) >= oldest || Number(e.SeqId) < startSeq)) throw new Error('Kernel run history cursor did not advance');

@@ -1,6 +1,11 @@
 # Changelog
 
-## 0.3.25 - 2026-12-11
+## 0.3.25 - 2026-12-12
+
+- Restore long conversations across refreshes and session switches, even when the newest page contains only internal records. Keep restored messages visible while live updates reconnect.
+- Preserve message, tool and remote-agent card order across partial history pages. Hide internal LangGraph snapshots and avoid duplicate attachment cards.
+- Keep download links intact when rendering and copying Markdown, including fenced code blocks.
+- Show when a message with an attachment, plan or goal will use RunAgent in an AG-UI conversation.
 
 - Keep approval recovery on the original assistant turn when AG-UI request IDs differ from durable runtime IDs.
 - Replace the pre-approval transcript atomically during replay, preserving tool calls, cards and other conversation turns.

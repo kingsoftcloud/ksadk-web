@@ -22,6 +22,17 @@ function readSource(relativePath: string): string {
 }
 
 describe('InteractionTray contract', () => {
+  it('shows a prompt once and retains meaningful operation translations', () => {
+    const record = interactionFromAguiInterrupt({ interruptId: 'wait', sessionId: 'session' })!;
+    const render = (title: string) => renderToStaticMarkup(createElement(InteractionTray, {
+      interactions: [{ ...record, title }], activeIndex: 0, onSelectIndex: () => {}, onRespond: () => {},
+    }));
+    expect(render('核对迁移方案').split('核对迁移方案')).toHaveLength(2);
+    expect(render('审批：检查排班').split('检查排班')).toHaveLength(2);
+    expect(render('审批：command_execution')).toContain('命令执行');
+  });
+
+
   it.each([{}, { type: 'boolean' }])('renders input as input for Schema %j, without approval controls', requestSchema => {
     const records = [
       interactionFromSessionEvent({ family: 'interaction', session_id: 'session',

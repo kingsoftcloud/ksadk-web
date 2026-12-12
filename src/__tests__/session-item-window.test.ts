@@ -10,6 +10,16 @@ function event(seq: number, type: string, text: string) {
       SessionId: 's', Content: { parts: [{ text }] } } };
 }
 
+it('retains the cursor of an empty runtime item without displaying a history disclosure', () => {
+  const anchor = event(2, 'item.started', '');
+  const history = prependItemHistory([
+    event(1, 'user_message', 'question'),
+    { ...anchor, Event: { ...anchor.Event, Content: {} } },
+    event(3, 'assistant_message', 'reply'),
+  ], api, 's', scope, 'flat-v1');
+  expect(history.messages.map(row => row.content)).toEqual(['question', 'reply']);
+});
+
 it('loads a timeline reasoning card only on demand and preserves ordered part revisions', async () => {
   const reads: number[] = [];
   const client = { listSessionMessages: async (_: string, options: { contentOffset: number }) => {
@@ -182,4 +192,29 @@ it('opens deferred arguments independently from the result and rejects an unrela
   await expect(tool.deferredArgs!.read(signal)).rejects.toThrow('调用标识');
   id = 'exact';
   expect(JSON.parse(await tool.deferredArgs!.read(signal))).toEqual({ value: '长参数' });
+});
+
+it.each(['values', 'updates'])('keeps visible content across lazy snapshots and skips private %s data', async channel => {
+  const frame = { schema_version: 2, event_type: 'item.completed', item_kind: 'data', run_id: 'run',
+    source: { framework: 'langgraph', metadata: { channel, visibility: 'internal' } } };
+  const reads: number[] = [];
+  const client = { listSessionMessages: async (_: string, options: { contentSeqId: number }) => {
+    reads.push(options.contentSeqId);
+    return { ...scope, HistoryView: 'items-v1', ContentSeqId: options.contentSeqId, NextContentOffset: null,
+      ContentChunk: JSON.stringify([{ runtime_event: frame }, {}]) };
+  } } as unknown as ApiFacade;
+  const ref = (seq: number) => ({ ...event(seq, 'item.completed', ''), ContentRef: { SeqId: seq } });
+  const known = ref(2);
+  const state = prependItemHistory([event(1, 'user_message', 'question'),
+    { ...known, Event: { ...known.Event, Content: { runtime_event: frame } } },
+    ref(3), ref(4), event(5, 'assistant_message', 'first answer'), ref(6),
+    event(7, 'assistant_message', 'second answer')], client, 's', scope, 'flat-v1');
+  expect(state.messages.map(row => [row.historyOrder?.seq, row.content])).toEqual([
+    [1, 'question'], [3, '更多历史详情'], [5, 'first answer'], [6, '更多历史详情'], [7, 'second answer'],
+  ]);
+  expect(reads).toEqual([]);
+  const details = state.messages[1].historyDetails!;
+  expect(details.map(entry => entry.seq)).toEqual([3, 4]);
+  await expect(details[1].read(new AbortController().signal)).resolves.toBe('');
+  expect(reads).toEqual([4]);
 });

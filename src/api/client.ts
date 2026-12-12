@@ -25,13 +25,19 @@ export function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-/** A throttled read was rejected by the gateway. Keep its original scope and cursor. */
-export async function retryThrottledRead<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+class InterruptedResponseBodyError extends TypeError {}
+
+/** Retry only opted-in reads, retaining their scope, cursor and cancellation signal. */
+export async function retryTransientRead<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted();
     try {
       return await read();
     } catch (error) {
+      if (error instanceof InterruptedResponseBodyError && attempt === 0) {
+        await waitForRetry(300, signal);
+        continue;
+      }
       if (!(error instanceof ApiError) || error.code !== 429 || attempt >= 2) throw error;
       const delay = error.retryAfterMs ?? 1000 * 2 ** attempt;
       if (delay > 60_000) throw error;
@@ -77,7 +83,16 @@ export type AgentEngineClientOptions = {
 };
 
 async function parseActionResponse<T>(response: Response): Promise<T> {
-  const raw = await response.text();
+  let raw: string;
+  try {
+    raw = await response.text();
+  } catch (error) {
+    // Headers can arrive before a connection closes mid-body during a runtime rollout.
+    if (response.ok && (error instanceof TypeError || (error instanceof DOMException && error.name === 'NetworkError'))) {
+      throw new InterruptedResponseBodyError('响应正文传输中断', { cause: error });
+    }
+    throw error;
+  }
   let data: Record<string, unknown> = {};
   try {
     data = raw ? JSON.parse(raw) as Record<string, unknown> : {};
@@ -172,8 +187,8 @@ export class AgentEngineClient {
       return parseActionResponse<T>(response);
     };
     try {
-      if (action === 'GetAgentUiBootstrap' || action === 'ListSessions') {
-        return await retryThrottledRead(read, options?.signal);
+      if (action === 'GetAgentUiBootstrap' || action === 'ListSessions' || action === 'ListSessionEvents') {
+        return await retryTransientRead(read, options?.signal);
       }
       return await read();
     } catch (error) {

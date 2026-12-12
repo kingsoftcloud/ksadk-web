@@ -1,4 +1,4 @@
-import { postJsonAction, retryThrottledRead } from './client.js';
+import { postJsonAction, retryTransientRead } from './client.js';
 
 export type BackendMessage = {
   MessageId?: string;
@@ -100,7 +100,7 @@ export async function readSessionMessagePage<T>(
   const attempt = () => readPageOnce(options, read);
   // Content chunks already retry at their validated byte checkpoint.
   if (options?.contentSeqId !== undefined) return attempt();
-  return retryThrottledRead(attempt, options?.signal);
+  return retryTransientRead(attempt, options?.signal);
 }
 
 /** Race one smaller read against a stalled, immutable continuation page. */

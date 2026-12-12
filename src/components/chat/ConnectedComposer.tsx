@@ -1,4 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useCallback, useState } from 'react';
+import { useBootstrapStore } from '../../stores/bootstrap.js';
+import { resolveHostedChatTransport } from '../../utils/capabilities.js';
 import { useUIStore } from '../../stores/ui.js';
 import { useStreamingStore } from '../../stores/streaming.js';
 import { useModelStore } from '../../stores/model.js';
@@ -146,6 +148,14 @@ export function ConnectedComposer({
     ? selectedExecutionMode
     : undefined;
 
+  const capabilities = useBootstrapStore(s => s.capabilities);
+  const reason = attachments.length > 0 ? '本条消息含附件'
+    : executionMode === 'plan' ? '已选择计划模式' : executionMode === 'goal' ? '已设定目标' : '';
+  const showTransportNotice = reason
+    && resolveHostedChatTransport(capabilities, {
+      requireResumableRun: Boolean(capabilities.RunLifecycle?.Enabled && capabilities.RunLifecycle.Resume),
+    }).Protocol === 'ag-ui';
+
   const authorizationPending = Boolean(pendingInteractions?.some(item => item.extensions.mcpAuthorization));
   const handleSubmit = useCallback((draftText: string, draftAttachments: File[]) => {
     if (authorizationPending || (!draftText && draftAttachments.length === 0)) return;
@@ -204,7 +214,14 @@ export function ConnectedComposer({
       ) : null}
       <ChatComposer
       submissionBlocked={authorizationPending}
-      headerSlot={headerSlot}
+      headerSlot={showTransportNotice ? (
+        <>
+          {headerSlot}
+          <p role="status" className="text-xs leading-5 text-text-muted">
+            {reason}，将通过 RunAgent 发送。后续普通消息仍使用 AG-UI。
+          </p>
+        </>
+      ) : headerSlot}
       onCompactContext={currentSessionId ? onCompactContext : undefined}
       attachments={attachments}
       composerContextIndicator={composerContextIndicator}

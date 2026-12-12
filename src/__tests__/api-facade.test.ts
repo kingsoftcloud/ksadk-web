@@ -1,8 +1,31 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { ApiFacadeImpl } from '../core/api/facade.js';
 import type { ApiFacade } from '../core/api/types.js';
 
 describe('ApiFacadeImpl', () => {
+  it('recovers a truncated successful history response with the same session and cursor', async () => {
+    const broken = new Response(new ReadableStream({
+      start(controller) { controller.error(new TypeError('incomplete response body')); },
+    }));
+    const fetch = vi.fn().mockResolvedValueOnce(broken).mockResolvedValueOnce(
+      new Response(JSON.stringify({ Code: 0, Data: { Messages: [{ Id: 'answer' }], HasMore: false } })),
+    );
+    const facade = new ApiFacadeImpl({ fetch });
+    const page = await facade.listSessionMessages('saved', { historyView: 'items-v1', itemCursor: 'cursor',
+      historyEpoch: 'epoch', snapshotSeqId: 27 });
+    expect(page.Messages).toEqual([{ Id: 'answer' }]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls[0][1].body).toBe(fetch.mock.calls[1][1].body);
+  });
+
+  it('stops after one repeated incomplete history response', async () => {
+    const fetch = vi.fn(async () => new Response(new ReadableStream({
+      start(controller) { controller.error(new TypeError('incomplete response body')); },
+    })));
+    await expect(new ApiFacadeImpl({ fetch }).listSessionMessages('saved')).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it('exposes all required methods', () => {
     const facade = new ApiFacadeImpl();
     const methods: (keyof ApiFacade)[] = [

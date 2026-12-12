@@ -7,6 +7,7 @@ import { ApiError } from '../api/errors.js';
 import { MCP_AUTHORIZATION_CAPABILITY as oauth } from '../core/mcp-authorization/contract.js';
 import type { RunEvent } from '../core/run/types.js';
 import { useStreamingStore } from '../stores/streaming.js';
+import { mergeHistoryWithLive, restoreResponsesTranscript } from '../utils/transcript-order.js';
 import { useMessageStore } from '../stores/message.js';
 import { useSessionStore } from '../stores/session.js';
 import { useExecutionPermissionStore } from '../stores/execution-permission.js';
@@ -629,6 +630,30 @@ describe('RunEngineImpl', () => {
     }
   });
 
+  it('reconciles the live question with its inbox row when history returns after a stream snapshot', () => {
+    const store = useMessageStore.getState();
+    useSessionStore.getState().setCurrentSessionId('session-canonical');
+    const input = { id: 'local', role: 'user' as const, content: 'repeat', timestamp: 1,
+      eventType: 'optimistic_user_message', commandId: 'accepted', invocationId: 'wire' };
+    const queued = { ...input, id: 'queued', commandId: 'other', invocationId: undefined };
+    store.setMessages([input, queued]);
+    dispatchRunEventToStores({ type: 'conversation_snapshot', sessionId: 'session-canonical',
+      optimisticMessageId: input.id, replacesInvocationId: 'wire', result: canonicalResult() });
+    const admitted = { ...input, id: 'inbox:accepted', eventType: 'user_message', invocationId: undefined };
+    const live = useMessageStore.getState().messages;
+    const restored = mergeHistoryWithLive([admitted], [input, queued], live);
+    expect(restored.filter(row => row.role === 'user').map(row => row.id)).toEqual([admitted.id, queued.id]);
+    expect(restored.map(row => row.content)).toEqual(['repeat', 'canonical answer', 'repeat']);
+  });
+
+  it('keeps an earlier local question attached to its own run during another run replay', () => {
+    useSessionStore.getState().setCurrentSessionId('session-canonical');
+    useMessageStore.getState().setMessages([{ id: 'prior', role: 'user', content: 'earlier turn',
+      timestamp: 1, invocationId: 'prior-run', eventType: 'optimistic_user_message' }]);
+    dispatchRunEventToStores({ type: 'conversation_snapshot', sessionId: 'session-canonical', result: canonicalResult() });
+    expect(useMessageStore.getState().messages[0]).toMatchObject({ id: 'prior', invocationId: 'prior-run' });
+  });
+
   it('preserves the restored question and queued turn when replay replaces the wire reply', () => {
     useSessionStore.getState().setCurrentSessionId('session-canonical');
     useMessageStore.getState().setMessages([
@@ -1074,6 +1099,69 @@ describe('RunEngineImpl', () => {
     expect(onInvocationCreated).toHaveBeenLastCalledWith(runId);
     expect(onRecovered).toHaveBeenCalledExactlyOnceWith(sessionId, runId);
     expect(onSettled).toHaveBeenCalledExactlyOnceWith(sessionId, 'completed');
+  });
+
+  it('does not replace a durable AG-UI answer with an earlier command replay cursor', () => {
+    const current = { ...canonicalResult(), cursor: 23 };
+    const wire = { runId: current.runId, messageId: 'wire', replay: current };
+    const rows = [{ id: 'answer', role: 'model' as const, content: 'already visible', timestamp: 1, runId: current.runId }];
+    useMessageStore.getState().setMessages(rows);
+    const apply = (cursor: number) => dispatchRunEventToStores({ type: 'conversation_snapshot',
+      sessionId: 'session-canonical', result: { ...canonicalResult(), cursor }, replacesInvocationId: 'wire' },
+    { visible: true, wire });
+    apply(10);
+    expect(wire.replay).toBe(current);
+    expect(useMessageStore.getState().messages).toEqual(rows);
+    apply(24);
+    expect(wire.replay.cursor).toBe(24);
+    expect(useMessageStore.getState().messages.map(row => row.content)).toEqual(['canonical answer']);
+  });
+
+  it('keeps a durable AG-UI stream across navigation and restores offscreen progress without a second reader', async () => {
+    const sessionId = 'session';
+    const api = createApiFacade([]);
+    api.subscribeSessionEvents = vi.fn();
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const push = (event: object) => stream.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(event) + '\n\n'));
+    const frames = readFileSync(new URL('./fixtures/a2a_remote_agent/v1/a2a_stream_tool_terminal.jsonl', import.meta.url), 'utf8')
+      .trim().split('\n').map(line => JSON.parse(line)).filter(row => row.kind === 'runtime_event').map(row => row.payload);
+    const publish = (start: number, end: number) => {
+      for (const frame of frames.slice(start, end)) push({ type: 'CUSTOM', name: 'ksadk.session_event', value: {
+        family: 'runtime', family_version: 2, session_id: sessionId, event_id: frame.event_id,
+        event_type: frame.event_type, run_id: frame.run_id, seq: frame.seq, payload: frame,
+      } });
+    };
+    const fetch = vi.fn(async () => new Response(new ReadableStream({ start(c) { stream = c; } }),
+      { headers: { 'content-type': 'text/event-stream', 'X-AgentEngine-AGUI-Command-Id': 'admitted' } }));
+    vi.stubGlobal('fetch', fetch);
+    useSessionStore.getState().setCurrentSessionId(sessionId);
+    const engine = createRunEngine(api);
+    engine.updateConfig({ agentId: 'agent', apiFormats: ['responses'], agentFramework: 'langgraph',
+      selectedModel: '', thinkingMode: 'auto', kernelCommandEventsEnabled: true, kernelSessionEventsEnabled: true,
+      presentationProfile: 'agent-block-v1',
+      hostedChatTransport: { Protocol: 'ag-ui', Runtime: 'copilotkit', Endpoint: '/agui', Version: '1.0',
+        Capabilities: { A2UI: true, Interrupt: true, Cancel: true, SessionEventReplay: true } } });
+    const onSettled = vi.fn();
+    engine.start({ sessionId, text: 'Check the rollout', attachments: [], onSettled });
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+    const runId = engine.activeInvocationId;
+    push({ type: 'RUN_STARTED', threadId: sessionId, runId });
+    publish(0, 9);
+    await vi.waitFor(() => expect(engine.activeInvocationId).toBe('root-run-1'));
+    useSessionStore.getState().setCurrentSessionId('other');
+    publish(9, 13);
+    await vi.waitFor(() => expect(engine.activeResponsesStream?.replay?.cursor).toBe(13));
+    useSessionStore.getState().setCurrentSessionId(sessionId);
+    const rows = restoreResponsesTranscript([], [], engine.activeResponsesStream);
+    expect(rows.filter(row => row.agentBlock)).toHaveLength(1);
+    expect(JSON.stringify(rows)).toContain('query_metrics');
+    publish(13, frames.length);
+    push({ type: 'RUN_FINISHED', threadId: sessionId, runId, outcome: { type: 'success' } });
+    stream.close();
+    await vi.waitFor(() => expect(onSettled).toHaveBeenCalledExactlyOnceWith(sessionId, 'completed'));
+    expect(engine.activeResponsesStream).toBeUndefined();
+    expect(api.subscribeSessionEvents).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledOnce();
   });
 
   it.each(['before admission', 'after admission', 'no replay capability'] as const)(

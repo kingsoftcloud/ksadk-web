@@ -113,6 +113,7 @@ function ThinkingDisclosure({ detailId, open, onToggle, generating = false, leng
 function ThinkingRow({ block, generating }: { block: ThinkingBlock; generating: boolean }) {
   const [open, setOpen] = useState(false);
   const detailId = `${block.id}-thinking-detail`;
+  if (!generating && !block.content.trim()) return null;
 
   // 默认折叠时不挂载正文，避免状态行变成不断闪动的预览。
   return (
@@ -452,7 +453,7 @@ export function ProcessingBlocksView({
 }: ProcessingBlocksViewProps) {
   const blocks: ProcessingBlock[] = message.blocks ?? [];
   return (
-    <div className={cn('mb-3 min-w-0', className)} data-slot="processing-blocks">
+    <div className={cn('min-w-0', className)} data-slot="processing-blocks">
       {blocks.map((block) => {
         const rendered = renderProcessingBlock?.(block, message);
         if (rendered !== undefined) return <Fragment key={block.id}>{rendered}</Fragment>;

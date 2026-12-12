@@ -682,6 +682,32 @@ test('rebuilds persisted canonical history once instead of rendering every cumul
   await expect(page.getByText('唯一思考过程', { exact: true })).toHaveCount(1);
 });
 
+test('opens the latest visible reply when terminal-only pages fill the initial history window', async ({ page }) => {
+  await installReconnectFixture(page, { completedSession: true });
+  const answer = '最新预算已核对。';
+  const cursors = [];
+  await page.route('**/ListSessionMessages', async route => {
+    const req = route.request().postDataJSON();
+    if (req.SessionId !== SESSION_ID) return route.fallback();
+    const seq = req.ItemCursor === undefined ? 6 : Number(req.ItemCursor);
+    cursors.push(seq);
+    if (req.ItemCursor) {
+      expect(req.HistoryEpoch).toBe('pinned');
+      expect(req.SnapshotSeqId).toBe(6);
+    }
+    const Event = canonicalRuntimeRecord(seq === 1
+      ? { seqId: seq, eventType: 'item.completed', itemId: 'answer', itemKind: 'message', nativeKind: 'agentMessage', text: answer }
+      : { seqId: seq, eventType: 'run.completed', frame: { scope_id: 'root' } });
+    await route.fulfill({ json: envelope({ HistoryView: 'items-v1', HistoryEpoch: 'pinned',
+      SnapshotSeqId: 6, LatestSeqId: seq, CursorSource: 'runtime', Messages: [],
+      Items: [{ ItemId: Event.EventId, SeqId: seq, EventType: Event.EventType, Event }],
+      HasMore: seq > 1, NextItemCursor: seq > 1 ? String(seq - 1) : null }) });
+  });
+  await page.goto('/');
+  await expect(page.getByText(answer, { exact: true })).toHaveCount(1);
+  expect(cursors).toEqual([6, 5, 4, 3, 2, 1]);
+});
+
 test('paging through one assistant item preserves both tool boundaries and results', async ({ page }) => {
   await installReconnectFixture(page, { completedSession: true });
   const input = '请检查备份并确认恢复点。';
@@ -1134,4 +1160,59 @@ test('opens the chat on the same navigation after bootstrap is throttled', async
   expect(attempts).toHaveLength(3);
   expect(attempts[1] - attempts[0]).toBeGreaterThanOrEqual(900);
   expect(attempts[2] - attempts[1]).toBeGreaterThanOrEqual(900);
+});
+
+test('kernel replay keeps the pinned timeline visible until the subscription catches up', async ({ page }) => {
+  await installReconnectFixture(page, { kernelAgui: true });
+  const prefix = '已经核对四周销售数据。';
+  const full = prefix + '预计增长为百分之八。';
+  const record = (seqId, eventType, text, frame = {}) => ({
+    ...canonicalRuntimeRecord({ seqId, eventType, itemId: 'summary', itemKind: 'message',
+      nativeKind: 'agentMessage', text, frame }),
+    InvocationId: INVOCATION_ID,
+  });
+  const events = [
+    record(1, 'run.started', '', { item_id: undefined, item_kind: undefined }),
+    record(2, 'item.started', '', { initial: { parts: [] } }),
+    record(3, 'item.updated', '已经核对'),
+    record(4, 'item.updated', prefix),
+    record(5, 'item.updated', full),
+  ];
+  await page.route('**/GetAgentStatus', route => route.fulfill({ json: envelope({
+    schema_version: 1, agent_instance_id: 'fixture-instance', instance_state: 'ready',
+    session_id: SESSION_ID, active_run_id: INVOCATION_ID, active_run_state: 'running',
+    session_event_seq: 4, inbox_depth: 0,
+    capability: { schema_version: 1, ...Object.fromEntries(['cancel', 'pause', 'resume', 'submit_interaction',
+      'attach', 'steer', 'inject', 'checkpoint', 'durable_restore'].map(key => [key, { supported: true, mode: 'native' }])) },
+  }) }));
+  await page.route('**/ListSessionMessages', route => route.fulfill({ json: envelope({
+    HistoryView: 'timeline-v1', HistoryEpoch: 'runtime-page', CursorSource: 'runtime',
+    CursorCompatibleWithRuntime: true, SnapshotSeqId: 4, LatestSeqId: 4, HasMore: false, Messages: [],
+    Items: events.slice(0, 4).map(Event => ({ ItemId: Event.EventId, SeqId: Event.SeqId,
+      EventType: Event.EventType, InvocationId: INVOCATION_ID, Event })),
+  }) }));
+  await page.addInitScript(() => {
+    const original = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const url = new URL(new Request(input, init).url);
+      if (!url.pathname.endsWith('/SubscribeRunEvents')) return original(input, init);
+      window.resumeFrom = url.searchParams.get('AfterSeqId');
+      return new Response(new ReadableStream({ start(controller) {
+        window.deliver = records => {
+          for (const event of records) {
+            controller.enqueue(new TextEncoder().encode(`event: conversation.event\ndata: ${JSON.stringify(event)}\n\n`));
+          }
+        };
+      } }), { headers: { 'Content-Type': 'text/event-stream' } });
+    };
+  });
+  await page.goto('/');
+  await expect(page.getByText(prefix, { exact: true })).toBeVisible();
+  await expect.poll(() => page.evaluate(() => window.resumeFrom)).toBe('0');
+  await page.evaluate(records => window.deliver(records), events.slice(0, 3));
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect(page.getByText(prefix, { exact: true })).toHaveCount(1);
+  await page.evaluate(records => window.deliver(records), events.slice(3));
+  await expect(page.getByText(full, { exact: true })).toHaveCount(1);
+  await expect(page.getByText(prefix, { exact: true })).toHaveCount(0);
 });

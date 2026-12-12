@@ -1,5 +1,90 @@
 import { expect, test } from '@playwright/test';
 
+test('AG-UI shows an expandable A2A card while the remote agent is running and keeps it after completion', async ({ page }, info) => {
+  await page.goto('/e2e/fixtures/agui-agent-block.html');
+  await page.getByRole('button', { name: 'Run A2A', exact: true }).click();
+  const card = page.getByTestId('agent-block');
+  await expect(card).toHaveCount(1);
+  await expect(card.getByRole('status')).toHaveText('正在处理');
+  await expect(page.getByText('Root final answer', { exact: true })).toHaveCount(0);
+  await card.getByRole('button').first().click();
+  await expect(card.getByTestId('agent-block-summary')).toHaveCount(0);
+  await expect(card.getByRole('button', { name: /query_metrics/ })).toBeVisible();
+  await page.screenshot({ path: info.outputPath('a2a-card-while-running.png'), fullPage: true });
+  await page.getByRole('button', { name: 'Complete remote run', exact: true }).click();
+  await expect(card).toHaveCount(1);
+  await expect(card.getByRole('status')).toHaveText('已完成');
+  await card.getByRole('button').first().click();
+  await expect(card.getByTestId('agent-block-summary')).toBeVisible();
+  await expect(page.getByText('Root final answer', { exact: true })).toHaveCount(1);
+  await expect(page.locator('[data-slot="assistant-header"]')).toHaveCount(1);
+});
+
+for (const width of [1280, 390]) {
+  test(`assistant fragments stay compact during streaming and history replay (${width}px)`, async ({ page }, info) => {
+    await page.setViewportSize({ width, height: 1000 });
+    await page.goto('/e2e/fixtures/chat-fragment-spacing.html');
+    const gaps = () => page.evaluate(() => {
+      const row = document.querySelector('[data-message-id="intro"]')!;
+      const text = row.querySelector('p')!.getBoundingClientRect();
+      const tool = document.querySelector('[data-message-id="discovery"] button')!.getBoundingClientRect();
+      const thinking = document.querySelector('[data-message-id="thinking"] button')!.getBoundingClientRect();
+      const explanation = document.querySelector('[data-message-id="explanation"] p')!.getBoundingClientRect();
+      return { thinkingToText: text.top - thinking.bottom, textToTool: tool.top - text.bottom,
+        toolToText: explanation.top - tool.bottom };
+    });
+    await expect(page.getByText('I will first find the target agent.', { exact: true })).toBeVisible();
+    const streamingGaps = await gaps();
+    for (const gap of Object.values(streamingGaps)) {
+      expect(gap).toBeGreaterThanOrEqual(0);
+      expect(gap).toBeLessThanOrEqual(20);
+    }
+    await page.getByRole('button', { name: 'Replay history' }).click();
+    const historyGaps = await gaps();
+    for (const gap of Object.values(historyGaps)) expect(gap).toBeLessThanOrEqual(20);
+    await expect(page.locator('[data-slot="assistant-header"]')).toHaveCount(1);
+    await expect(page.getByText('The result is', { exact: false })).toHaveCount(1);
+    await info.attach('fragment-gaps', { body: JSON.stringify({ streamingGaps, historyGaps }), contentType: 'application/json' });
+    await page.screenshot({ path: info.outputPath(`compact-history-${width}.png`), fullPage: true });
+  });
+}
+
+test('copy, thinking and tool disclosures stay usable without reserving empty toolbar rows', async ({ page }) => {
+  await page.goto('/e2e/fixtures/chat-fragment-spacing.html');
+  const intro = page.locator('[data-message-id="intro"]');
+  const next = page.locator('[data-message-id="discovery"]');
+  const before = await next.boundingBox();
+  const copy = intro.getByRole('button', { name: '复制' });
+  await copy.focus();
+  await expect(copy).toBeFocused();
+  expect((await next.boundingBox())!.y).toBeCloseTo(before!.y, 0);
+  await page.getByRole('button', { name: /^已思考/ }).click();
+  await expect(page.getByText('Inspect the target before making a call.', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: /^已思考/ }).click();
+  await expect(page.getByText('Inspect the target before making a call.', { exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: '已完成 list_a2a_agents' }).click();
+  await expect(page.getByText('{"target":"research"}', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '已完成 list_a2a_agents' }).click();
+  await page.getByRole('button', { name: 'Replay history' }).click();
+  const answer = page.locator('[data-message-id="answer"]');
+  await answer.hover();
+  await answer.getByRole('button', { name: '有帮助', exact: true }).click();
+  await expect(page.getByRole('status', { name: 'Saved feedback' })).toHaveText('up:');
+});
+
+test('legacy messages and hosts that hide reasoning do not leave large fragment gaps', async ({ page }) => {
+  await page.goto('/e2e/fixtures/chat-fragment-spacing.html');
+  await page.getByRole('button', { name: 'Hide reasoning' }).click();
+  await page.getByRole('button', { name: 'Legacy messages' }).click();
+  const paragraph = page.locator('[data-message-id="intro"] p');
+  const tool = page.locator('[data-message-id="discovery"] summary');
+  await expect(paragraph).toBeVisible();
+  const p = await paragraph.boundingBox();
+  const t = await tool.boundingBox();
+  expect(t!.y - p!.y - p!.height).toBeLessThanOrEqual(20);
+  await expect(page.getByText('The result is', { exact: false })).toHaveCount(1);
+});
+
 /**
  * Interaction/v1 durable-interaction e2e (Web 0.3.2).
  *
