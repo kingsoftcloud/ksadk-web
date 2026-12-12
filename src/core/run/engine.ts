@@ -497,10 +497,9 @@ export class RunEngineImpl implements RunEngine {
           this.emit({ type: 'activity', phase: '等待 AG-UI 输出', status: 'waiting', countEvent: false });
           let commandId: string | undefined;
           const signal = this.abortController?.signal;
-          // A restored transcript uses durable item IDs. After leaving this
-          // session, retire the wire observer before it can append wire-ID
-          // rows to that transcript. Only the HTTP reader is detached; the
-          // admitted command continues and is replayed by the same owner.
+          // Durable AG-UI snapshots already use the history item IDs. Keep
+          // that reader across navigation. Only wire-only turns need to
+          // hand off to command replay to avoid appending a second lane.
           const canHandoff = this.config.kernelCommandEventsEnabled
             && hostedTransport.Capabilities.SessionEventReplay === true;
           const observer = new AbortController();
@@ -508,13 +507,18 @@ export class RunEngineImpl implements RunEngine {
           const unsubscribe = canHandoff && useSessionStore.subscribe((next, previous) => {
             if (previous.currentSessionId === sessionId && next.currentSessionId !== sessionId) {
               leftSession = true;
-              if (commandId) observer.abort();
+              if (commandId && !this.activeResponsesStream?.replay) observer.abort();
             }
           });
           const observerSignal = canHandoff && signal ? AbortSignal.any([signal, observer.signal]) : signal;
           const unsubscribeIdentity = this.subscribe(event => {
-            if (event.type === 'run_identity_bound' && event.sessionId === sessionId
-              && this.operationEpoch === operationEpoch && this.invocationId === event.previousInvocationId) {
+            if (this.operationEpoch !== operationEpoch || event.sessionId !== sessionId) return;
+            if (canHandoff && event.type === 'conversation_snapshot' && event.result.runId === this.invocationId) {
+              this.activeResponsesStream = {
+                runId: event.result.runId, messageId: invocationId, replay: event.result,
+              };
+            }
+            if (event.type === 'run_identity_bound' && this.invocationId === event.previousInvocationId) {
               this.publishInvocation(event.invocationId);
               draft.onInvocationCreated?.(event.invocationId);
             }
