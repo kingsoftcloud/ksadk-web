@@ -17,6 +17,14 @@ describe('AgentEngine action response parsing', () => {
     expect(fetch.mock.calls[1][1].body).toBe(fetch.mock.calls[0][1].body);
   });
 
+  it('does not repeat a mutation when its acknowledged response body is interrupted', async () => {
+    const fetch = vi.fn(async () => new Response(new ReadableStream({
+      start(controller) { controller.error(new TypeError('incomplete response body')); },
+    })));
+    await expect(new AgentEngineClient({ fetch }).postJsonAction('SubmitInteraction', {})).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('does not repeat a throttled session mutation', async () => {
     const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 429, headers: { 'retry-after': '0' } }));
     const client = new AgentEngineClient({ fetch });
