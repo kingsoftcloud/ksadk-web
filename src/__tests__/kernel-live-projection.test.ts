@@ -43,21 +43,38 @@ function bytes(text: string) {
   } });
 }
 
-async function play(frames: Frame[], profile: 'agent-block-v1' | 'flat-v1' = 'flat-v1') {
+function encodeFrames(frames: Frame[]) {
+  return frames.map(row => 'data: ' + JSON.stringify(row) + '\n\n').join('');
+}
+
+async function play(
+  frames: Frame[],
+  profile: 'agent-block-v1' | 'flat-v1' = 'flat-v1',
+  stream?: ReadableStream<Uint8Array>,
+) {
   const receipt = { ReceiptStatus: 'accepted', CommandId: 'admitted', PresentationProfile: profile };
   const api = {
     runAgent: async () => bytes(JSON.stringify({ Data: receipt })),
-    subscribeSessionEvents: async () => bytes(frames.map(row => 'data: ' + JSON.stringify(row) + '\n\n').join('')),
+    subscribeSessionEvents: async () => stream ?? bytes(encodeFrames(frames)),
   } as unknown as ApiFacade;
   const engine = new RunEngineImpl(api);
   const settled = vi.fn();
   const snapshots: Snapshot[] = [];
   const events: string[] = [];
+  const activity: number[] = [];
+  const observedText = new Map<string, string[]>();
   useSessionStore.getState().setCurrentSessionId('s');
   engine.subscribe(event => {
     dispatchRunEventToStores(event);
     if (event.type === 'conversation_snapshot') snapshots.push(event.result);
-    if (event.type === 'stream_event') events.push(String(event.event.EventId));
+    if (event.type === 'stream_event') {
+      const id = String(event.event.EventId);
+      events.push(id);
+      activity.push(useStreamingStore.getState().getSessionActivity('s')?.eventCount ?? 0);
+      if (event.event.EventType === 'interaction.requested') {
+        observedText.set(id, useMessageStore.getState().messages.map(row => row.content));
+      }
+    }
   });
   engine.updateConfig({
     agentId: 'agent', apiFormats: ['responses'], agentFramework: 'langgraph',
@@ -68,7 +85,7 @@ async function play(frames: Frame[], profile: 'agent-block-v1' | 'flat-v1' = 'fl
   await vi.waitFor(() => expect(settled).toHaveBeenCalled());
   expect(settled).toHaveBeenCalledExactlyOnceWith('s', 'completed');
   expect(useStreamingStore.getState().lastSeqId).toBe(frames.at(-1)?.seq);
-  return { snapshots, events, messages: useMessageStore.getState().messages };
+  return { snapshots, events, activity, observedText, messages: useMessageStore.getState().messages };
 }
 
 afterEach(() => {
@@ -112,6 +129,71 @@ describe('public root lifecycle in a kernel stream', () => {
     expect(sessionEventRunStatus({ EventType: 'control.run_transition', Content: { session_event: {
       family: 'control', event_type: 'control.run_transition', payload: { state: 'failed' },
     } } })).toBe('failed');
+  });
+});
+
+describe.each(['flat-v1', 'agent-block-v1'] as const)('live text delivery in %s', profile => {
+  it('counts the same events across network splits and shows preceding text at an approval', async () => {
+    const [start, delta, end] = message('step');
+    const frames = packet([
+      start, delta, delta, delta, end,
+      { family: 'interaction', event_type: 'interaction.requested', interaction_id: 'approval', kind: 'approval' },
+      { family: 'interaction', event_type: 'interaction.resolved', interaction_id: 'approval', outcome: 'rejected' },
+      ...message('final', { item_id: 'finish' }),
+    ]);
+    const grouped = await play(frames, profile);
+    expect(grouped.observedText.get('e-6')).toEqual(['step']);
+    useMessageStore.getState().setMessages([]);
+    useStreamingStore.getState().clearSessionActivity('s');
+    const split = await play(frames, profile, new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const frame of frames) controller.enqueue(new TextEncoder().encode(encodeFrames([frame])));
+        controller.close();
+      },
+    }));
+    expect(grouped.events).toEqual(split.events);
+    expect(grouped.observedText).toEqual(split.observedText);
+    expect(grouped.activity).toEqual(split.activity);
+    expect(grouped.activity).toEqual(frames.map(row => row.seq));
+  });
+
+  it('delivers the first token and flushes a burst before the next network read', async () => {
+    const [started, delta] = message('a');
+    const prefix = 'a'.repeat(80);
+    const frames = packet([started, ...Array(80).fill(delta), message(prefix + 'b')[2]]);
+    const betweenReads: string[] = [];
+    let reads = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (reads++ === 0) {
+          controller.enqueue(new TextEncoder().encode(encodeFrames(frames.slice(0, -2))));
+          return;
+        }
+        betweenReads.push(...useMessageStore.getState().messages.map(row => row.content));
+        controller.enqueue(new TextEncoder().encode(encodeFrames(frames.slice(-2))));
+        controller.close();
+      },
+    }, { highWaterMark: 0 });
+    const { snapshots, messages, events } = await play(frames, profile, stream);
+    expect(betweenReads).toEqual([prefix]);
+    expect(messages.map(row => row.content)).toEqual([prefix + 'b']);
+    expect(events).toEqual(frames.map(row => row.event_id));
+    const first = snapshots.find(result => result.state.items.some(item => item.payload.text));
+    expect(first?.cursor).toBe(3);
+    expect(first?.state.items.find(item => item.kind === 'assistant_text')?.payload.text).toBe('a');
+    expect(snapshots.length).toBeLessThanOrEqual(6);
+  });
+
+  it('retains each message identity and publishes pending text before non-text facts', async () => {
+    const rows = Array.from({ length: 40 }, (_, i) => message('row ' + i, { item_id: 'reply-' + i }));
+    const before = rows.slice(0, 20).flat();
+    const frames = packet([...before, { event_type: 'run.progress', message: 'working' }, ...rows.slice(20).flat()]);
+    const { snapshots, messages, events } = await play(frames, profile);
+    const boundary = snapshots.find(result => result.cursor === 1 + before.length);
+    expect(boundary?.state.items.filter(item => item.kind === 'assistant_text')).toHaveLength(20);
+    expect(messages.map(row => row.content)).toEqual(rows.map((_, i) => 'row ' + i));
+    expect(events).toEqual(frames.map(row => row.event_id));
+    expect(snapshots.length).toBeLessThanOrEqual(7);
   });
 });
 

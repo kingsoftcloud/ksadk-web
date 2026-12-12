@@ -1633,6 +1633,23 @@ export class RunEngineImpl implements RunEngine {
     const signal = this.abortController?.signal;
     if (!signal) return { outcomeUnknown: true };
 
+    // A read can contain hundreds of text events. Apply and forward every
+    // event, but copy the accumulated transcript only at visible boundaries.
+    let pendingCursor: number | undefined;
+    let sentFirstText = false;
+    const flushTranscript = (countEvent = false) => {
+      if (pendingCursor === undefined) return;
+      const cursor = pendingCursor;
+      pendingCursor = undefined;
+      const state = canonical.snapshot();
+      this.emit({
+        type: 'conversation_snapshot', sessionId, countEvent,
+        result: { state, presentation: projectConversationItems(state, { profile }), runId: kernelRunId, cursor },
+        replacesInvocationId: replacingAgui?.invocationId,
+        optimisticMessageId: replacingAgui?.optimisticMessageId,
+      });
+    };
+
     while (terminalStatus === undefined && consecutiveErrors < maxConsecutiveErrors) {
       let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
       let detach: (() => void) | undefined;
@@ -1670,6 +1687,10 @@ export class RunEngineImpl implements RunEngine {
                 this.emit({ type: 'activity', phase: '正在处理', status: 'running', countEvent: false });
               }
               if (!frame || typeof frame !== 'object') continue;
+              const transcriptOwned = frame.schema_version === 2 && frame.family === 'runtime';
+              const message = transcriptOwned && frame.item_kind === 'message'
+                && String(frame.event_type).startsWith('item.');
+              if (!message) flushTranscript();
               const seq = Number(frame.seq);
               if (Number.isFinite(seq) && seq > 0) {
                 if (seq <= this.lastSeqId) continue;
@@ -1703,21 +1724,19 @@ export class RunEngineImpl implements RunEngine {
                   waitingForInput = false;
                 }
               }
-              const transcriptOwned = frame.schema_version === 2 && frame.family === 'runtime';
-              if (transcriptOwned) {
-                const item = canonical.apply(frame);
-                if (item) {
-                  const state = canonical.snapshot();
-                  this.emit({
-                    type: 'conversation_snapshot', sessionId,
-                    result: { state, presentation: projectConversationItems(state, { profile }),
-                      runId: kernelRunId, cursor: this.lastSeqId },
-                    replacesInvocationId: replacingAgui?.invocationId,
-                    optimisticMessageId: replacingAgui?.optimisticMessageId,
-                  });
+              const item = transcriptOwned ? canonical.apply(frame) : null;
+              const record = translator.translate(frame);
+              if (item) {
+                pendingCursor = this.lastSeqId;
+                // stream_event owns the activity count when there is a
+                // translated record. Network chunking must not change it.
+                if (!record || !message || item.kind !== 'assistant_text') {
+                  flushTranscript(!record);
+                } else if (!sentFirstText && item.visibility === 'public' && item.payload.text) {
+                  sentFirstText = true;
+                  flushTranscript();
                 }
               }
-              const record = translator.translate(frame);
               if (!record) continue;
               // Preserve every record for lifecycle, approval and cursor consumers.
               // Rebuilding v2 text through the legacy path can resurrect a draft
@@ -1736,6 +1755,7 @@ export class RunEngineImpl implements RunEngine {
               }
             }
           }
+          flushTranscript();
         }
         if (terminalStatus === undefined) {
           if (waitingForInput || (replacingAgui && pendingInteractions.size)) return { awaitingInput: true };
@@ -1744,6 +1764,7 @@ export class RunEngineImpl implements RunEngine {
           await waitForRunReconnect(3000, signal);
         }
       } catch (error) {
+        flushTranscript();
         if (error instanceof CancelledError || signal.aborted
           || (error instanceof DOMException && error.name === 'AbortError')) {
           return { terminalStatus: 'cancelled' };

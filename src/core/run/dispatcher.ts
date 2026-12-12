@@ -761,7 +761,7 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
         event.optimisticMessageId,
         event.replacesInvocationId,
       ));
-      bumpEventCount(event.sessionId);
+      if (event.countEvent !== false) bumpEventCount(event.sessionId);
       break;
     }
 
