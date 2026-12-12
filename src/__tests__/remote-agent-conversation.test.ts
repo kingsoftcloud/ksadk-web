@@ -365,6 +365,48 @@ it('pure delegation flat answer follows explicit output refs only', () => {
     p.timeline.filter((e) => e.item.kind === 'assistant_text'),
   ).toHaveLength(1);
 });
+it('resolves each delegated answer in its own run and keeps the transcript in order', () => {
+  const selectChild = [
+    ...events.slice(0, 19),
+    { ...events[21], output_refs: [{ scope_id: 'child-scope-1', item_id: 'child-message-2' }] },
+  ];
+  const delegated = replay(selectChild).snapshot();
+  const other = replay(events.map(frame => JSON.parse(
+    JSON.stringify(frame).replaceAll('root-run-1', 'another-run'),
+  ))).snapshot();
+  for (const [first, second, expected] of [
+    [delegated, other, ['second answer', 'Root final answer']],
+    [other, delegated, ['Root final answer', 'second answer']],
+  ] as const) {
+    const result = projectConversationItems({
+      items: [...first.items, ...second.items], appliedSources: [],
+    }, { profile: 'flat-v1' });
+    expect(result.textItems.filter(row => row.kind === 'assistant_text').map(row => row.text)).toEqual(expected);
+    expect(result.output).toBe(expected.join(''));
+    expect(result.terminalRunIds).toHaveLength(2);
+    expect(result.terminalStatus).toBe('completed');
+  }
+});
+
+it('does not let an earlier remote terminal hide a later live root or finish another agent', () => {
+  const completed = replay().snapshot();
+  const active = replay(events.slice(0, 21).map(frame => JSON.parse(
+    JSON.stringify(frame).replaceAll('root-run-1', 'still-running'),
+  ))).snapshot();
+  const text = completed.items.find(item => item.kind === 'assistant_text' && !item.parentItemId)!;
+  const local = {
+    ...text, itemId: 'local', runId: 'native', nativeRef: { framework: 'langgraph', scopeId: 'model' },
+    payload: { text: 'live local reply' },
+  };
+  const result = projectConversationItems({
+    items: [...completed.items, ...active.items, local], appliedSources: [],
+  }, { profile: 'flat-v1' });
+  expect(result.textItems.filter(row => row.kind === 'assistant_text').map(row => row.text))
+    .toEqual(['Root final answer', 'live local reply']);
+  expect(result.terminalRunIds).toEqual(['root-run-1']);
+  expect(result.terminalStatus).toBeUndefined();
+});
+
 it('same text in different native message items remains distinct', () => {
   const frames = events.map((e) =>
     JSON.parse(

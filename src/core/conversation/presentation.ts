@@ -271,6 +271,57 @@ function projectTimeline(items: ConversationItem[]): ConversationTimelineEntry[]
   });
 }
 
+function flattenAgentRuns(items: ConversationItem[]): ConversationItem[] {
+  // Native scope IDs and output refs are local to a run. Keep the original
+  // order even when a live turn is interleaved with a replayed delegation.
+  const runs = new Map<string, ConversationItem[]>();
+  for (const item of items) {
+    if (item.kind === 'agent') runs.set(item.runId, []);
+  }
+  if (!runs.size) return items;
+  for (const item of items) runs.get(item.runId)?.push(item);
+  const omitted = new Set<ConversationItem>();
+  const delegated = new Map<ConversationItem, ConversationItem>();
+  for (const run of runs.values()) {
+    const agents = run.filter(item => item.kind === 'agent');
+    const triggers = new Set(agents.flatMap(agent => triggerFamily(agent, run)));
+    const owners = new Set(agents.map(agent => agent.itemId));
+    const scopes = new Set(agents.map(agent => agent.payload.scope_id).filter(Boolean));
+    const terminal = run.find(item => conversationTerminalStatus(item));
+    const refs = terminal?.payload.outputRefs ?? terminal?.payload.output_refs;
+    const matches = (item: ConversationItem, ref: Record<string, unknown>) => (
+      typeof ref?.scope_id === 'string' && typeof ref.item_id === 'string'
+      && item.nativeRef.scopeId === ref.scope_id && item.nativeRef.runtimeItemId === ref.item_id
+    );
+    let hasReply = false;
+    for (const item of run) {
+      // Even flat clients must keep public warnings about unknown outcomes.
+      if (item.kind === 'error') continue;
+      if (item.kind === 'agent' || triggers.has(item)
+        || (item.parentItemId && owners.has(item.parentItemId))
+        || scopes.has(item.nativeRef.scopeId || item.nativeRef.scope_id)) {
+        omitted.add(item);
+      } else if (item.kind === 'assistant_text') {
+        if (!terminal || (Array.isArray(refs) && refs.length && !refs.some(ref => matches(item, ref)))) {
+          omitted.add(item);
+        } else if (item.payload.text) hasReply = true;
+      }
+    }
+    if (!terminal || hasReply || !Array.isArray(refs)) continue;
+    const sources = refs.flatMap(ref => run.filter(item => item.kind === 'assistant_text'
+      && item.visibility === 'public' && item.lifecycle === 'completed' && matches(item, ref)));
+    if (sources.length) delegated.set(terminal, {
+      ...sources[0], itemId: `${terminal.runId}:delegated-final`, parentItemId: null, nativeRef: {},
+      payload: { text: sources.map(item => item.payload.text).join('') },
+    });
+  }
+  return items.flatMap(item => {
+    const answer = delegated.get(item);
+    if (answer) return [answer, item];
+    return omitted.has(item) ? [] : [item];
+  });
+}
+
 function selectLangGraphReplies(items: ConversationItem[]): ConversationItem[] {
   const selections = new Map<string, ReadonlySet<string> | undefined>();
   for (const item of items) {
@@ -313,34 +364,7 @@ export function projectConversationItems(
     || (options.includeInternal === true && item.visibility === 'internal')
   ));
   visible = selectLangGraphReplies(visible);
-  if (options.profile === 'flat-v1' && visible.some(item => item.kind === 'agent')) {
-    const agents = visible.filter(item => item.kind === 'agent');
-    const triggers = new Set(agents.flatMap(agent => triggerFamily(agent, visible).map(item => item.itemId)));
-    const isRemoteChild = (item: ConversationItem) => agents.some(agent => agent.runId === item.runId && (
-      item.parentItemId === agent.itemId
-      || (typeof agent.payload.scope_id === 'string' && agent.payload.scope_id.length > 0
-        && agent.payload.scope_id === (item.nativeRef.scopeId || item.nativeRef.scope_id))
-    ));
-    const rootTerminal = visible.find(item => conversationTerminalStatus(item));
-    // A flat client cannot render the child AgentBlock hierarchy, but a public
-    // child failure is still an actionable safety fact. Keep it in the flat
-    // timeline instead of silently dropping an unknown-outcome warning.
-    let root = visible.filter(item => item.kind !== 'agent' && (
-      item.kind === 'error'
-      || (!isRemoteChild(item)
-        && !triggers.has(item.itemId))
-    ));
-    const refs = rootTerminal?.payload.outputRefs || rootTerminal?.payload.output_refs;
-    if (Array.isArray(refs) && refs.length) root = root.filter(item => item.kind !== 'assistant_text' || refs.some(ref => item.nativeRef.scopeId === ref.scope_id && item.nativeRef.runtimeItemId === ref.item_id));
-    const rootText = root.filter(item => item.kind === 'assistant_text');
-    if (rootTerminal && !rootText.some(item => item.payload.text)) {
-      if (Array.isArray(refs)) {
-        const referenced = refs.flatMap(ref => visible.filter(item => item.runId === rootTerminal.runId && item.nativeRef.scopeId === ref.scope_id && item.nativeRef.runtimeItemId === ref.item_id && item.kind === 'assistant_text'));
-        if (referenced.length) root.push({...referenced[0], itemId:`${rootTerminal.runId}:delegated-final`, parentItemId:null, nativeRef:{}, payload:{text:referenced.map(item => item.payload.text).join('')}, lifecycle:'completed'});
-      }
-    }
-    visible = root.filter(item => item.kind !== 'assistant_text' || Boolean(rootTerminal));
-  }
+  if (options.profile === 'flat-v1') visible = flattenAgentRuns(visible);
   // A retry may append another receipt with a new event id. A second
   // root status for the same run must not replace its first terminal fact.
   const settled = new Set<string>();
