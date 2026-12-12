@@ -1159,6 +1159,11 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
             if (!isStillCurrentSession()) {
               return;
             }
+            // The approval can be accepted while the initial status read is in
+            // flight. A newly attached observer owns subsequent progress. A
+            // stale waiting snapshot must not reload history and abort it.
+            const observer = runSubscriptionAbortRef.current;
+            if (observer && !observer.signal.aborted) return;
             const status = String(session.ActiveRunStatus || '').toLowerCase();
             const isActive = !!session.ActiveInvocationId && (
               ACTIVE_RUN_STATUSES.has(status)

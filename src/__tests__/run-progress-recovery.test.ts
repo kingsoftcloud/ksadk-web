@@ -8,6 +8,7 @@ import { useSessionStore } from '../stores/session.js';
 import { useMessageStore } from '../stores/message.js';
 import { useStreamingStore } from '../stores/streaming.js';
 import type { ApiFacade } from '../core/api/types.js';
+import type { Interaction } from '../core/interaction/types.js';
 import type { UiCapabilities } from '../types/capabilities.js';
 
 const caps = { KernelSessionEventsByCommand: true,
@@ -286,6 +287,28 @@ describe.each([['AG-UI', aguiCaps], ['Responses', responsesCaps]] as const)('Ker
     expect(useMessageStore.getState().messages.map(message => message.id)).toEqual(['user', 'assistant']);
     expect(api.subscribeRunEvents).not.toHaveBeenCalled();
     expect(api.runAgent).not.toHaveBeenCalled();
+  });
+
+  it('keeps the accepted interaction subscription when an earlier status read returns waiting', async () => {
+    let resolveStatus!: (value: unknown) => void;
+    const getAgentStatus = vi.fn(() => new Promise(resolve => { resolveStatus = resolve; }));
+    const listSessionMessages = vi.fn().mockResolvedValue({
+      Messages: [], LatestSeqId: 13, SnapshotSeqId: 13, CursorSource: 'runtime', HasMore: false,
+    });
+    const subscribeRunEvents = vi.fn(() => new Promise<ReadableStream<Uint8Array>>(() => {}));
+    const { actions } = lifecycle({ listSessionMessages, getAgentStatus, subscribeRunEvents }, transportCaps);
+    const loading = actions.loadSession('a');
+    await vi.waitFor(() => expect(getAgentStatus).toHaveBeenCalledOnce());
+    actions.followAcceptedInteraction({ sessionId: 'a', runId: 'resumed' } as Interaction);
+    const observer = actions.runSubscriptionAbortRef.current;
+    expect(observer).toBeTruthy();
+    getAgentStatus.mockResolvedValue(kernelStatus({ active_run_state: 'running', active_run_id: 'resumed' }));
+    resolveStatus(kernelStatus({ active_run_state: 'waiting', active_run_id: 'resumed', inbox_depth: 1, session_event_seq: 14 }));
+    await loading;
+    expect(observer?.signal.aborted).toBe(false);
+    expect(listSessionMessages).toHaveBeenCalledOnce();
+    expect(subscribeRunEvents).toHaveBeenCalledOnce();
+    observer?.abort();
   });
 
   it('does not open a second stream when the original browser run still owns the session', async () => {
