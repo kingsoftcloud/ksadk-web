@@ -116,7 +116,7 @@ function approvalSummary(interaction: Interaction): {
     command_execution: '命令执行',
     file_change: '文件修改',
     mcp_tool_call: 'MCP 工具调用',
-  } as Record<string, string>)[rawOperation] || rawOperation;
+  } as Record<string, string>)[rawOperation] || "";
   return {
     operation,
     command: shortText(source.command ?? source.cmd),
