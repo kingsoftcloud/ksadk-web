@@ -528,6 +528,10 @@ export function rebuildPersistedSessionHistory(
   );
   const startsAtSessionBeginning = Number(firstSourceSeqId ?? orderedRecords[0]?.SeqId ?? 0) <= 1;
   const historyFrames = toolHistoryFrames(orderedRecords);
+  // A partial page may contain the message start but not the root run start.
+  // The compatibility translator emits its text after the tool has completed.
+  // Match full replay order without changing the event sequence used by cursors.
+  const messageStarts = new Map<string, number>();
   for (const [index, persisted] of orderedRecords.entries()) {
     const frame = historyFrames[index];
     if (!frame) continue;
@@ -544,6 +548,11 @@ export function rebuildPersistedSessionHistory(
       if (startsAtSessionBeginning || containsRunStart || containsUserItem) {
         fullyObservedRunIds.add(runId);
       }
+    }
+    if (frame.item_kind === 'message' && frame.item_id
+      && (frame.event_type === 'item.started' || frame.event_type === 'item.updated')) {
+      const key = JSON.stringify([runId, frame.scope_id || runId, frame.item_id]);
+      if (!messageStarts.has(key)) messageStarts.set(key, Number(persisted.SeqId || frame.seq));
     }
     const translated = translator.translate(frame);
     if (!translated) continue;
@@ -694,7 +703,13 @@ export function rebuildPersistedSessionHistory(
       || !completeCanonicalRunIds.has(message.invocationId)
     )
   )).map((message) => partialFallbackMessageById.get(message.id) || message);
-  let messages = orderTranscript([...retainedFallback, ...canonicalMessages, ...partialCanonicalMessages]);
+  const orderedPartial = partialCanonicalMessages.map(message => {
+    if (!message.itemId || message.role !== 'model' || !message.content) return message;
+    const seq = messageStarts.get(JSON.stringify([message.runId, message.scopeId, message.itemId]));
+    return seq && Number.isSafeInteger(seq)
+      ? { ...message, historyOrder: { ...message.historyOrder, seq } } : message;
+  });
+  let messages = orderTranscript([...retainedFallback, ...canonicalMessages, ...orderedPartial]);
 
   for (const [runId, projectedRemote] of replayedRuns) {
     if (!projectedRemote.length) continue;
