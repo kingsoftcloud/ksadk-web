@@ -113,6 +113,53 @@ describe.each(['flat-v1', 'agent-block-v1'] as const)('LangGraph final answers i
     expect(history(frames, profile)).toEqual(['recovered']);
   });
 
+  it.each([root, child])('selects $scope_id message parts in output reference order', scope => {
+    const [start, , done] = answer(scope, 'unused');
+    const parts = [
+      { part_id: 'first', content_type: 'text', text: 'A🌙' },
+      { part_id: 'second', content_type: 'text', text: 'B' },
+      { part_id: 'third', content_type: 'text', text: 'discard' },
+    ];
+    const frames = run([
+      start,
+      ...parts.map(update => ({ ...start, event_type: 'item.updated', op: 'append', update })),
+      { ...done, snapshot: { parts } },
+    ], [{ ...scope, part_id: 'second' }, { ...scope, part_id: 'first' }]);
+    const before = JSON.stringify(frames);
+    expect.soft(project(frames, profile)).toEqual({ output: 'BA🌙', texts: ['BA🌙'] });
+    expect.soft(history(frames, profile)).toEqual(['BA🌙']);
+    expect.soft(history(frames.slice(-2), profile)).toEqual(['BA🌙']);
+    expect(JSON.stringify(frames)).toBe(before);
+  });
+
+  it('does not fall back to the entire message when the selected part is missing', () => {
+    const frames = run(answer(root, 'unselected'), [{ ...root, part_id: 'absent' }]);
+    expect.soft(project(frames, profile)).toEqual({ output: '', texts: [] });
+    expect.soft(history(frames, profile)).toEqual([]);
+    expect(history(frames.slice(-2), profile)).toEqual([]);
+  });
+
+  it.each([
+    { name: 'real interruption', stop: { event_type: 'run.interrupted', reason: 'manual' }, expected: ['kept'] },
+    { name: 'cancellation', stop: { event_type: 'run.canceled' }, expected: ['kept'] },
+    { name: 'approval wait', stop: { event_type: 'run.interrupted', reason: 'input_required' }, expected: [] },
+    { name: 'interaction wait', stop: { event_type: 'run.interrupted', interaction_id: 'i' }, expected: [] },
+  ])('applies part selection only after a real success following $name', ({ stop, expected }) => {
+    const frames = run([...answer(root, 'kept'), stop], [{ ...root, part_id: 'absent' }]);
+    expect.soft(project(frames, profile).texts).toEqual(expected);
+    expect(history(frames, profile)).toEqual(expected);
+  });
+
+  it('ignores a hidden terminal selection before the public terminal', () => {
+    const frames = run([...answer(root, 'kept'), {
+      source: { ...source, metadata: { conversation_visibility: 'internal' } },
+      event_type: 'run.completed', output_refs: [{ ...root, part_id: 'absent' }],
+    }], [root]);
+    expect.soft(project(frames, profile).texts).toEqual(['kept']);
+    expect.soft(history(frames, profile)).toEqual(['kept']);
+    expect(history(frames.slice(-3), profile)).toEqual(['kept']);
+  });
+
   it('retains distinct public root items and compatible older runs without output refs', () => {
     const first = { ...root, item_id: 'first' };
     const frames = run([...answer(first, 'a'), ...answer(root, 'b')], [first, root]);

@@ -1,5 +1,6 @@
 import { safeRuntimeToolOutput, safeToolValue } from './safe-tool-value.js';
 import { validateAgentItem } from './agent.js';
+import { type LangGraphOutputRefs, langGraphTerminalRefs, selectedPartIds, selectedParts } from './langgraph-output.js';
 import { planSteps, runtimePlanKind } from './plan.js';
 import { isInputInterrupt } from '../../utils/run-state.js';
 import {
@@ -43,6 +44,7 @@ export class RuntimeConversationIngress {
   private readonly parents = new Map<string, string>();
   private readonly descriptorItemIds = new Map<string, string>();
   private readonly descriptors = new Map<string, Record<string, unknown>>();
+  private outputRefs?: LangGraphOutputRefs | null;
   private rootScope = '';
   private runId = '';
   private readonly sessionId: string;
@@ -64,12 +66,29 @@ export class RuntimeConversationIngress {
   }
   snapshot(): ConversationItemReducerState {
     const root = this.conversation.snapshot();
-    if (this.profile !== 'flat-v1') return root;
-    const children = this.flatChildren.snapshot();
-    return {
-      items: [...root.items, ...children.items],
-      appliedSources: [...root.appliedSources, ...children.appliedSources],
-    };
+    if (this.profile === 'flat-v1') {
+      const children = this.flatChildren.snapshot();
+      root.items = root.items.concat(children.items);
+      root.appliedSources = root.appliedSources.concat(children.appliedSources);
+    }
+    // The runtime retains the part boundaries that the flat text payload
+    // cannot express. Reconcile only the copied snapshot, never the event log.
+    if (this.outputRefs?.size) {
+      for (const item of root.items) {
+        if (item.runId !== this.runId || item.kind !== 'assistant_text' || item.parentItemId) continue;
+        const { scopeId, runtimeItemId } = item.nativeRef;
+        if (typeof scopeId !== 'string' || typeof runtimeItemId !== 'string') continue;
+        const ids = selectedPartIds(this.outputRefs, scopeId, runtimeItemId);
+        if (!ids) continue;
+        const runtime = this.runtime.getItem(scopeId, runtimeItemId);
+        const parts = new Map<string, string>();
+        for (const part of runtime?.parts ?? []) {
+          if (part.contentType === 'text') parts.set(part.partId, part.text ?? '');
+        }
+        item.payload.text = selectedParts(ids, parts).join('');
+      }
+    }
+    return root;
   }
   apply(frame: Record<string, unknown>): ConversationItem | null {
     if (frame.schema_version !== 2) return null;
@@ -138,6 +157,7 @@ export class RuntimeConversationIngress {
       base.visibility = 'hidden';
     if (type.startsWith('run.')) {
       this.rootScope = scope;
+      if (this.outputRefs === undefined) this.outputRefs = langGraphTerminalRefs(frame);
       base.payload = {
         status: ['run.started', 'run.progress'].includes(type)
           ? 'running'

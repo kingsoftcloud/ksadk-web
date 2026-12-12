@@ -1,7 +1,9 @@
 import { orderTranscript } from './transcript-order.js';
 import { isInputInterrupt } from './run-state.js';
 import { runtimePlanKind } from '../core/conversation/plan.js';
-import { langGraphOutputRefs, selectedLangGraphText } from '../core/conversation/langgraph-output.js';
+import {
+  type LangGraphOutputRefs, langGraphTerminalRefs, selectedLangGraphText, selectedPartIds, selectedParts,
+} from '../core/conversation/langgraph-output.js';
 import { langGraphToolResultCallId, RuntimeConversationIngress } from '../core/conversation/runtime-ingress.js';
 import { interactionFromSessionEvent } from '../core/interaction/adapters/session-events.js';
 import { projectConversationItems } from '../core/conversation/presentation.js';
@@ -519,21 +521,18 @@ function cancelledInteractionRunIds(
   return cancelled;
 }
 
-function excludedLangGraphTexts(frames: (KernelSessionEventFrame | null)[]) {
+function langGraphHistorySelection(frames: (KernelSessionEventFrame | null)[]) {
   // Newest-first pages can lack run.started. Apply the same decision before
   // compatibility translation combines multiple items into a single string.
-  const selections = new Map<string, ReadonlySet<string> | undefined>();
+  const selections = new Map<string, LangGraphOutputRefs | null>();
   for (const frame of frames) {
-    if (!frame || frame.parent_scope_id || typeof frame.run_id !== 'string'
-      || record(frame.source)?.framework !== 'langgraph' || selections.has(frame.run_id)) continue;
-    if (frame.event_type === 'run.completed') {
-      selections.set(frame.run_id, langGraphOutputRefs(frame.output_refs));
-    } else if (['run.failed', 'run.canceled', 'run.cancelled'].includes(String(frame.event_type))) {
-      selections.set(frame.run_id, undefined);
-    }
+    if (!frame || typeof frame.run_id !== 'string' || selections.has(frame.run_id)
+      || !String(frame.event_type).startsWith('run.')) continue;
+    const refs = langGraphTerminalRefs(frame);
+    if (refs !== undefined) selections.set(frame.run_id, refs);
   }
   const excluded = new Set<string>();
-  if (!selections.size) return excluded;
+  if (!selections.size) return { excluded, selections };
   for (const frame of frames) {
     if (!frame || frame.item_kind !== 'message' || record(frame.source)?.framework !== 'langgraph') continue;
     const refs = selections.get(String(frame.run_id));
@@ -542,7 +541,24 @@ function excludedLangGraphTexts(frames: (KernelSessionEventFrame | null)[]) {
       excluded.add(JSON.stringify([frame.run_id, frame.scope_id, frame.item_id]));
     }
   }
-  return excluded;
+  return { excluded, selections };
+}
+
+function selectedMessageFrame(frame: KernelSessionEventFrame, refs?: LangGraphOutputRefs | null) {
+  if (!refs || frame.item_kind !== 'message' || record(frame.source)?.framework !== 'langgraph') return frame;
+  const ids = selectedPartIds(refs, frame.scope_id, frame.item_id);
+  if (!ids) return frame;
+  // Only the authoritative snapshot can replace a partial page's missing deltas.
+  if (frame.event_type !== 'item.completed') return null;
+  const snapshot = record(frame.snapshot);
+  if (!Array.isArray(snapshot?.parts)) return null;
+  const parts = new Map<string, Record<string, unknown>>();
+  for (const entry of snapshot.parts) {
+    const part = record(entry);
+    if (part?.content_type === 'text' && typeof part.part_id === 'string'
+      && typeof part.text === 'string') parts.set(part.part_id, part);
+  }
+  return { ...frame, snapshot: { ...snapshot, parts: selectedParts(ids, parts) } };
 }
 
 /**
@@ -575,7 +591,7 @@ export function rebuildPersistedSessionHistory(
   );
   const startsAtSessionBeginning = Number(firstSourceSeqId ?? orderedRecords[0]?.SeqId ?? 0) <= 1;
   const historyFrames = toolHistoryFrames(orderedRecords);
-  const excludedText = excludedLangGraphTexts(historyFrames);
+  const { excluded: excludedText, selections } = langGraphHistorySelection(historyFrames);
   // A partial page may contain the message start but not the root run start.
   // The compatibility translator emits its text after the tool has completed.
   // Match full replay order without changing the event sequence used by cursors.
@@ -604,7 +620,9 @@ export function rebuildPersistedSessionHistory(
     }
     if (excludedText.size && frame.item_kind === 'message'
       && excludedText.has(JSON.stringify([runId, frame.scope_id, frame.item_id]))) continue;
-    const translated = translator.translate(frame);
+    const selected = selectedMessageFrame(frame, selections.get(runId));
+    if (!selected) continue;
+    const translated = translator.translate(selected);
     if (!translated) continue;
     translatedEvents.push({
       ...translated,

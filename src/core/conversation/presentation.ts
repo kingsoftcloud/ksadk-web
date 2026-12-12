@@ -9,7 +9,7 @@ import type {
   ConversationTimelineEntry,
 } from './types.js';
 import { mergeA2uiMessages } from '../a2ui/history.js';
-import { langGraphOutputRefs, selectedLangGraphText } from './langgraph-output.js';
+import { type LangGraphOutputRefs, langGraphOutputRefs, selectedLangGraphText } from './langgraph-output.js';
 import { planSteps } from './plan.js';
 import { findA2uiActivityOwner, type A2uiActivityOwner } from '../a2ui/transcript.js';
 
@@ -375,7 +375,7 @@ function flattenAgentRuns(items: ConversationItem[]): ConversationItem[] {
 }
 
 function selectLangGraphReplies(items: ConversationItem[]): ConversationItem[] {
-  const selections = new Map<string, ReadonlySet<string> | undefined>();
+  const selections = new Map<string, LangGraphOutputRefs | undefined>();
   for (const item of items) {
     if (item.nativeRef.framework !== 'langgraph' || selections.has(item.runId)) continue;
     const reason = conversationTerminalReason(item);
