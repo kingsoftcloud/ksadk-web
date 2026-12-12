@@ -73,7 +73,7 @@ function bootstrap() {
   };
 }
 
-async function installFixture(page) {
+async function installFixture(page, settings = bootstrap()) {
   const state = { approved: false, created: false, started: false, aguiBodies: [] };
 
   // AG-UI is the intended transport in this fixture. Explicitly advertise
@@ -172,7 +172,7 @@ async function installFixture(page) {
           Content: { text: '需要人工确认。' }, ToolEvents: [{ Name: 'write_file', Status: 'paused',
             ApprovalRequestId: 'approval-write', Protocol: 'ag-ui', Args: { path: 'demo.txt' } }] }] : [];
     const payloadByAction = {
-      GetAgentUiBootstrap: bootstrap(),
+      GetAgentUiBootstrap: settings,
       ListSessions: {
         Sessions: state.created
           ? [{ SessionId: SESSION_ID, AgentId: 'fixture-agent', Title: 'AG-UI fixture' }]
@@ -264,3 +264,27 @@ test('legacy AG-UI approval restores above the composer after refresh and resume
   await expect(page.getByTestId('interaction-tray')).toHaveCount(0);
   expect(fixture.aguiBodies).toHaveLength(2);
 });
+
+for (const preferred of ['ag-ui', 'responses']) {
+  test(`shows the attachment transport notice only for an AG-UI draft (${preferred})`, async ({ page }) => {
+    const settings = bootstrap();
+    settings.Capabilities.Attachments = true;
+    settings.HostedChat.PreferredTransport = preferred;
+    const fixture = await installFixture(page, settings);
+    await page.goto('/');
+    await expect(page.getByText('AG-UI Fixture', { exact: true })).toBeVisible();
+    const notice = page.getByRole('status').filter({ hasText: 'RunAgent' });
+    await expect(notice).toHaveCount(0);
+    for (const [name, mimeType] of [['note.txt', 'text/plain'], ['graph.png', 'image/png']]) {
+      await page.locator('input[type=file]').setInputFiles({ name, mimeType, buffer: Buffer.from('test') });
+      const remove = page.getByRole('button', { name: `移除附件 ${name}` });
+      await expect(remove).toBeVisible();
+      if (preferred === 'ag-ui') await expect(notice).toBeVisible();
+      else await expect(notice).toHaveCount(0);
+      await remove.click();
+      await expect(notice).toHaveCount(0);
+    }
+    expect(fixture.aguiBodies).toEqual([]);
+    expect(fixture.created).toBe(false);
+  });
+}
