@@ -365,6 +365,25 @@ it('pure delegation flat answer follows explicit output refs only', () => {
     p.timeline.filter((e) => e.item.kind === 'assistant_text'),
   ).toHaveLength(1);
 });
+it('does not scan every prior turn to recover a remote block and its tools', () => {
+  let reads = 0;
+  const size = 24;
+  const items = Array.from({ length: size }, (_, i) =>
+    replay(events.map(frame => JSON.parse(
+      JSON.stringify(frame).replaceAll('root-run-1', 'turn-' + i),
+    ))).snapshot().items.map(item => ({
+      ...item, get runId() { reads++; return item.runId; },
+    })),
+  ).flat();
+  const result = projectConversationItems({ items, appliedSources: [] }, { profile: 'agent-block-v1' });
+  const blocks = result.timeline.filter(entry => entry.item.kind === 'agent');
+  expect(blocks).toHaveLength(size);
+  expect(result.output).toEqual('Root final answer'.repeat(size));
+  expect(blocks.every(block => block.children?.filter(child => child.item.kind === 'tool_call').length === 1))
+    .toBe(true);
+  expect(reads).toBeLessThan(items.length * 64);
+});
+
 it('resolves each delegated answer in its own run and keeps the transcript in order', () => {
   const selectChild = [
     ...events.slice(0, 19),

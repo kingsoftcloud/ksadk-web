@@ -36,6 +36,20 @@ function decodedItem(overrides: Record<string, unknown> = {}): ConversationItem 
   return decoded;
 }
 
+it('projects ordinary long histories without scanning every row for each message', () => {
+  const size = 256;
+  let reads = 0;
+  const items = Array.from({ length: size }, (_, i) => {
+    const row = decodedItem({ itemId: 'item-' + i, runId: 'run-' + i, payload: { text: String(i) } });
+    return { ...row, get kind() { reads++; return row.kind; } };
+  });
+  const view = projectConversationItems({ items, appliedSources: [] }, { profile: 'flat-v1' });
+  expect(view.output).toBe(items.map(item => item.payload.text).join(''));
+  expect(view.timeline.map(entry => entry.item.itemId)).toEqual(items.map(item => item.itemId));
+  // Leave headroom for extra linear passes without making wall time a gate.
+  expect(reads).toBeLessThan(size * 64);
+});
+
 describe('ConversationSurface/v1', () => {
   it('decodes the frozen fixture shape and never guesses unavailable inputs', () => {
     const surface = decodeConversationSurface({

@@ -240,33 +240,77 @@ function triggerFamily(agent: ConversationItem, items: ConversationItem[]): Conv
   ));
 }
 
-function projectTimeline(items: ConversationItem[]): ConversationTimelineEntry[] {
-  const agents = items.filter(item => item.kind === 'agent');
-  const scope = (item: ConversationItem) => String(item.nativeRef.scopeId || item.nativeRef.scope_id || '');
-  const childOwner = (item: ConversationItem) => agents.find(agent => agent.runId === item.runId
-    && agent.itemId !== item.itemId && (item.parentItemId === agent.itemId || (item.kind === 'agent' ? item.payload.parent_scope_id === agent.payload.scope_id : scope(item) && scope(item) === String(agent.payload.scope_id))));
-  const hidden = new Set(agents.flatMap(agent => triggerFamily(agent, items).map(item => item.itemId)));
-  const root = items.filter(item => !childOwner(item) && !hidden.has(item.itemId));
-  // The trigger controls ordering even when the descriptor arrived first.
-  root.sort((a,b) => {
-    const position = (item: ConversationItem) => item.kind === 'agent' && item.parentItemId && items.some(i => i.itemId === item.parentItemId)
-      ? items.findIndex(i => i.itemId === item.parentItemId) : items.indexOf(item);
-    return position(a)-position(b);
+type AgentOwner = (item: ConversationItem) => ConversationItem | undefined;
+
+function indexAgentOwners(items: ConversationItem[]): AgentOwner | undefined {
+  const owners = new Map<string, { ids: Map<string, ConversationItem>; scopes: Map<unknown, ConversationItem> }>();
+  for (const item of items) {
+    if (item.kind !== 'agent') continue;
+    let run = owners.get(item.runId);
+    if (!run) {
+      run = { ids: new Map(), scopes: new Map() };
+      owners.set(item.runId, run);
+    }
+    run.ids.set(item.itemId, item);
+    const scope = item.payload.scope_id;
+    if (scope && !run.scopes.has(scope)) run.scopes.set(scope, item);
+  }
+  if (!owners.size) return;
+  return item => {
+    const run = owners.get(item.runId);
+    if (!run) return;
+    const parentScope = item.kind === 'agent'
+      ? item.payload.parent_scope_id : item.nativeRef.scopeId || item.nativeRef.scope_id;
+    const owner = (item.parentItemId && run.ids.get(item.parentItemId)) || run.scopes.get(parentScope);
+    return owner !== item ? owner : undefined;
+  };
+}
+
+function projectTimeline(items: ConversationItem[], ownerOf?: AgentOwner): ConversationTimelineEntry[] {
+  if (!ownerOf) return projectFlatTimeline(items);
+  const tools = new Map<string, ConversationItem[]>();
+  const positions = new Map<ConversationItem, number>();
+  const byId = new Map<string, number>();
+  items.forEach((item, index) => {
+    positions.set(item, index);
+    byId.set(JSON.stringify([item.runId, item.itemId]), index);
+    if (item.kind !== 'tool_call') return;
+    const run = tools.get(item.runId);
+    if (run) run.push(item);
+    else tools.set(item.runId, [item]);
   });
+
+  const hidden = new Set<ConversationItem>();
+  const triggers = new Map<ConversationItem, string[]>();
+  for (const item of items) {
+    if (item.kind !== 'agent') continue;
+    const family = triggerFamily(item, tools.get(item.runId) ?? []);
+    family.forEach(tool => hidden.add(tool));
+    triggers.set(item, family.map(tool => tool.itemId));
+    // The trigger controls ordering even when the descriptor arrived first.
+    const position = byId.get(JSON.stringify([item.runId, item.parentItemId]));
+    if (position !== undefined) positions.set(item, position);
+  }
+
+  const root: ConversationItem[] = [];
+  const children = new Map<ConversationItem, ConversationItem[]>();
+  for (const item of items) {
+    if (hidden.has(item)) continue;
+    const owner = ownerOf(item);
+    if (!owner) root.push(item);
+    else {
+      const group = children.get(owner);
+      if (group) group.push(item);
+      else children.set(owner, [item]);
+    }
+  }
+  root.sort((a, b) => positions.get(a)! - positions.get(b)!);
   return projectFlatTimeline(root).map(entry => {
     if (entry.item.kind !== 'agent') return entry;
-    const children = projectFlatTimeline(items.filter(
-      item => childOwner(item) === entry.item && !hidden.has(item.itemId),
-    ));
     return {
       ...entry,
-      sourceItemIds: [
-        ...new Set([
-          ...triggerFamily(entry.item, items).map(item => item.itemId),
-          ...entry.sourceItemIds,
-        ]),
-      ],
-      children,
+      sourceItemIds: [...new Set([...(triggers.get(entry.item) ?? []), ...entry.sourceItemIds])],
+      children: projectFlatTimeline(children.get(entry.item) ?? []),
     };
   });
 }
@@ -383,7 +427,9 @@ export function projectConversationItems(
   const textItems = supported
     .filter((item) => textKinds.has(item.kind))
     .map(projectTextItem);
-  const isChild = (item: ConversationItem) => item.nativeRef.parentScopeId || item.nativeRef.parent_scope_id || supported.some(agent => agent.kind === 'agent' && (item.parentItemId === agent.itemId || (agent.runId === item.runId && agent.payload.scope_id === (item.nativeRef.scopeId || item.nativeRef.scope_id))));
+  const ownerOf = indexAgentOwners(supported);
+  const isChild = (item: ConversationItem) => item.nativeRef.parentScopeId
+    || item.nativeRef.parent_scope_id || ownerOf?.(item);
   const textSummary = (kind: ConversationItemKind): string => supported
     .filter((item) => item.kind === kind && !isChild(item))
     .map((item) => typeof item.payload.text === 'string' ? item.payload.text : '')
@@ -399,7 +445,7 @@ export function projectConversationItems(
   ));
 
   return {
-    timeline: projectTimeline(supported.filter((item) => item.kind !== 'progress' || isStop(item))),
+    timeline: projectTimeline(supported.filter((item) => item.kind !== 'progress' || isStop(item)), ownerOf),
     output: textSummary('assistant_text'),
     reasoning: textSummary('reasoning'),
     textItems,
