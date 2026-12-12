@@ -39,6 +39,7 @@ import type { Message } from '../../components/chat/types.js';
 import {
   mergeConversationRunMessages,
   projectConversationStreamForHostedUi,
+  settlesLangGraphReply,
 } from '../conversation/hosted.js';
 import { sharedInteractionStore } from '../interaction/index.js';
 
@@ -746,11 +747,12 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
         // A replay starts before the outage. Keep the visible wire prefix until
         // the replay reaches it, including while the owner is in the background.
         const prefix = wire.message?.content || '';
-        if (!wire.replay && prefix) {
+        const settled = settlesLangGraphReply(event.result);
+        if (!wire.replay && prefix && !settled) {
           const text = projected.messages.filter(row => row.role === 'model').map(row => row.content).join('');
           if (text.length < prefix.length && prefix.startsWith(text)) break;
         }
-        if (projected.messages.length) wire.replay = event.result;
+        if (projected.messages.length || settled) wire.replay = event.result;
       }
       if (sessionIsOffscreen) break;
       ms.patchMessages((previous) => mergeConversationRunMessages(

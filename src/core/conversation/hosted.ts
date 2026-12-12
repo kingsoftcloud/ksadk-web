@@ -468,6 +468,23 @@ export function projectConversationStreamForHostedUi(
   return { messages, interactions };
 }
 
+/** A root may omit every subgraph draft, or correct a longer wire prefix.
+ * Progress-only snapshots carry no such authority over an existing answer. */
+export function settlesLangGraphReply(result: ConversationStreamResult): boolean {
+  if (result.presentation.terminalReason !== 'completed') return false;
+  let hasReply = false, hasSelection = false;
+  for (const item of result.state.items) {
+    if (item.runId !== result.runId || item.parentItemId || item.nativeRef.framework !== 'langgraph') continue;
+    if (item.kind === 'assistant_text') {
+      if (item.visibility === 'public') return true;
+      hasReply = true;
+    } else if (item.visibility === 'public' && conversationTerminalReason(item) === 'completed') {
+      hasSelection = Array.isArray(item.payload.outputRefs ?? item.payload.output_refs);
+    }
+  }
+  return hasReply && hasSelection;
+}
+
 /**
  * Replace this run's transcript projection. Once a run has canonical items,
  * the durable legacy read model for the same run is a replay source, not a
@@ -481,9 +498,6 @@ export function mergeConversationRunMessages(
   replacesInvocationId?: string,
 ): Message[] {
   const projected = projectConversationStreamForHostedUi(result).messages;
-  // Hidden progress is not a transcript replacement.
-  if (!projected.length) return previous;
-  const cleanPrevious = previous.filter(message => message.eventType !== 'optimistic_assistant_placeholder');
   const belongsToRun = (message: Message) => (
     message.runId === result.runId
     || message.invocationId === result.runId
@@ -491,6 +505,25 @@ export function mergeConversationRunMessages(
       message.runId === replacesInvocationId || message.invocationId === replacesInvocationId
     ))
   );
+  if (!projected.length) {
+    const settled = settlesLangGraphReply(result);
+    const hidden = new Set(result.state.items.filter(item =>
+      item.runId === result.runId && item.kind === 'assistant_text' && item.visibility !== 'public',
+    ).map(item => item.itemId));
+    if (!settled && !hidden.size) return previous;
+    // A private revision can withdraw its own preview. Only a completed
+    // answer can also supersede a prefix from another transport.
+    return previous.flatMap(message => {
+      const sameItem = message.eventType === EVENT_TYPE && message.itemId && hidden.has(message.itemId);
+      if ((!settled && !sameItem) || !belongsToRun(message) || message.role !== 'model'
+        || !message.content || message.agentBlock) return [message];
+      const blocks = message.blocks?.filter(block => block.type !== 'text');
+      if (blocks?.length || message.reasoning || message.attachments?.length
+        || Object.keys(message.tools ?? {}).length) return [{ ...message, content: '', blocks }];
+      return [];
+    });
+  }
+  const cleanPrevious = previous.filter(message => message.eventType !== 'optimistic_assistant_placeholder');
   const runIndex = cleanPrevious.findIndex(belongsToRun);
   // Use the submitted input identity. A later queued input is not part of this
   // run, even when it is the most recent optimistic message in the timeline.

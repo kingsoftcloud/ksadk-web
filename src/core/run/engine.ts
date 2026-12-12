@@ -1703,7 +1703,8 @@ export class RunEngineImpl implements RunEngine {
                   waitingForInput = false;
                 }
               }
-              if (frame.schema_version === 2 && frame.family === 'runtime') {
+              const transcriptOwned = frame.schema_version === 2 && frame.family === 'runtime';
+              if (transcriptOwned) {
                 const item = canonical.apply(frame);
                 if (item) {
                   const state = canonical.snapshot();
@@ -1718,7 +1719,10 @@ export class RunEngineImpl implements RunEngine {
               }
               const record = translator.translate(frame);
               if (!record) continue;
-              this.emit({ type: 'stream_event', event: record as SessionEventRecord, sessionId });
+              // Preserve every record for lifecycle, approval and cursor consumers.
+              // Rebuilding v2 text through the legacy path can resurrect a draft
+              // immediately after its canonical terminal snapshot removed it.
+              this.emit({ type: 'stream_event', event: record as SessionEventRecord, sessionId, transcriptOwned });
               if (record.EventType === 'run_status') {
                 const status = String(
                   (record.Content as { status?: unknown } | undefined)?.status || '',

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ApiFacade } from '../core/api/types.js';
+import { mergeConversationRunMessages } from '../core/conversation/hosted.js';
 import { dispatchRunEventToStores, resetDispatcherState } from '../core/run/dispatcher.js';
-import { RunEngineImpl } from '../core/run/engine.js';
+import { type ActiveResponsesStream, RunEngineImpl } from '../core/run/engine.js';
 import { createRunReplay } from '../core/run/replay.js';
 import type { RunEvent } from '../core/run/types.js';
 import { KernelRunEventTranslator } from '../core/stream/kernel-events.js';
@@ -9,6 +10,7 @@ import { useMessageStore } from '../stores/message.js';
 import { useSessionStore } from '../stores/session.js';
 import { useStreamingStore } from '../stores/streaming.js';
 import { sessionEventRunStatus } from '../utils/run-state.js';
+import { restoreResponsesTranscript } from '../utils/transcript-order.js';
 
 type Frame = Record<string, unknown>;
 type Snapshot = Extract<RunEvent, { type: 'conversation_snapshot' }>['result'];
@@ -110,5 +112,90 @@ describe('public root lifecycle in a kernel stream', () => {
     expect(sessionEventRunStatus({ EventType: 'control.run_transition', Content: { session_event: {
       family: 'control', event_type: 'control.run_transition', payload: { state: 'failed' },
     } } })).toBe('failed');
+  });
+});
+
+describe.each(['flat-v1', 'agent-block-v1'] as const)('live reply withdrawal in %s', profile => {
+  const child = { scope_id: 'branch', parent_scope_id: 'root' };
+  const stale = { id: 'old', timestamp: 1, role: 'model' as const, runId: 'previous', content: 'draft' };
+  const question = { id: 'query', timestamp: 2, role: 'user' as const, invocationId: 'r', content: 'go' };
+
+  it('withdraws an unselected subgraph from the store without removing the question', async () => {
+    useMessageStore.getState().setMessages([stale, question]);
+    const { snapshots, messages } = await play(packet(message('draft', child), { output_refs: [] }), profile);
+    expect(snapshots.at(-1)?.presentation.output).toBe('');
+    expect(messages.map(row => [row.id, row.content])).toEqual([['old', 'draft'], ['query', 'go']]);
+  });
+
+  it('removes a public preview after its full replacement becomes private', async () => {
+    const answer = message('draft');
+    const hidden = { ...answer[2], source: privateSource };
+    const { messages } = await play(packet([...answer, hidden], {
+      output_refs: [{ scope_id: 'model', item_id: 'reply' }],
+    }), profile);
+    expect(messages).toEqual([]);
+  });
+
+  it('withdraws only the draft blocks of a mixed tool and text row', async () => {
+    const { snapshots } = await play(packet(message('draft', child), { output_refs: [] }), profile);
+    const tools = { check: { name: 'check', args: '{}', output: 'ok', status: 'completed' as const } };
+    const text = { id: 'p', type: 'text' as const, content: 'draft', status: 'done' as const };
+    const previous = { ...stale, runId: 'r', tools, blocks: [text] };
+    const rows = mergeConversationRunMessages([question, previous], snapshots.at(-1)!);
+    expect(rows).toEqual([question, { ...previous, content: '', blocks: [] }]);
+    expect(previous.blocks).toEqual([text]);
+  });
+
+  it('leaves an unrelated private-only replay without public output refs out of a wire transcript', async () => {
+    const { snapshots } = await play(packet(message('internal', { source: privateSource })), profile);
+    const result = snapshots.at(-1)!;
+    expect(mergeConversationRunMessages([stale], result, undefined, stale.runId)).toEqual([stale]);
+  });
+
+  it('retains the new answer if the root chose a child with the same item ID', async () => {
+    const { messages } = await play(packet(message('draft', child), {
+      output_refs: [{ scope_id: 'branch', item_id: 'reply' }],
+    }), profile);
+    expect(messages.map(row => row.content)).toEqual(['draft']);
+  });
+
+  it('reconciles an empty terminal on a background wire without resurrecting its prefix', async () => {
+    const { snapshots } = await play(packet(message('draft', child), { output_refs: [] }), profile);
+    const output = { ...stale, id: 'wire-text', runId: 'wire' };
+    const wire: ActiveResponsesStream = { runId: 'wire', messageId: output.id, message: output };
+    const replay = (result: Snapshot) => dispatchRunEventToStores({
+      type: 'conversation_snapshot', result, sessionId: 's', replacesInvocationId: wire.runId,
+    }, { visible: false, wire });
+    replay(snapshots[0]);
+    expect(wire.replay).toBeUndefined();
+    replay(snapshots.at(-1)!);
+    expect(wire.replay?.cursor).toBe(snapshots.at(-1)?.cursor);
+    const rows = [stale, question, output];
+    expect(restoreResponsesTranscript(rows, rows, wire)).toEqual([stale, question]);
+  });
+
+  it('permits an authoritative shorter answer but keeps a live prefix through a partial replay', async () => {
+    const { snapshots } = await play(packet(message('revised')), profile);
+    const output = { ...stale, id: 'wire-reply', runId: 'wire', content: 'revised draft' };
+    const wire: ActiveResponsesStream = { runId: 'wire', messageId: output.id, message: output };
+    useMessageStore.getState().setMessages([stale, output]);
+    for (const result of snapshots) {
+      dispatchRunEventToStores({
+        type: 'conversation_snapshot', result, sessionId: 's', replacesInvocationId: wire.runId,
+      }, { visible: true, wire });
+      if (!result.presentation.terminalReason) expect(useMessageStore.getState().messages).toEqual([stale, output]);
+    }
+    expect(useMessageStore.getState().messages.map(row => row.content)).toEqual(['draft', 'revised']);
+  });
+
+  it('does not discard a wire answer on a completion with only progress facts', async () => {
+    const { snapshots } = await play(packet([{ event_type: 'run.progress', message: 'running' }]), profile);
+    const wire: ActiveResponsesStream = { runId: 'previous', messageId: stale.id, message: stale };
+    useMessageStore.getState().setMessages([stale]);
+    for (const result of snapshots) dispatchRunEventToStores({
+      type: 'conversation_snapshot', result, sessionId: 's', replacesInvocationId: wire.runId,
+    }, { visible: true, wire });
+    expect(wire.replay).toBeUndefined();
+    expect(useMessageStore.getState().messages).toEqual([stale]);
   });
 });
