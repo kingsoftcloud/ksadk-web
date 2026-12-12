@@ -45,7 +45,7 @@ import { copyTextToClipboard } from '../../utils/clipboard.js';
 import { formatDate } from '../../utils/session-helpers.js';
 import { calculateVirtualMessageWindow, createVirtualMessageLayout } from '../../utils/message-virtualization.js';
 import { distanceFromBottom, shouldShowScrollToBottom } from '../../utils/chat-scroll.js';
-import { continuesAssistantTurnAt } from '../../utils/chat-message-grouping.js';
+import { continuesAssistantTurnAt, isClearedTextReply } from '../../utils/chat-message-grouping.js';
 
 import type { RunActivity } from '../../stores/streaming.js';
 import type { SessionCheckpoint } from '../../stores/checkpoint.js';
@@ -1079,7 +1079,7 @@ export function ChatMessageList({
   isStreaming,
   activity,
   contextIndicator,
-  messages,
+  messages: sourceMessages,
   showWaitingIndicator = false,
   isLoadingInitialHistory = false,
   onDeleteFeedback,
@@ -1112,6 +1112,10 @@ export function ChatMessageList({
   void contextIndicator;
   void onStopGeneration;
   void onCancelRemote;
+  // Keep grouping, row measurement and reveal indices on the same list.
+  const messages = useMemo(() => renderProcessingBlock ? sourceMessages : sourceMessages.filter((message, index) =>
+    (isStreaming && index === sourceMessages.length - 1) || !isClearedTextReply(message),
+  ), [sourceMessages, isStreaming, renderProcessingBlock]);
   const catalogRegistry = useA2uiCatalogRegistry();
   const progressLabel = useMemo(
     () => runProgressLabel({ isStreaming, activity, messages, interactions: interactionRecords }),
