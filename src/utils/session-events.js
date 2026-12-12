@@ -318,7 +318,9 @@ export function parseMessageContent(event) {
     const isAlreadyRepresentedByContent = isEmptyMetadataReference
       && Array.from(attachmentsByKey.values()).some((existing) => (
         existing.name === metadataAttachment.name
-        && mimeTypesMatch(existing.type, metadataAttachment.type)
+        // Stored file_data may omit the MIME type that accompanies its metadata.
+        && (mimeTypesMatch(existing.type, metadataAttachment.type)
+          || existing.url?.startsWith('data:application/octet-stream;base64,'))
         && (existing.url || existing.fileUri)
       ));
     if (!isAlreadyRepresentedByContent) {

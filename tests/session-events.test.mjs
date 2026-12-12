@@ -1652,3 +1652,32 @@ test('session event reducer collapses legacy snapshot then final onto one synthe
   assert.equal(snapshot.items[0].parts[0].text, 'hello');
   assert.equal(snapshot.items[0].status, 'completed');
 });
+
+test('inline files with inferred MIME metadata keep one card per distinct file', async () => {
+  const sessionEvents = await loadSessionEventUtils();
+  const [message] = sessionEvents.buildMessagesFromSessionEvents([{
+    EventId: 'inline-files',
+    EventType: 'user_message',
+    Content: {
+      role: 'user',
+      parts: [
+        { type: 'input_file', filename: 'note.txt', file_data: 'YWJj' },
+        { type: 'input_file', filename: 'note.txt', file_data: 'ZGVm' },
+      ],
+    },
+    Metadata: {
+      attachments: [
+        { display_name: 'note.txt', mime_type: 'text/plain' },
+        { display_name: 'note.txt', mime_type: 'text/plain', file_uri: 'file-other' },
+        { display_name: 'offline.txt', mime_type: 'text/plain' },
+      ],
+    },
+    Timestamp: 1,
+  }]);
+  assert.deepEqual(message.attachments.map(a => [a.name, a.url]), [
+    ['note.txt', 'data:application/octet-stream;base64,YWJj'],
+    ['note.txt', 'data:application/octet-stream;base64,ZGVm'],
+    ['note.txt', '/agentengine/api/v1/AttachmentContent?FileUri=file-other'],
+    ['offline.txt', ''],
+  ]);
+});
