@@ -567,3 +567,31 @@ test('browser preparation polling keeps one pagination request and cancellation 
   await expect(page.getByTestId('history-preparing')).toHaveCount(0);
   await expect(page.getByText('Old history')).toBeVisible();
 });
+
+test('a shrinking streaming row stays pinned through remeasurement and respects an upward scroll', async ({ page }) => {
+  const tall = Array.from({ length: 120 }, (_, i) => `Line ${i}`).join('\n');
+  await intercept(page, () => ({ body: ok({ ...first(), HasMore: false, NextCursor: null,
+    Messages: [message('tall', tall, 9)] }) }));
+  await page.getByRole('button', { name: 'Open S' }).click();
+  const list = page.locator('[data-slot="message-list"]');
+  await expect(list.getByText('Line 119', { exact: false })).toBeVisible();
+  await expect.poll(() => list.evaluate(el => el.style.scrollBehavior)).toBe('');
+  await page.getByRole('button', { name: 'Start stream' }).click();
+  const gap = () => list.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+  await list.evaluate(el => {
+    // Simulate a virtual row changing from its estimated height to the
+    // measured height. The browser clamps scrollTop before ResizeObserver.
+    const child = el.firstElementChild as HTMLElement;
+    child.style.paddingBottom = '360px';
+    el.scrollTop = el.scrollHeight;
+    el.dispatchEvent(new Event('scroll'));
+    child.style.paddingBottom = '';
+    el.dispatchEvent(new Event('scroll'));
+    child.style.paddingBottom = '430px';
+  });
+  await expect.poll(gap).toBeLessThan(2);
+  await list.evaluate(el => { el.scrollTop -= 180; });
+  await expect(page.getByRole('button', { name: '回到底部' })).toBeInViewport();
+  await list.evaluate(el => { (el.firstElementChild as HTMLElement).style.paddingBottom = '580px'; });
+  await expect.poll(gap).toBeGreaterThan(300);
+});

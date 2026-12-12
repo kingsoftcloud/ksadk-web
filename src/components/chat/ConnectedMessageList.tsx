@@ -240,7 +240,9 @@ export function ConnectedMessageList({
     const updateStickiness = (event?: Event) => {
       const distanceFromBottom =
         scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-      const scrolledUp = scroller.scrollTop < previousScrollTopRef.current - 2;
+      // Remeasuring a virtual row can shrink the scroll range. The browser
+      // then clamps scrollTop to the new bottom without any reader input.
+      const scrolledUp = distanceFromBottom > 2 && scroller.scrollTop < previousScrollTopRef.current - 2;
       const scrolledDown = scroller.scrollTop > previousScrollTopRef.current + 2;
       previousScrollTopRef.current = scroller.scrollTop;
       // A short viewport may be at both edges while older messages load.
@@ -273,6 +275,9 @@ export function ConnectedMessageList({
         return;
       }
 
+      // A listener reinstall or a delayed scroll event can observe a taller
+      // reply before ResizeObserver has pinned it. Preserve the live edge.
+      if (stickToBottomRef.current && !scrolledUp) return;
       stickToBottomRef.current = distanceFromBottom < 96;
     };
 
@@ -320,7 +325,7 @@ export function ConnectedMessageList({
     const observer = new ResizeObserver(keepAttachedToBottom);
     observer.observe(scroller);
     if (scroller.firstElementChild instanceof HTMLElement) {
-      observer.observe(scroller.firstElementChild);
+      observer.observe(scroller.firstElementChild, { box: 'border-box' });
     }
     return () => observer.disconnect();
   }, [currentSessionId]);
