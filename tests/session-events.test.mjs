@@ -1681,3 +1681,18 @@ test('inline files with inferred MIME metadata keep one card per distinct file',
     ['offline.txt', ''],
   ]);
 });
+
+test('history preserves two same-name Responses calls and the authoritative failed status', async () => {
+  const { buildMessageFromSessionEvent } = await loadSessionEventUtils();
+  const message = buildMessageFromSessionEvent({
+    EventId: 'answer', EventType: 'assistant_message', InvocationId: 'run', Timestamp: 2,
+    Content: { role: 'model', parts: [{ text: 'Summary' }] },
+    Metadata: { responses_output: [
+      { type: 'function_call', call_id: 'first', name: 'review', arguments: '{"row":1}', output: 'ok' },
+      { type: 'function_call', call_id: 'second', name: 'review', arguments: '{"row":2}', status: 'failed', output: '拒绝写入' },
+    ] },
+  });
+  assert.deepEqual(Object.values(message.tools).map(t => [t.callId, t.output, t.status]), [
+    ['first', 'ok', 'completed'], ['second', '拒绝写入', 'error'],
+  ]);
+});

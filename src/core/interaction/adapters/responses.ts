@@ -23,6 +23,18 @@ export type ResponsesApprovalRequest = {
   requestSchema?: Record<string, unknown> | null;
 };
 
+function approvalPreview(args?: string): string | undefined {
+  if (!args) return;
+  try {
+    const fields: unknown = JSON.parse(args);
+    if (fields && typeof fields === 'object' && !Array.isArray(fields) && Object.keys(fields).length) {
+      return JSON.stringify({ arguments: fields });
+    }
+  } catch {
+    // A legacy provider may send free text instead of a public JSON preview.
+  }
+}
+
 export function interactionFromResponsesApproval(
   request: ResponsesApprovalRequest,
 ): Interaction | null {
@@ -33,7 +45,7 @@ export function interactionFromResponsesApproval(
     runId: request.runId ?? null,
     kind: 'approval',
     title: request.name ? `审批：${request.name}` : '人工确认',
-    message: request.message || '本次运行需要人工审批后才能继续。',
+    message: request.message || approvalPreview(request.args) || '本次运行需要人工审批后才能继续。',
     requestSchema: request.requestSchema ?? null,
     status: 'pending',
     revision: 1,

@@ -1,8 +1,10 @@
+import { RUN_TERMINAL_STATUSES, RUNTIME_RUN_STATUS_BY_EVENT_TYPE, sessionEventRunStatus } from './run-state.js';
+export { sessionEventRunStatus } from './run-state.js';
 import {
   createResponsesStreamState,
   normalizeResponsesStreamEvent,
 } from './responses-stream.js';
-import { isFailedToolOutput } from './tool-display.js';
+import { isFailedToolOutput, toolEntryKey } from './tool-display.js';
 import {
   RuntimeItemReducer,
   sessionEventToItemOperation,
@@ -39,32 +41,12 @@ export function buildRuntimeItemsFromSessionEvents(events = []) {
  * @typedef {import('../components/chat/types.js').Message} Message
  */
 
-const RUN_TERMINAL_STATUSES = new Set([
-  'completed',
-  'failed',
-  'error',
-  'cancelled',
-  'canceled',
-  'aborted',
-  'interrupted',
-  'resume_failed',
-]);
-
 const TOOL_EVENT_TYPES = new Set([
   'tool_call',
   'tool_result',
   'stage_tool_call',
   'stage_tool_result',
 ]);
-
-const RUNTIME_RUN_STATUS_BY_EVENT_TYPE = {
-  'run.started': 'in_progress',
-  'run.progress': 'in_progress',
-  'run.interrupted': 'interrupted',
-  'run.completed': 'completed',
-  'run.failed': 'failed',
-  'run.canceled': 'cancelled',
-};
 
 function runtimePayload(event) {
   const payload = event?.Content?.payload;
@@ -88,7 +70,7 @@ function normalizeRuntimeSessionEvent(event) {
       ...event,
       EventType: 'run_status',
       Content: {
-        status: String(payload.status || RUNTIME_RUN_STATUS_BY_EVENT_TYPE[eventType]),
+        status: sessionEventRunStatus(event),
         ...(payload.detail ? { detail: String(payload.detail) } : {}),
       },
     };
@@ -169,21 +151,6 @@ function normalizeRuntimeSessionEvents(events) {
     });
   }
   return normalized.sort((left, right) => eventOrderValue(left) - eventOrderValue(right));
-}
-
-export function sessionEventRunStatus(event) {
-  const eventType = String(event?.EventType || '').trim();
-  // Tool/item completion is not a terminal run. In particular, a parallel
-  // command may finish while an MCP approval is still waiting for the user.
-  if (eventType !== 'run_status' && !eventType.startsWith('run.')) return '';
-  const payload = runtimePayload(event);
-  return String(
-    event?.Content?.status
-      || payload.status
-      || (eventType === 'run_status' && event?.Metadata?.status)
-      || RUNTIME_RUN_STATUS_BY_EVENT_TYPE[eventType]
-      || '',
-  ).trim().toLowerCase();
 }
 
 function textFromUnknown(value) {
@@ -353,16 +320,20 @@ function buildResponsesOutputEnhancements(event) {
     state,
   });
   let reasoning = '';
-  const tools = {};
+  const tools = Object.create(null);
 
   for (const action of actions) {
     if (action.type === 'reasoning_delta') {
       reasoning += action.text;
       continue;
     }
+    if (action.type !== 'tool_upsert' && action.type !== 'tool_result') continue;
+    const key = toolEntryKey(tools, action.name, action.callId);
+    const current = tools[key] || { name: action.name, args: '' };
     if (action.type === 'tool_upsert') {
-      tools[action.name] = {
-        ...(tools[action.name] || { name: action.name, args: '' }),
+      tools[key] = {
+        ...current,
+        ...(action.callId && { callId: action.callId }),
         name: action.name,
         args: action.args,
         status: action.status,
@@ -374,18 +345,20 @@ function buildResponsesOutputEnhancements(event) {
       continue;
     }
     if (action.type === 'tool_result') {
-      tools[action.name] = {
-        ...(tools[action.name] || { name: action.name, args: '' }),
+      tools[key] = {
+        ...current,
+        ...(action.callId && { callId: action.callId }),
         name: action.name,
         output: action.output,
-        status: isFailedToolOutput(action.output) ? 'error' : 'completed',
+        status: action.failed || current.status === 'error' || isFailedToolOutput(action.output)
+          ? 'error' : 'completed',
       };
     }
   }
 
   return {
     ...(reasoning ? { reasoning } : {}),
-    ...(Object.keys(tools).length > 0 ? { tools } : {}),
+    ...(Object.keys(tools).length > 0 ? { tools: { ...tools } } : {}),
   };
 }
 

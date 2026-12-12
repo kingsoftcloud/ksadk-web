@@ -1,5 +1,7 @@
 import { safeRuntimeToolOutput, safeToolValue } from './safe-tool-value.js';
 import { validateAgentItem } from './agent.js';
+import { planSteps, runtimePlanKind } from './plan.js';
+import { isInputInterrupt } from '../../utils/run-state.js';
 import {
   RuntimeItemReducer,
   type RuntimeItemKind,
@@ -81,6 +83,8 @@ export class RuntimeConversationIngress {
     if (this.runId && this.runId !== run)
       throw new Error('RuntimeEvent run identity changed');
     if (this.seen.has(event)) return null;
+    // The durable interaction, not the companion interrupt, owns this wait.
+    if (isInputInterrupt(frame)) return null;
     const parent = String(frame.parent_scope_id ?? this.descriptors.get(scope)?.parent_scope_id ?? this.parents.get(scope) ?? '');
     const source = record(frame.source);
     // Native graph/node scopes are not remote AgentBlock scopes. Only the
@@ -283,6 +287,7 @@ export class RuntimeConversationIngress {
         return null;
       }
       const values = item.parts.map((p) => record(p.value));
+      const plan = runtimePlanKind(frame);
       const data = values
         .map((p) => record(p.data))
         .find((p) => p.schema === 'execution.scope/v1');
@@ -346,6 +351,17 @@ export class RuntimeConversationIngress {
                 ? 'unknown'
                 : 'running',
           sourceKind: item.itemKind,
+        };
+      } else if (plan) {
+        const steps = plan === 'steps'
+          ? planSteps(record(values.find(p => p.content_type === 'data')?.data).plan)
+          : undefined;
+        base.kind = 'plan';
+        base.capabilityRef = 'plan';
+        base.payloadSchemaRef = 'conversation.item.plan/v1';
+        base.payload = {
+          text: item.parts.filter(p => p.contentType === 'text').map(p => p.text || '').join(''),
+          ...(steps ? { steps } : {}),
         };
       } else if (item.itemKind === 'data' && source.protocol === 'a2ui') {
         const data = values.find(part => part.content_type === 'data')?.data;

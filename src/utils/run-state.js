@@ -20,26 +20,51 @@ function parseTimestampMs(event) {
 }
 
 const ACTIVE_RUN_STATUSES = new Set(['in_progress', 'running', 'resuming', 'starting', 'queued', 'pending']);
-const RUNTIME_RUN_STATUS_BY_EVENT_TYPE = {
+export const RUN_TERMINAL_STATUSES = new Set([
+  'completed',
+  'failed',
+  'error',
+  'cancelled',
+  'canceled',
+  'aborted',
+  'interrupted',
+  'resume_failed',
+]);
+
+export const RUNTIME_RUN_STATUS_BY_EVENT_TYPE = {
   'run.started': 'in_progress',
   'run.progress': 'in_progress',
   'run.interrupted': 'interrupted',
   'run.completed': 'completed',
   'run.failed': 'failed',
   'run.canceled': 'cancelled',
+  'run.cancelled': 'cancelled',
 };
 
 function eventType(event) {
   return String(event?.EventType || event?.event_type || '').trim();
 }
 
-function eventRunStatus(event) {
+// ADK can emit the interaction separately and omit its ID on the run frame.
+// A backend timeout or an unqualified interruption is still a real stop.
+export function isInputInterrupt(frame, type = frame?.event_type) {
+  return type === 'run.interrupted' && (Boolean(frame?.interaction_id) || frame?.reason === 'input_required');
+}
+
+export function sessionEventRunStatus(event) {
   const type = eventType(event);
+  if (type !== 'run_status' && !type.startsWith('run.')) return '';
   const content = event?.Content || event?.content || {};
   const payload = content?.payload || event?.payload || {};
+  const frame = content.runtime_event ?? content.runtimeEvent
+    ?? content.session_event?.payload ?? content.sessionEvent?.payload ?? payload;
+  if (frame?.parent_scope_id || event?.parent_scope_id) return '';
+  const kind = type === 'run_status' ? frame?.event_type : type;
+  if (isInputInterrupt(frame, kind) || isInputInterrupt(event, kind)) return 'waiting_input';
   return String(
     content?.status
       || payload?.status
+      || (type === 'run_status' && event?.Metadata?.status)
       || RUNTIME_RUN_STATUS_BY_EVENT_TYPE[type]
       || '',
   ).trim().toLowerCase();
@@ -65,8 +90,8 @@ export function findActiveRunIds(events = [], options = {}) {
         Math.max(latestTimestampByInvocation.get(invocationId) || 0, timestamp),
       );
     }
-    const status = eventRunStatus(event);
-    if (!status) {
+    const status = sessionEventRunStatus(event);
+    if (!status || RUN_TERMINAL_STATUSES.has(latestStatusByInvocation.get(invocationId))) {
       continue;
     }
     latestStatusByInvocation.set(invocationId, status);

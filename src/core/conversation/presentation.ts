@@ -9,12 +9,14 @@ import type {
   ConversationTimelineEntry,
 } from './types.js';
 import { mergeA2uiMessages } from '../a2ui/history.js';
+import { planSteps } from './plan.js';
 import { findA2uiActivityOwner, type A2uiActivityOwner } from '../a2ui/transcript.js';
 
 const SUPPORTED_SCHEMAS: Partial<Record<ConversationItemKind, string>> = {
   user_message: 'conversation.item.user_message/v1',
   assistant_text: 'conversation.item.assistant_text/v1',
   reasoning: 'conversation.item.reasoning/v1',
+  plan: 'conversation.item.plan/v1',
   tool_call: 'conversation.item.tool-call/v1',
   agent: 'conversation.item.agent/v1',
   approval: 'conversation.item.approval/v1',
@@ -27,15 +29,6 @@ function itemLifecycleTerminal(item: ConversationItem): boolean {
   return item.lifecycle === 'completed' || item.lifecycle === 'failed';
 }
 
-const FAILED_RUN_STATUSES = new Set([
-  'aborted',
-  'canceled',
-  'cancelled',
-  'failed',
-  'incomplete',
-  'interrupted',
-]);
-
 /**
  * Return a run-level terminal state only for an explicit run status.
  *
@@ -43,18 +36,34 @@ const FAILED_RUN_STATUSES = new Set([
  * approval, usage report, or provider notification must never unlock the
  * composer while the containing run is still active.
  */
-export function conversationTerminalStatus(
+export function conversationTerminalReason(
   item: ConversationItem,
-): 'completed' | 'failed' | undefined {
+): ConversationPresentation['terminalReason'] {
   if (item.parentItemId || item.nativeRef.parentScopeId || item.nativeRef.parent_scope_id) return undefined;
   if ((item.kind !== 'progress' && item.kind !== 'error')
     || !itemLifecycleTerminal(item)) return undefined;
+  // Structured input also uses the progress kind. Its completed response
+  // must never settle the enclosing run.
+  if (item.payloadSchemaRef && item.payloadSchemaRef !== `conversation.item.${item.kind}/v1`) return undefined;
   const status = typeof item.payload.status === 'string'
     ? item.payload.status.toLowerCase()
     : '';
-  if (status === 'completed') return 'completed';
-  if (FAILED_RUN_STATUSES.has(status)) return 'failed';
+  if (status === 'completed' || status === 'failed') return status;
+  if (['aborted', 'canceled', 'cancelled'].includes(status)) return 'cancelled';
+  if (status === 'incomplete' || status === 'interrupted') return 'interrupted';
   return undefined;
+}
+
+export function conversationTerminalStatus(
+  item: ConversationItem,
+): ConversationPresentation['terminalStatus'] {
+  const reason = conversationTerminalReason(item);
+  return reason && (reason === 'completed' ? 'completed' : 'failed');
+}
+
+function isStop(item: ConversationItem): boolean {
+  const reason = conversationTerminalReason(item);
+  return reason === 'cancelled' || reason === 'interrupted';
 }
 
 function schemaSupported(item: ConversationItem): boolean {
@@ -121,6 +130,12 @@ function payloadString(item: ConversationItem, field: string): string | null {
 }
 
 function presentationKey(item: ConversationItem, scopeOverride?: string): string {
+  // Each turn/plan/updated snapshot has a fresh item ID. Keep the original
+  // timeline position while replacing only this turn's step list.
+  if (item.kind === 'plan' && planSteps(item.payload.steps)) {
+    const scope = item.nativeRef.scopeId || item.nativeRef.scope_id || item.nativeRef.runId;
+    if (scope) return `plan:${JSON.stringify([item.runId, scope])}`;
+  }
   if (item.kind === 'tool_call') {
     const callId = payloadString(item, 'callId');
     if (callId) return `tool:${JSON.stringify([item.runId, scopeOverride ?? (item.nativeRef.scopeId || item.nativeRef.scope_id || ''), callId])}`;
@@ -296,7 +311,15 @@ export function projectConversationItems(
     }
     visible = root.filter(item => item.kind !== 'assistant_text' || Boolean(rootTerminal));
   }
-  const supported = visible.filter(schemaSupported);
+  // A retry may append another receipt with a new event id. A second
+  // root status for the same run must not replace its first terminal fact.
+  const settled = new Set<string>();
+  const supported = visible.filter(schemaSupported).filter(item => {
+    if (!conversationTerminalReason(item)) return true;
+    if (settled.has(item.runId)) return false;
+    settled.add(item.runId);
+    return true;
+  });
   const unsupported = visible.filter((item) => !schemaSupported(item));
   const textKinds: ReadonlySet<ConversationItemKind> = new Set([
     'user_message',
@@ -315,13 +338,14 @@ export function projectConversationItems(
     ...supported.filter((item) => item.kind === 'unknown'),
     ...unsupported,
   ];
-  const failures = supported.filter((item) => item.kind === 'error');
+  const failures = supported.filter(item => item.kind === 'error' && !isStop(item));
+  const runId = visible.at(-1)?.runId || '';
   const terminalItem = [...supported].reverse().find((item) => (
-    conversationTerminalStatus(item) !== undefined
+    item.runId === runId && conversationTerminalStatus(item) !== undefined
   ));
 
   return {
-    timeline: projectTimeline(supported.filter((item) => item.kind !== 'progress')),
+    timeline: projectTimeline(supported.filter((item) => item.kind !== 'progress' || isStop(item))),
     output: textSummary('assistant_text'),
     reasoning: textSummary('reasoning'),
     textItems,
@@ -353,7 +377,9 @@ export function projectConversationItems(
         failed: true,
       })),
     ],
-    runId: visible.at(-1)?.runId || '',
+    runId,
+    ...(settled.size ? { terminalRunIds: [...settled] } : {}),
+    terminalReason: terminalItem ? conversationTerminalReason(terminalItem) : undefined,
     terminalStatus: terminalItem ? conversationTerminalStatus(terminalItem) : undefined,
   };
 }

@@ -12,8 +12,8 @@ import {
 export class ResponsesProtocol implements StreamProtocol {
   readonly id = 'responses';
 
-  createState(): Record<string, unknown> {
-    return createResponsesStreamState() as Record<string, unknown>;
+  createState(isApprovalClosed?: (id: string, runId?: string) => boolean): Record<string, unknown> {
+    return { ...createResponsesStreamState({ includeTextItemIds: true }), isApprovalClosed };
   }
 
   /**

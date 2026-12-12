@@ -5,6 +5,7 @@ import { ChatMessageList } from '../components/chat/ChatMessageList.js';
 import type { Message } from '../components/chat/types.js';
 import type { RunActivity } from '../stores/streaming.js';
 import { runProgressLabel } from '../utils/run-progress.js';
+import { interactionFromSessionEvent } from '../core/interaction/adapters/session-events.js';
 import { authorizationInteraction } from '../core/mcp-authorization/normalize.js';
 import { MCP_AUTHORIZATION_CAPABILITY } from '../core/mcp-authorization/contract.js';
 
@@ -20,6 +21,21 @@ const label = (overrides: Partial<Parameters<typeof runProgressLabel>[0]> = {}) 
   runProgressLabel({ isStreaming: true, activity, messages, ...overrides });
 
 describe('minimal trailing run feedback', () => {
+  it('leaves submission progress to the tray unless another decision is actionable', () => {
+    const request = interactionFromSessionEvent({ family: 'interaction', session_id: 'session',
+      event_type: 'interaction.requested', payload: { interaction_id: 'a', run_id: 'current', kind: 'approval' } })!;
+    const pending = { ...request, runId: 'current', status: 'resolving' as const };
+    const waiting = { ...activity, phase: '等待人工确认' };
+    for (const extensions of [{}, { submit_command_id: 'c' }, { submit_command_id: 'c', submit_processing: true }]) {
+      expect(label({ activity: waiting, interactions: [{ ...pending, extensions }] })).toBeNull();
+    }
+    for (const status of ['pending', 'failed'] as const) {
+      expect(label({ interactions: [pending, { ...pending, status, interactionId: 'b' }] }))
+        .toBe('等待你的确认…');
+    }
+    expect(label({ activity: waiting, interactions: [{ ...pending, runId: 'other' }] })).toBe('等待你的确认…');
+  });
+
   it('does not describe internal credential reuse as waiting for the user', () => {
     const auth = authorizationInteraction({ schema: MCP_AUTHORIZATION_CAPABILITY.schema,
       capability_digest: MCP_AUTHORIZATION_CAPABILITY.digest, wait_id: 'wait', run_id: 'current',

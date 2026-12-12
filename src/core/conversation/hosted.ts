@@ -1,3 +1,4 @@
+import { conversationTerminalReason } from './presentation.js';
 import { safeRuntimeToolOutput, safeToolValue } from './safe-tool-value.js';
 /**
  * Hosted UI presentation bridge for an already-reduced canonical snapshot.
@@ -11,6 +12,7 @@ import type { Message } from '../../components/chat/types.js';
 import type { ProcessingBlock } from '../run/blocks.js';
 import type { Interaction } from '../interaction/types.js';
 import { jsonValue } from '../../types/json-value.js';
+import { planSteps } from './plan.js';
 import type {
   ConversationItem,
   ConversationStreamResult,
@@ -317,6 +319,8 @@ export function projectConversationStreamForHostedUi(
   result: ConversationStreamResult,
 ): HostedConversationProjection {
   const presentation = result.presentation;
+  const endedRuns = new Set(presentation.terminalRunIds
+    ?? (presentation.terminalStatus ? [result.runId] : []));
   const textById = new Map(presentation.textItems.map((entry) => [entry.id, entry]));
   const toolIds = new Set(presentation.toolItems.map((entry) => entry.itemId));
   const approvalIds = new Set(presentation.approvalItems.map((entry) => entry.itemId));
@@ -334,6 +338,17 @@ export function projectConversationStreamForHostedUi(
   // raw state here would reintroduce duplicate cards in Hosted UI.
   for (const entry of presentation.timeline) {
     const { item } = entry;
+    if (item.kind === 'plan') {
+      const steps = planSteps(item.payload.steps);
+      const content = steps
+        ? steps.map(entry => entry.step).join('\n')
+        : typeof item.payload.text === 'string' ? item.payload.text : '';
+      if (content.trim()) messages.push({
+        ...messageBase(item), role: 'system', content,
+        plan: { steps, ...(endedRuns.has(item.runId) ? { runEnded: true } : {}) },
+      });
+      continue;
+    }
     if (item.kind === 'agent') {
       if (!entry.children) { messages.push(fallbackMessage(item, 'Remote agent', String(item.payload.status || 'submitted'))); continue; }
       const childResult = {...result, presentation:{...presentation, timeline:entry.children || []}};
@@ -357,8 +372,7 @@ export function projectConversationStreamForHostedUi(
       continue;
     }
     if (toolIds.has(item.itemId)) {
-      messages.push(toolMessage(item, Boolean(presentation.terminalStatus)
-        && item.runId === result.runId));
+      messages.push(toolMessage(item, endedRuns.has(item.runId)));
       continue;
     }
     if (approvalIds.has(item.itemId) || structuredInputIds.has(item.itemId)) {
@@ -425,6 +439,16 @@ export function projectConversationStreamForHostedUi(
               ? 'The artifact failed to generate or its URI is not a safe HTTP(S) link.'
               : 'The artifact URI is not a safe HTTP(S) link.',
           ));
+      continue;
+    }
+    const reason = conversationTerminalReason(item);
+    if (reason === 'cancelled' || reason === 'interrupted') {
+      messages.push({
+        ...messageBase(item),
+        role: 'system',
+        status: reason === 'cancelled' ? 'cancelled' : 'failed',
+        content: reason === 'cancelled' ? '本次运行已取消' : '本次运行已中断',
+      });
       continue;
     }
     const fallback = fallbackById.get(item.itemId);

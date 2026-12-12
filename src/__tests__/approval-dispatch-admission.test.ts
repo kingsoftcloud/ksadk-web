@@ -59,9 +59,14 @@ beforeEach(() => {
 });
 
 describe('legacy approval transport admission', () => {
-  it('does not confirm a kernel receipt that arrives after disconnect', async () => {
+  it.each([true, false])('ignores late kernel receipts after disconnect (reader honours cancel: %s)', async honoursCancel => {
     let controller!: ReadableStreamDefaultController<Uint8Array>;
     const body = new ReadableStream<Uint8Array>({ start(value) { controller = value; } });
+    const reader = body.getReader();
+    const cancel = vi.spyOn(reader, 'cancel');
+    // A bridge may accept cancellation yet still deliver the in-flight receipt.
+    if (!honoursCancel) cancel.mockResolvedValue(undefined);
+    vi.spyOn(body, 'getReader').mockReturnValue(reader);
     const subscribeSessionEvents = vi.fn();
     const engine = new RunEngineImpl({
       runAgent: vi.fn().mockResolvedValue(body), subscribeSessionEvents,
@@ -76,10 +81,15 @@ describe('legacy approval transport admission', () => {
     await vi.waitFor(() => expect(engine.stage).toBe('streaming'));
     expect(admitted).not.toHaveBeenCalled();
     engine.disconnect();
-    controller.enqueue(new TextEncoder().encode(JSON.stringify({
-      Code: 0, Data: { ReceiptStatus: 'accepted', CommandId: 'command-a' },
-    })));
-    controller.close();
+    expect(cancel).toHaveBeenCalledOnce();
+    if (honoursCancel) {
+      await reader.closed;
+    } else {
+      controller.enqueue(new TextEncoder().encode(JSON.stringify({
+        Code: 0, Data: { ReceiptStatus: 'accepted', CommandId: 'command-a' },
+      })));
+      controller.close();
+    }
     await vi.waitFor(() => expect(admitted).toHaveBeenCalledWith(false));
     expect(admitted).toHaveBeenCalledOnce();
     expect(subscribeSessionEvents).not.toHaveBeenCalled();

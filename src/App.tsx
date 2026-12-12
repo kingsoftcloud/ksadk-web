@@ -547,6 +547,7 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
           thinkingEnabled={thinkingEnabled}
           runtimeCapabilityMatrix={uiCapabilities.RuntimeCapabilityMatrix}
           pendingInteractions={pendingInteractions}
+          onCheckInteraction={loadSession}
           mcpAuthorization={api.mcpAuthorization}
           onRespondInteraction={(input) => {
             void respondInteraction(input);

@@ -490,3 +490,42 @@ it('preserves execution rejection for correlation with an interaction receipt', 
       Content: { command_id: 'cmd-1', reason: 'runtime_interaction_unavailable' },
     });
 });
+
+it('isolates repeated part and item names by run and graph scope', () => {
+  const translator = new KernelRunEventTranslator('session');
+  const frame = (seq: number, run_id: string, scope_id: string, text: string) => ({
+    family: 'runtime', event_type: 'item.updated', seq, run_id, scope_id,
+    item_id: 'message', item_kind: 'message', op: 'append', event_id: 'e' + seq,
+    update: { content_type: 'text', part_id: 'body', text },
+  });
+  const first = frame(1, 'one', 'root', 'A');
+  const messages = [
+    first, frame(2, 'two', 'root', 'B'), frame(3, 'one', 'child', 'C'),
+    first, frame(4, 'one', 'root', 'D'),
+  ].map(f => translator.translate(f)).filter(Boolean);
+  expect(messages.map(e => e?.Content)).toEqual(['A', 'B', 'C', 'AD'].map(text => ({parts:[{text}]})));
+});
+
+it('keeps the right tool name when runs and child scopes reuse a call ID', () => {
+  const translator = new KernelRunEventTranslator('session');
+  const calls = [
+    { run_id: 'one', scope_id: 'root', name: 'review' },
+    { run_id: 'two', scope_id: 'root', name: 'summarize' },
+    { run_id: 'one', scope_id: 'child', name: 'check' },
+  ];
+  const base = { family: 'runtime', item_id: 'item' };
+  const call_id = 'shared';
+  for (const [i, { name, ...scope }] of calls.entries()) {
+    translator.translate({
+      ...base, ...scope, seq: i + 1, event_type: 'item.started', item_kind: 'tool_call',
+      initial: { parts: [{ content_type: 'tool_call', name, call_id, arguments: {} }] },
+    });
+  }
+  for (const [i, { name, ...scope }] of calls.entries()) {
+    const result = translator.translate({
+      ...base, ...scope, seq: i + 4, event_type: 'item.completed', item_kind: 'tool_result',
+      snapshot: { parts: [{ content_type: 'tool_result', call_id, result: 'ok' }] },
+    });
+    expect(result).toMatchObject({ EventType: 'tool_result', Metadata: { tool_name: name, call_id } });
+  }
+});

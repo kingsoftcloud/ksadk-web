@@ -21,6 +21,7 @@ export type PreviewImageSize = {
 type DeferredToolPayload = { key: string; read: ReadHistoryContent };
 
 export type Message = {
+  plan?: { steps?: import('../../core/conversation/plan.js').PlanStep[]; runEnded?: boolean };
   /** Fetch a body omitted from a bounded history page only when expanded. */
   readHistoryContent?: ReadHistoryContent;
   historyContentKey?: string;

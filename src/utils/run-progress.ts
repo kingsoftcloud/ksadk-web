@@ -27,7 +27,11 @@ export function runProgressLabel({
 
   const runId = activity?.runId;
   const currentInteractions = interactions.filter(item => !runId || item.runId === runId);
-  if (currentInteractions.some(isUserPendingInteraction)) return '等待你的确认…';
+  const visible = currentInteractions.filter(isUserPendingInteraction);
+  if (visible.some(item => item.status !== 'resolving')) return '等待你的确认…';
+  // The tray already announces submission progress. A cached pause or wait
+  // phase must not prompt for the same decision a second time.
+  if (visible.length) return null;
   // A native OAuth checkpoint can interrupt AG-UI without requesting user input.
   // Keep that internal handoff out of both the tray and the trailing feedback.
   if (currentInteractions.some(item => item.status === 'pending'

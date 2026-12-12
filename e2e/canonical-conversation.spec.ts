@@ -1,4 +1,6 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 
 const FIXTURE_ORIGIN = 'http://127.0.0.1:4182';
 const APPROVAL_ID = 'approval-shell-1';
@@ -58,6 +60,44 @@ async function attachThroughComposer(
 test.beforeEach(async ({ request }) => {
   const response = await request.post(`${FIXTURE_ORIGIN}/__fixture/reset`);
   expect(response.ok()).toBe(true);
+});
+
+test('Python plan snapshots update in place across a reconnect and stay separate from the answer', async ({ page }, testInfo) => {
+  const events = readFileSync(resolve('src/__tests__/fixtures/plan-replay.jsonl'), 'utf8')
+    .trim().split('\n').map(line => ({
+      ...JSON.parse(line).projected, sessionId: 'canonical-fixture-session',
+    }));
+  const frame = (index: number, conversationItem: unknown) =>
+    `id: ${index}\ndata: ${JSON.stringify({ conversationItem })}\n\n`;
+  const finalItem = (kind: string, payload: object) => ({
+    ...events[1], kind, itemId: kind, sourceEventIds: [kind], nativeRef: {},
+    capabilityRef: undefined, payloadSchemaRef: `conversation.item.${kind}/v1`, payload,
+  });
+  await page.route('**/conversation:stream', route => route.fulfill({
+    contentType: 'text/event-stream', body: frame(1, events[0]) + frame(2, events[1]),
+  }));
+  await page.route('**/runs/run/events*', route => route.fulfill({
+    contentType: 'text/event-stream',
+    body: events.slice(1).map((event, i) => frame(i + 2, event)).join('')
+      + frame(9, finalItem('assistant_text', { text: '已生成摘要' }))
+      + frame(10, finalItem('progress', { status: 'completed' })),
+  }));
+  await openCanonicalHostedUi(page);
+  const composer = page.locator('textarea[placeholder^="发送消息"]');
+  await composer.fill('核对执行计划');
+  await composer.press('Enter');
+  const plan = page.getByRole('region', { name: '执行计划' }).filter({ hasText: '整理输入' });
+  await expect(plan).toHaveCount(1);
+  await expect(plan).toContainText('2 / 3 已完成');
+  await expect(plan).toContainText('运行结束前的最后进度');
+  await expect(plan.getByRole('listitem').filter({ hasText: '未确认完成' })).toContainText('生成摘要');
+  await expect(plan).not.toContainText('进行中');
+  await expect(page.getByText('拟定执行方案', { exact: true })).toHaveCount(1);
+  await expect(page.getByText('已生成摘要', { exact: true })).toHaveCount(1);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(plan).toBeVisible();
+  expect(await plan.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await page.screenshot({ path: testInfo.outputPath('plan-mobile.png') });
 });
 
 test('canonical Hosted UI survives replay and hides additive events safely', async ({ page, request }) => {

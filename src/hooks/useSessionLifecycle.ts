@@ -45,7 +45,7 @@ import {
   createSessionEventCursor,
   readDshRunStatus,
 } from '../utils/session-event-history.js';
-import { ingestLegacyApprovalHistory, ingestSessionEventRecord } from '../core/interaction/index.js';
+import { ingestLegacyApprovalHistory, ingestSessionEventRecord, sharedInteractionStore } from '../core/interaction/index.js';
 import type { Interaction } from '../core/interaction/types.js';
 import { decodeAgentStatusSnapshot } from '../types/agent-control.js';
 
@@ -478,6 +478,9 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       // from that run's boundary so its descriptor precedes remote children;
       // reconnects then keep the last observed cursor and the same reducer.
       let afterSeqId = nativeRecovery || (frames.length > 0 && !includesRunStart) ? 0 : options.afterSeqId;
+      // The first local approval can precede any history read. A subscription
+      // from zero already contains the complete canonical prefix in that case.
+      const replayFromStart = afterSeqId === 0;
       const isCurrentSubscription = () => (
         responsesStreamRef?.current?.(options.sessionId)?.runId !== options.invocationId &&
         runSubscriptionAbortRef.current === controller
@@ -488,7 +491,8 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       const sessionCursor = createSessionEventCursor();
       let reconnecting = false;
       const applyEvent = (event: SessionEventRecord) => {
-        if (event.InvocationId && event.InvocationId !== options.invocationId) return;
+        // A stale wrapped row cannot establish a new public/native alias.
+        if (terminalStatusSeen || (event.SeqId && event.SeqId <= afterSeqId) || !replay.accepts(event)) return;
         const envelopeSeq = (event as { seq?: unknown }).seq;
         if (typeof envelopeSeq === 'number') sessionCursor.accept(event);
         const seq = typeof envelopeSeq === 'number' ? envelopeSeq : Number(event.SeqId || 0);
@@ -497,9 +501,10 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         useStreamingStore.getState().updateActivity({
           sessionId: options.sessionId, status: 'running', phase: '正在处理', countEvent: false,
         });
-        const transcriptOwned = (nativeRecovery || itemsHistory) && replay(event, seq < visibleThrough ? undefined : result => {
+        const transcriptOwned = (replayFromStart || itemsHistory) && replay(event, seq < visibleThrough ? undefined : result => {
           dispatchRunEventToStores({
             type: 'conversation_snapshot', sessionId: options.sessionId, result,
+            ...(result.runId !== options.invocationId ? { replacesInvocationId: options.invocationId } : {}),
           });
         });
         dispatchRunEventToStores({ type: 'stream_event', sessionId: options.sessionId, event, transcriptOwned });
@@ -776,7 +781,11 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       }
       resetCompaction();
       let visibleBaseline = useMessageStore.getState().messages;
-      runSubscriptionAbortRef.current?.abort();
+      // Relinquish ownership before aborting. A refresh supersedes the old
+      // observer and its cancellation callback must not stop the live run.
+      const previousSubscription = runSubscriptionAbortRef.current;
+      runSubscriptionAbortRef.current = null;
+      previousSubscription?.abort();
       const canResume = capabilities.RunLifecycle.Enabled && capabilities.RunLifecycle.Resume;
       const transport = resolveHostedChatTransport(capabilities);
       const dshReplay = isReplayableDshTransport(transport);
@@ -1174,8 +1183,13 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
             const observer = runSubscriptionAbortRef.current;
             if (observer && !observer.signal.aborted) return;
             const status = String(session.ActiveRunStatus || '').toLowerCase();
+            const followingSubmission = (status === 'waiting_input' || status === 'waiting')
+              && sharedInteractionStore.listAll(sessionId).some(record =>
+                record.runId === session.ActiveInvocationId && record.status === 'resolving'
+                && Boolean(record.extensions.submit_command_id));
             const isActive = !!session.ActiveInvocationId && (
               ACTIVE_RUN_STATUSES.has(status)
+              || followingSubmission
               || (status === '' && isRecentlyUpdatedSession(session))
             );
             if (!isActive && refreshAfterKernelAdvance && result.kernelSeq !== undefined

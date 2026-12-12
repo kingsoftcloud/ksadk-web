@@ -20,7 +20,9 @@ import type { StreamAction } from '../stream/types.js';
 import { createProtocol } from '../stream/index.js';
 import { shouldStopReadingRunStream } from '../../utils/stream-control.js';
 import { sessionEventRunStatus } from '../../utils/session-events.js';
+import { isInputInterrupt } from '../../utils/run-state.js';
 import { parseSseChunk, splitSseBuffer } from '../transport/sse-parser.js';
+import { cancelReaderOnAbort } from '../transport/abort-reader.js';
 import type { SessionEventRecord } from '../../types/session-events.js';
 import { getErrorMessage } from '../../utils/error.js';
 import { ApiError, CancelledError } from '../../api/errors.js';
@@ -125,15 +127,8 @@ function activityForTransportEvent(eventName: string, data: unknown): { phase: s
   if (eventType.includes('output_text') || eventType.includes('content_part')) {
     return { phase: '生成回复内容', status: 'running' };
   }
-  if (eventType === 'response.completed') {
-    return { phase: '运行完成', status: 'completed' };
-  }
-  if (eventType === 'response.failed') {
-    return { phase: '运行失败', status: 'failed' };
-  }
-  if (eventType === 'response.incomplete') {
-    return { phase: '运行中断', status: 'failed' };
-  }
+  // The caller emits one final activity after validating the response
+  // identity and projecting every pending approval in the closing snapshot.
   return null;
 }
 
@@ -147,13 +142,13 @@ function createInvocationId(): string {
 
 const VALID_TRANSITIONS: Record<RunStage, RunStage[]> = {
   idle: ['creating-session', 'uploading-files', 'connecting', 'error'],
-  'creating-session': ['uploading-files', 'connecting', 'error', 'idle'],
-  'uploading-files': ['connecting', 'error', 'idle'],
-  connecting: ['streaming', 'error', 'idle'],
+  'creating-session': ['uploading-files', 'connecting', 'stopping', 'error', 'idle'],
+  'uploading-files': ['connecting', 'stopping', 'error', 'idle'],
+  connecting: ['uploading-files', 'streaming', 'recovering', 'completing', 'stopping', 'error', 'idle'],
   streaming: ['completing', 'stopping', 'recovering', 'error'],
   stopping: ['cancelled', 'idle'],
   completing: ['idle'],
-  recovering: ['connecting', 'streaming', 'error', 'idle'],
+  recovering: ['connecting', 'streaming', 'completing', 'stopping', 'error', 'idle'],
   error: ['connecting', 'idle'],
   cancelled: ['idle'],
 };
@@ -379,6 +374,7 @@ export class RunEngineImpl implements RunEngine {
 
     const operationEpoch = ++this.operationEpoch;
     this.abortController = new AbortController();
+    const signal = this.abortController.signal;
     this.activeSessionId = draft.sessionId || null;
     this.invocationId = '';
     this.recordCursor(0);
@@ -401,6 +397,7 @@ export class RunEngineImpl implements RunEngine {
         if (!sessionId) {
           sessionId = await this.createSession(draft);
         }
+        signal.throwIfAborted();
 
         if (!sessionId) throw new Error('运行时未返回会话身份，请确认创建结果后重试。');
         this.activeSessionId = sessionId;
@@ -413,6 +410,7 @@ export class RunEngineImpl implements RunEngine {
         const conversationBootstrap = !isResponsesResume
           ? await this.getConversationBootstrap(sessionId)
           : null;
+        signal.throwIfAborted();
         if (conversationBootstrap && this.config.conversationClient) {
           const input = await this.buildCanonicalConversationInput(
             conversationBootstrap,
@@ -420,6 +418,7 @@ export class RunEngineImpl implements RunEngine {
             invocationId,
             draft,
           );
+          signal.throwIfAborted();
           this.setStage('connecting');
           this.emit({
             type: 'activity',
@@ -439,6 +438,7 @@ export class RunEngineImpl implements RunEngine {
             input,
             signal: this.abortController?.signal,
             onUpdate: (snapshot) => {
+              if (signal.aborted || this.operationEpoch !== operationEpoch) return;
               if (snapshot.runId) {
                 this.publishInvocation(snapshot.runId);
                 draft.onInvocationCreated?.(snapshot.runId);
@@ -452,6 +452,21 @@ export class RunEngineImpl implements RunEngine {
             },
           });
           if (this.operationEpoch !== operationEpoch) return;
+          signal.throwIfAborted();
+          const reason = result.presentation.terminalReason;
+          if (reason === 'cancelled' || reason === 'interrupted') {
+            settlement = reason === 'cancelled' ? 'cancelled' : 'unknown';
+            if (reason === 'cancelled') {
+              this.setStage('stopping');
+              this.setStage('cancelled');
+            } else {
+              this.setStage('completing');
+            }
+            this.emit({ type: 'activity', phase: reason === 'cancelled' ? '运行已取消' : '运行已中断',
+              status: 'stopped', countEvent: false });
+            this.emit({ type: 'stream_ended', sessionId, runId: result.runId });
+            return;
+          }
           if (result.presentation.terminalStatus === 'failed') {
             settlement = 'failed';
             this.setStage('error');
@@ -476,6 +491,7 @@ export class RunEngineImpl implements RunEngine {
         }
 
         const fileParts = await this.uploadFiles(draft, isResponsesResume);
+        signal.throwIfAborted();
 
         this.setStage('connecting');
         this.emit({ type: 'activity', phase: '连接运行时', status: 'connecting', countEvent: false });
@@ -484,7 +500,6 @@ export class RunEngineImpl implements RunEngine {
           : resolveRunAgentApiFormat({ agentFramework: this.config.agentFramework, apiFormats: this.config.apiFormats });
 
         const protocol = createProtocol(apiFormat);
-        const protocolState = protocol.createState();
 
         const hostedTransport = this.config.hostedChatTransport;
         const useAgui = !isResponsesResume
@@ -496,7 +511,6 @@ export class RunEngineImpl implements RunEngine {
           this.setStage('streaming');
           this.emit({ type: 'activity', phase: '等待 AG-UI 输出', status: 'waiting', countEvent: false });
           let commandId: string | undefined;
-          const signal = this.abortController?.signal;
           // Durable AG-UI snapshots already use the history item IDs. Keep
           // that reader across navigation. Only wire-only turns need to
           // hand off to command replay to avoid appending a second lane.
@@ -524,6 +538,7 @@ export class RunEngineImpl implements RunEngine {
             }
           });
           let status: string | undefined;
+          let pendingInterrupt = false;
           try {
             const result = await aguiClient.run(draft.text, invocationId, observerSignal, admitted => {
               commandId = admitted;
@@ -532,6 +547,7 @@ export class RunEngineImpl implements RunEngine {
               if (canHandoff && leftSession) observer.abort();
             });
             status = observer.signal.aborted ? 'incomplete' : result.status;
+            pendingInterrupt = result.pendingInterruptIds.some(id => Boolean(id));
           } catch (error) {
             if (!commandId || signal?.aborted || !this.config.kernelCommandEventsEnabled) throw error;
             status = 'incomplete';
@@ -540,6 +556,7 @@ export class RunEngineImpl implements RunEngine {
             unsubscribeIdentity();
           }
           if (this.operationEpoch !== operationEpoch) return;
+          signal.throwIfAborted();
           if (status === 'incomplete' && commandId && this.config.kernelCommandEventsEnabled) {
             this.setStage('recovering');
             this.emit({ type: 'activity', phase: observer.signal.aborted ? '正在同步任务进展' : '网络异常，尝试重连', status: 'waiting', countEvent: false });
@@ -554,18 +571,28 @@ export class RunEngineImpl implements RunEngine {
               { invocationId, optimisticMessageId: draft.optimisticMessageId },
             );
             if (this.operationEpoch !== operationEpoch) return;
+            signal.throwIfAborted();
             if (recovered.awaitingInput || recovered.outcomeUnknown) {
-              settlement = recovered.awaitingInput ? 'awaiting-input' : 'unknown';
+              settlement = this.endObservation(Boolean(recovered.awaitingInput));
               return;
             }
             status = recovered.terminalStatus;
+            if (status === 'interrupted') {
+              settlement = this.endObservation(false);
+              return;
+            }
             if (status && status !== 'cancelled' && this.invocationId) {
               draft.onRecovered?.(sessionId, this.invocationId);
             }
           }
-          if (status === 'interrupted' || status === 'cancelled' || status === 'canceled') {
+          if (status === 'interrupted' || status === 'incomplete') {
+            settlement = this.endObservation(status === 'interrupted' && pendingInterrupt);
+            return;
+          }
+          if (status === 'cancelled' || status === 'canceled') {
             settlement = 'cancelled';
             this.setStage('completing');
+            this.emit({ type: 'activity', phase: '运行已取消', status: 'stopped', countEvent: false });
             this.emit({ type: 'stream_ended' });
             return;
           }
@@ -599,7 +626,8 @@ export class RunEngineImpl implements RunEngine {
         });
         if (this.operationEpoch !== operationEpoch || this.abortController?.signal.aborted) {
           reportDispatch(false);
-          await stream.cancel();
+          settlement = 'cancelled';
+          void stream.cancel().catch(() => {});
           return;
         }
         admittedResponses = apiFormat === 'responses' && !this.config.kernelSessionEventsEnabled;
@@ -611,10 +639,11 @@ export class RunEngineImpl implements RunEngine {
 
         // AgentKernel path: RunAgent answers with a control receipt (JSON);
         // run output arrives on SubscribeSessionEvents as raw kernel frames.
-        const peeked = await peekKernelReceipt(stream);
+        const peeked = await peekKernelReceipt(stream, signal);
         if (this.operationEpoch !== operationEpoch || this.abortController?.signal.aborted) {
           reportDispatch(false);
-          await peeked.stream.cancel();
+          settlement = 'cancelled';
+          void peeked.stream.cancel().catch(() => {});
           return;
         }
         if (this.config.kernelSessionEventsEnabled) {
@@ -633,9 +662,10 @@ export class RunEngineImpl implements RunEngine {
         } else {
           const wire = apiFormat === 'responses' ? { runId: invocationId, messageId: assistantMessageId } : undefined;
           this.activeResponsesStream = wire;
-          streamResult = await this.consumeStream(peeked.stream, protocol, protocolState, assistantMessageId, invocationId);
+          streamResult = await this.consumeStream(peeked.stream, protocol, assistantMessageId, invocationId);
         }
         if (this.operationEpoch !== operationEpoch) return;
+        signal.throwIfAborted();
 
         if (streamResult.awaitingInput) {
           settlement = 'awaiting-input';
@@ -650,6 +680,14 @@ export class RunEngineImpl implements RunEngine {
           this.setStage('recovering');
           this.emit({ type: 'activity', phase: '运行状态待确认', status: 'waiting',
             detail: '事件连接暂不可用，请查看原任务状态；不会自动重新执行。', countEvent: false });
+          return;
+        }
+
+        if (streamResult.terminalStatus === 'interrupted') {
+          settlement = 'unknown';
+          this.setStage('completing');
+          this.emit({ type: 'activity', phase: '运行已中断', status: 'stopped', countEvent: false });
+          this.emit({ type: 'stream_ended' });
           return;
         }
 
@@ -747,14 +785,15 @@ export class RunEngineImpl implements RunEngine {
   }
 
   stop(): void {
-    if (this._stage === 'idle') return;
+    void this.stopCurrentRun();
+  }
+
+  private async stopCurrentRun(): Promise<void> {
+    if (['idle', 'stopping', 'cancelled', 'completing'].includes(this._stage)) return;
     this.setStage('stopping');
     const invocationId = this.invocationId;
-    if (invocationId && this.activeSessionId) {
-      void this.api.cancelRun(this.config.agentId, this.activeSessionId, invocationId).catch((err) => {
-        console.warn('[RunEngine] cancelRun on stop failed:', err);
-      });
-    }
+    const sessionId = this.activeSessionId;
+    const agentId = this.config.agentId;
     this.abortController?.abort();
     this.aguiClient?.abort();
     this.stopActivity(
@@ -770,6 +809,15 @@ export class RunEngineImpl implements RunEngine {
         ? '已请求取消本次运行。'
         : '已停止接收本次输出；如果运行时不支持取消，后台执行可能仍会继续。',
     });
+    // All local teardown belongs to this owner. A slow CancelRun response
+    // must never stop a newer invocation or issue another cancellation.
+    if (invocationId && sessionId) {
+      try {
+        await this.api.cancelRun(agentId, sessionId, invocationId);
+      } catch (error) {
+        console.warn('[RunEngine] cancelRun on stop failed:', error);
+      }
+    }
   }
 
   disconnect(): void {
@@ -786,14 +834,8 @@ export class RunEngineImpl implements RunEngine {
   }
 
   async cancelRemote(invocationId: string): Promise<void> {
-    try {
-      if (this.activeSessionId) {
-        await this.api.cancelRun(this.config.agentId, this.activeSessionId, invocationId);
-      }
-    } catch (err) {
-      console.warn('[RunEngine] cancelRemote failed:', err);
-    }
-    this.stop();
+    if (!invocationId || invocationId !== this.invocationId) return;
+    await this.stopCurrentRun();
   }
 
   async resumeRun(params: {
@@ -820,9 +862,7 @@ export class RunEngineImpl implements RunEngine {
       let subscriptionAvailable = true;
       // The original Responses stream has no item reducer. Replay its admitted
       // invocation from the beginning once, then keep both state and cursor.
-      const replay = params.afterSeqId === 0
-        ? createRunReplay(params.sessionId, params.invocationId, this.config.presentationProfile ?? 'flat-v1')
-        : undefined;
+      const replay = createRunReplay(params.sessionId, params.invocationId, this.config.presentationProfile ?? 'flat-v1');
       for (const delay of delays) {
         await waitForRunReconnect(delay, controller.signal);
         if (params.reconnect) await waitWhileOffline(controller.signal);
@@ -839,7 +879,7 @@ export class RunEngineImpl implements RunEngine {
             }
           }
           if (!terminalStatus && params.reconnect && ownsRun() && !controller.signal.aborted) {
-            terminalStatus = await this.readRecoveredRunStatus(params, controller.signal);
+            terminalStatus = await this.readRecoveredRunStatus(params.sessionId, replay, controller.signal);
           }
           if (terminalStatus) break;
         } catch (error) {
@@ -852,7 +892,12 @@ export class RunEngineImpl implements RunEngine {
       }
 
       if (!ownsRun() || controller.signal.aborted) return 'cancelled';
-      if (terminalStatus) this.setStage('completing');
+      if (terminalStatus === 'waiting_input') {
+        const outcome = this.endObservation(true);
+        params.onSessionReloadNeeded?.();
+        return outcome;
+      }
+      this.setStage(terminalStatus ? 'completing' : 'recovering');
       if (terminalStatus === 'cancelled' || terminalStatus === 'canceled' || terminalStatus === 'aborted') {
         this.emit({ type: 'activity', phase: '后台长任务已取消', status: 'stopped', countEvent: false });
       } else if (terminalStatus === 'interrupted') {
@@ -897,16 +942,17 @@ export class RunEngineImpl implements RunEngine {
   }
 
   private async readRecoveredRunEvents(
-    run: { sessionId: string; invocationId: string; reconnect?: boolean },
+    run: { sessionId: string; invocationId: string; afterSeqId: number; reconnect?: boolean },
     afterSeqId: number,
     signal: AbortSignal,
     ownsRun: () => boolean,
-    replay: ReturnType<typeof createRunReplay> | undefined,
+    replay: ReturnType<typeof createRunReplay>,
     updateCursor: (seq: number) => void,
   ): Promise<string | null> {
     const { sessionId, invocationId } = run;
     const stream = await this.api.subscribeRunEvents({ sessionId, invocationId, afterSeqId }, { signal });
     const reader = stream.getReader();
+    const detach = cancelReaderOnAbort(reader, signal);
     const decoder = new TextDecoder();
     let buffer = '';
     try {
@@ -924,10 +970,14 @@ export class RunEngineImpl implements RunEngine {
             if (!ownsRun() || signal.aborted) return null;
             if (!data || typeof data !== 'object') continue;
             const event = data as SessionEventRecord;
-            if ((event.SessionId ?? sessionId) !== sessionId || (event.InvocationId ?? invocationId) !== invocationId) continue;
             if (run.reconnect && (!event.SessionId || !event.InvocationId)) continue;
             if (event.SeqId && event.SeqId <= afterSeqId) continue;
-            const transcriptOwned = replay?.(event, result => this.emit({ type: 'conversation_snapshot', sessionId, result }));
+            if (!replay.accepts(event)) continue;
+            replay.observeWait(event);
+            const transcriptOwned = run.afterSeqId === 0 && replay(event, result => this.emit({
+              type: 'conversation_snapshot', sessionId, result,
+              ...(result.runId !== invocationId ? { replacesInvocationId: invocationId } : {}),
+            }));
             // Legacy producers recover through their own durable message projection.
             // Relinquish the Responses row when that producer starts publishing output.
             if (!transcriptOwned && this.activeResponsesStream?.runId === invocationId
@@ -949,26 +999,27 @@ export class RunEngineImpl implements RunEngine {
           }
         }
       }
-      return null;
+      return replay.awaitingInput() ? 'waiting_input' : null;
     } finally {
-      await reader.cancel().catch(() => {});
+      detach();
+      void reader.cancel().catch(() => {});
     }
   }
 
   private async readRecoveredRunStatus(
-    { sessionId, invocationId }: { sessionId: string; invocationId: string },
+    sessionId: string, replay: ReturnType<typeof createRunReplay>,
     signal: AbortSignal,
   ): Promise<string | null> {
     const session = await this.api.getSession(sessionId, { signal });
     const status = String(session.ActiveRunStatus || '').trim().toLowerCase();
-    if (session.SessionId === sessionId && session.ActiveInvocationId === invocationId
+    if (session.SessionId === sessionId && replay.matches(session.ActiveInvocationId)
       && TERMINAL_RUN_STATUSES.has(status)) return status;
     if (signal.aborted) return null;
     const history = await this.api.listSessionEvents(sessionId, {
-      eventTypes: ['run_status', 'run.completed', 'run.failed', 'run.cancelled'], limit: 20, signal,
+      eventTypes: ['run_status', 'run.completed', 'run.failed', 'run.canceled', 'run.cancelled'], limit: 20, signal,
     });
     for (const event of history.Events as SessionEventRecord[]) {
-      if (event.SessionId === sessionId && event.InvocationId === invocationId) {
+      if (event.SessionId === sessionId && replay.matches(event.InvocationId) && replay.accepts(event)) {
         const terminal = terminalStatusFromSessionEvent(event);
         if (terminal) return terminal;
       }
@@ -987,6 +1038,7 @@ export class RunEngineImpl implements RunEngine {
 
     const operationEpoch = ++this.operationEpoch;
     this.abortController = new AbortController();
+    const signal = this.abortController.signal;
     this.activeSessionId = params.sessionId;
     const invocationId = createInvocationId();
     this.publishInvocation(invocationId);
@@ -1011,8 +1063,9 @@ export class RunEngineImpl implements RunEngine {
                 runId: params.runId,
                 checkpointId: params.checkpointId,
               },
-              { signal: this.abortController?.signal },
+              { signal },
             );
+            signal.throwIfAborted();
             const risk = ((preview.Preview as { Risk?: { Level?: unknown } } | undefined)?.Risk?.Level || 'unknown');
             this.emit({
               type: 'activity',
@@ -1022,9 +1075,11 @@ export class RunEngineImpl implements RunEngine {
               countEvent: false,
             });
           } catch (error) {
+            signal.throwIfAborted();
             console.warn('[RunEngine] checkpoint resume preview failed:', error);
           }
         }
+        signal.throwIfAborted();
         const stream = await this.api.resumeRun(
           {
             agentId: this.config.agentId,
@@ -1034,10 +1089,14 @@ export class RunEngineImpl implements RunEngine {
             resumeAttemptId: params.resumeAttemptId,
             invocationId,
           },
-          { signal: this.abortController?.signal },
+          { signal },
         );
+        if (signal.aborted || this.operationEpoch !== operationEpoch) {
+          settlement = 'cancelled';
+          void stream.cancel().catch(() => {});
+          return;
+        }
         const protocol = createProtocol('responses');
-        const protocolState = protocol.createState();
         this.setStage('streaming');
         this.emit({
           type: 'activity',
@@ -1050,10 +1109,11 @@ export class RunEngineImpl implements RunEngine {
         const streamResult = await this.consumeStream(
           stream,
           protocol,
-          protocolState,
           assistantMessageId,
           invocationId,
         );
+        if (this.operationEpoch !== operationEpoch) return;
+        signal.throwIfAborted();
         if (streamResult.awaitingInput) {
           settlement = 'awaiting-input';
           this.setStage('completing');
@@ -1092,7 +1152,8 @@ export class RunEngineImpl implements RunEngine {
         this.emit({ type: 'activity', source: 'restore', phase: '恢复完成', status: 'completed', countEvent: false });
         this.emit({ type: 'stream_ended' });
       } catch (error) {
-        const isAbort = error instanceof DOMException && error.name === 'AbortError';
+        if (this.operationEpoch !== operationEpoch) return;
+        const isAbort = signal.aborted || (error instanceof DOMException && error.name === 'AbortError');
         if (!isAbort) {
           settlement = 'failed';
           console.error('[RunEngine] resumeCheckpoint() error:', error);
@@ -1115,6 +1176,15 @@ export class RunEngineImpl implements RunEngine {
     return true;
   }
 
+  /** Close this reader without emitting a terminal fact for the logical run. */
+  private endObservation(awaitingInput: boolean): RunSettlement {
+    this.setStage('completing');
+    this.emit({ type: 'activity', phase: awaitingInput ? '等待人工确认' : '运行状态待确认',
+      status: 'waiting', countEvent: false });
+    this.emit({ type: 'stream_ended' });
+    return awaitingInput ? 'awaiting-input' : 'unknown';
+  }
+
   resumeAguiInterrupt(params: {
     sessionId?: string | null;
     interruptId: string;
@@ -1129,6 +1199,8 @@ export class RunEngineImpl implements RunEngine {
     const aguiClient = this.getAguiClient(sessionId);
     if (!aguiClient) return false;
     const operationEpoch = ++this.operationEpoch;
+    this.abortController = new AbortController();
+    const signal = this.abortController.signal;
     this.activeSessionId = sessionId;
     const invocationId = createInvocationId();
     this.publishInvocation(invocationId);
@@ -1144,7 +1216,9 @@ export class RunEngineImpl implements RunEngine {
           logicalRunId: sharedInteractionStore.get(sessionId, params.interruptId)?.runId || undefined,
           status: params.status,
           payload: params.payload,
-        });
+        }, signal);
+        if (this.operationEpoch !== operationEpoch) return;
+        signal.throwIfAborted();
         const payload = params.payload && typeof params.payload === 'object'
           ? params.payload as Record<string, unknown>
           : {};
@@ -1154,39 +1228,46 @@ export class RunEngineImpl implements RunEngine {
           this.emit({ type: 'interaction_submit_rejected', interactionId: params.interruptId,
             message: '答案未通过 Agent 校验，请修改后重新提交。' });
         }
-        const consumed = result.status === 'completed' || (
+        const cancelled = result.status === 'cancelled'
+          || (result.status === 'completed' && params.status === 'cancelled');
+        const consumed = cancelled || result.status === 'completed' || (
           result.status === 'interrupted' && result.pendingInterruptIds?.length && !sameWait
         );
         if (consumed) {
           this.emit({
             type: 'approval_resolved',
             approvalRequestId: params.interruptId,
-            decision: params.status === 'cancelled'
+            decision: cancelled || params.status === 'cancelled'
               ? 'cancelled'
               : rawDecision === 'reject' || rawDecision === 'rejected'
                 ? 'rejected'
               : 'approved',
           });
         }
-        if (result.status === 'interrupted') {
-          settlement = 'cancelled';
-          this.setStage('completing');
-          this.emit({ type: 'stream_ended' });
+        if (result.status === 'interrupted' || result.status === 'incomplete') {
+          settlement = this.endObservation(result.status === 'interrupted'
+            && result.pendingInterruptIds.some(id => Boolean(id)));
           return;
         }
-        if (result.status !== 'completed') {
+        if (result.status !== 'completed' && !cancelled) {
           settlement = 'failed';
           this.setStage('error');
           this.emit({ type: 'activity', phase: '人工确认恢复失败', status: 'failed', countEvent: false });
           return;
         }
         this.setStage('completing');
-        settlement = 'completed';
-        this.emit({ type: 'terminal', status: params.status === 'cancelled' ? 'cancelled' : 'completed' });
-        this.emit({ type: 'activity', phase: params.status === 'cancelled' ? '运行已取消' : '运行完成', status: 'completed', countEvent: false });
+        settlement = cancelled ? 'cancelled' : 'completed';
+        this.emit({ type: 'terminal', status: settlement });
+        this.emit({ type: 'activity', phase: cancelled ? '运行已取消' : '运行完成',
+          status: cancelled ? 'stopped' : 'completed', countEvent: false });
         this.emit({ type: 'stream_ended' });
       } catch (error) {
-        settlement = error instanceof DOMException && error.name === 'AbortError' ? 'cancelled' : 'failed';
+        if (this.operationEpoch !== operationEpoch) return;
+        if (signal.aborted) {
+          settlement = 'cancelled';
+          return;
+        }
+        settlement = 'failed';
         this.setStage('error');
         this.emit({ type: 'error', error: error instanceof Error ? error : new Error(String(error)) });
       } finally {
@@ -1546,13 +1627,16 @@ export class RunEngineImpl implements RunEngine {
     const maxConsecutiveErrors = 6;
     let waitingForStream = false;
     const pendingInteractions = new Set<string>();
+    let waitingForInput = false;
+    const signal = this.abortController?.signal;
+    if (!signal) return { outcomeUnknown: true };
 
     while (terminalStatus === undefined && consecutiveErrors < maxConsecutiveErrors) {
       let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      let detach: (() => void) | undefined;
       try {
-        const signal = this.abortController?.signal;
-        if (signal && replacingAgui) await waitWhileOffline(signal);
-        if (signal?.aborted) return { terminalStatus: 'cancelled' };
+        if (replacingAgui) await waitWhileOffline(signal);
+        if (signal.aborted) return { terminalStatus: 'cancelled' };
         const afterSeq = this.lastSeqId;
         const stream = await this.api.subscribeSessionEvents(
           sessionId,
@@ -1561,26 +1645,32 @@ export class RunEngineImpl implements RunEngine {
         );
         consecutiveErrors = 0;
         reader = stream.getReader();
+        detach = cancelReaderOnAbort(reader, signal);
         const decoder = new TextDecoder();
         let buffer = '';
         while (terminalStatus === undefined) {
           const { value, done } = await reader.read();
+          if (signal.aborted) return { terminalStatus: 'cancelled' };
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
           const split = splitSseBuffer(buffer);
           buffer = split.remainder;
           for (const chunk of split.chunks) {
+            if (terminalStatus !== undefined) break;
             if (!chunk.trim()) continue;
             for (const transportEvent of parseSseChunk(chunk)) {
+              const frame = transportEvent.data as Record<string, unknown> | undefined;
+              if (frame?.session_id && frame.session_id !== sessionId) continue;
+              if (frame?.run_id && kernelRunId && frame.run_id !== kernelRunId) continue;
               if (waitingForStream && (transportEvent.eventName === '__ping__'
                 || (transportEvent.data && typeof transportEvent.data === 'object'))) {
                 waitingForStream = false;
                 this.emit({ type: 'activity', phase: '正在处理', status: 'running', countEvent: false });
               }
-              const frame = transportEvent.data as Record<string, unknown> | undefined;
               if (!frame || typeof frame !== 'object') continue;
               const seq = Number(frame.seq);
               if (Number.isFinite(seq) && seq > 0) {
+                if (seq <= this.lastSeqId) continue;
                 this.recordCursor(seq);
               }
               if (!commandSeen) {
@@ -1594,7 +1684,9 @@ export class RunEngineImpl implements RunEngine {
                 this.publishInvocation(kernelRunId);
                 onInvocationCreated?.(kernelRunId);
               }
-              if (frameRunId && kernelRunId !== frameRunId) continue;
+              if (frame.parent_scope_id && String(frame.event_type).startsWith('run.')) continue;
+              if (isInputInterrupt(frame) && !frame.interaction_id) waitingForInput = true;
+              if (frame.event_type === 'run.resumed') waitingForInput = false;
               if (String(frame.event_type).startsWith('mcp.authorization.')) {
                 const auth = (frame.payload ?? frame) as Record<string, unknown>;
                 const id = String(auth.wait_id || '');
@@ -1604,7 +1696,10 @@ export class RunEngineImpl implements RunEngine {
               if (frame.family === 'interaction'  && typeof frame.interaction_id === 'string') {
                 if (frame.event_type === 'interaction.requested') pendingInteractions.add(frame.interaction_id);
                 else if (['interaction.resolved', 'interaction.cancelled', 'interaction.expired']
-                  .includes(String(frame.event_type))) pendingInteractions.delete(frame.interaction_id);
+                  .includes(String(frame.event_type))) {
+                  pendingInteractions.delete(frame.interaction_id);
+                  waitingForInput = false;
+                }
               }
               if (frame.schema_version === 2 && frame.family === 'runtime') {
                 const item = canonical.apply(frame);
@@ -1626,24 +1721,24 @@ export class RunEngineImpl implements RunEngine {
                 const status = String(
                   (record.Content as { status?: unknown } | undefined)?.status || '',
                 ).toLowerCase();
-                // Kernel runs pause as `interrupted` while an interaction
-                // (approval) is pending; that is not terminal — keep streaming
-                // until completed/failed/cancelled.
-                if (status !== 'interrupted' && TERMINAL_RUN_STATUSES.has(status)) {
-                  terminalStatus = status;
+                // The translator filters companion interrupts. A real stop
+                // owns the rest of this read, including batched SSE frames.
+                if (TERMINAL_RUN_STATUSES.has(status)) {
+                  terminalStatus = status === 'canceled' ? 'cancelled' : status;
+                  break;
                 }
               }
             }
           }
         }
         if (terminalStatus === undefined) {
-          if (replacingAgui && pendingInteractions.size) return { awaitingInput: true };
+          if (waitingForInput || (replacingAgui && pendingInteractions.size)) return { awaitingInput: true };
           // Kernel subscriptions replay the backlog and close; poll until the
           // run reaches a terminal state (it may wait on an interaction).
-          await new Promise((resolve) => setTimeout(resolve, 3000));
+          await waitForRunReconnect(3000, signal);
         }
       } catch (error) {
-        if (error instanceof CancelledError || this.abortController?.signal.aborted
+        if (error instanceof CancelledError || signal.aborted
           || (error instanceof DOMException && error.name === 'AbortError')) {
           return { terminalStatus: 'cancelled' };
         }
@@ -1651,8 +1746,8 @@ export class RunEngineImpl implements RunEngine {
           && (error.detail as { Data?: { ReasonCode?: string } } | undefined)?.Data?.ReasonCode === 'KERNEL_COMMAND_PENDING') {
           waitingForStream = true;
           this.emit({ type: 'activity', phase: '运行已入队，等待执行', status: 'waiting', countEvent: false });
-          await new Promise((resolve) => setTimeout(resolve, 1000));
-          if (this.abortController?.signal.aborted) return { terminalStatus: 'cancelled' };
+          await waitForRunReconnect(1000, signal);
+          if (signal.aborted) return { terminalStatus: 'cancelled' };
           continue;
         }
         if (error instanceof ApiError && error.code >= 400 && error.code < 500 && error.code !== 429) {
@@ -1663,27 +1758,32 @@ export class RunEngineImpl implements RunEngine {
         if (consecutiveErrors >= maxConsecutiveErrors) break;
         waitingForStream = true;
         this.emit({ type: 'activity', phase: '网络异常，尝试重连', status: 'waiting', countEvent: false });
-        await new Promise((resolve) => setTimeout(resolve, 800 * consecutiveErrors));
+        await waitForRunReconnect(800 * consecutiveErrors, signal);
       } finally {
         // A durable terminal or local disconnect must also release its HTTP
         // subscription, including when the upstream remains open for heartbeats.
-        await reader?.cancel().catch(() => {});
+        detach?.();
+        void reader?.cancel().catch(() => {});
       }
     }
     if (terminalStatus !== undefined) return { terminalStatus };
     // Exhausting transport retries is not an authoritative run failure.
     // A saved actionable wait proves delivery; otherwise retain uncertainty.
-    return pendingInteractions.size ? { awaitingInput: true } : { outcomeUnknown: true };
+    return waitingForInput || pendingInteractions.size ? { awaitingInput: true } : { outcomeUnknown: true };
   }
 
   private async consumeStream(
     stream: ReadableStream<Uint8Array>,
     protocol: StreamProtocol,
-    protocolState: Record<string, unknown>,
     messageId: string,
     invocationId?: string,
   ): Promise<StreamConsumeResult> {
+    const sessionId = this.activeSessionId;
+    const protocolState = protocol.createState((id, runId) =>
+      Boolean(sessionId && sharedInteractionStore.isClosed(sessionId, id, runId)));
     const reader = stream.getReader();
+    const signal = this.abortController?.signal;
+    const detach = cancelReaderOnAbort(reader, signal);
     const decoder = new TextDecoder();
     let buffer = '';
     let messageCreated = false;
@@ -1695,9 +1795,20 @@ export class RunEngineImpl implements RunEngine {
       awaitingInput: pendingApprovals.size > 0 && (!terminalStatus || terminalStatus === 'incomplete'),
     });
 
-    {
+    try {
       while (true) {
-        const { value, done } = await reader.read();
+        let packet: ReadableStreamReadResult<Uint8Array>;
+        try {
+          packet = await reader.read();
+        } catch (error) {
+          // A broken transport while draining optional compaction must
+          // not discard the already committed answer.
+          if (terminalStatus !== 'completed') throw error;
+          this.failCompaction();
+          return result();
+        }
+        signal?.throwIfAborted();
+        const { value, done } = packet;
         if (done) break;
         receivedByteCount += value.byteLength;
         if (!messageCreated) {
@@ -1731,17 +1842,23 @@ export class RunEngineImpl implements RunEngine {
               continue;
             }
 
+            // Completion may be followed by compaction frames. Keep draining
+            // the stream without letting a late delta change the settled turn.
+            if (terminalStatus && protocol.id === 'responses') continue;
             const activity = activityForTransportEvent(event.eventName, event.data);
-            if (activity && !(pendingApprovals.size > 0 && (event.eventName === 'response.incomplete'
-              || (event.data as { type?: string })?.type === 'response.incomplete'))) {
-              this.emit({ type: 'activity', ...activity });
-            }
+            if (activity) this.emit({ type: 'activity', ...activity });
 
             const actions = protocol.parse(event, protocolState);
             for (const action of actions) {
               if (action.type === 'approval_request') pendingApprovals.add(action.approvalRequestId);
               if (action.type === 'canonical_interaction') pendingApprovals.add(action.interactionId);
               if (action.type === 'approval_resolved') pendingApprovals.delete(action.approvalRequestId);
+              // End this Response without closing the run or expiring its
+              // approval. The user's next decision starts a new Response.
+              if (action.type === 'terminal' && action.awaitingInput && pendingApprovals.size) {
+                void reader.cancel().catch(() => {});
+                return { awaitingInput: true };
+              }
               this.dispatchAction(action, messageId);
               if (action.type === 'terminal') terminalStatus = action.status;
             }
@@ -1761,6 +1878,8 @@ export class RunEngineImpl implements RunEngine {
           }
         }
       }
+    } finally {
+      detach();
     }
 
     if (receivedByteCount === 0) {
@@ -1781,13 +1900,11 @@ export class RunEngineImpl implements RunEngine {
         this.emit({ type: 'stream_event', event: action.event, sessionId: action.event.SessionId });
         break;
       case 'text_delta':
-        this.emit({ type: 'text_delta', messageId, delta: action.text });
+        this.emit({ type: 'text_delta', messageId, delta: action.text, ...(action.itemId != null && { itemId: action.itemId }) });
         break;
       case 'text_replace':
-        this.emit({ type: 'text_replace', messageId, text: action.text });
-        break;
       case 'text_final':
-        this.emit({ type: 'text_final', messageId, text: action.text });
+        this.emit({ ...action, messageId });
         break;
       case 'reasoning_delta':
         this.emit({ type: 'reasoning_delta', messageId, delta: action.text, ...(action.itemId && { itemId: action.itemId }) });
@@ -1807,7 +1924,7 @@ export class RunEngineImpl implements RunEngine {
           runId: action.runId,
           name: action.name || '人工确认',
           args: action.args || '',
-          message: action.message || '本次运行需要人工审批后才能继续。',
+          message: action.message,
         });
         break;
       case 'approval_resolved':

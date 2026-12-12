@@ -184,7 +184,11 @@ export type ConversationPresentation = {
   artifacts: ConversationArtifact[];
   fallbacks: ConversationFallbackCard[];
   runId: string;
+  /** Run identities with a root stop in this snapshot, including earlier turns. */
+  terminalRunIds?: readonly string[];
+  /** Compatibility summary. Use terminalReason to distinguish stopped runs. */
   terminalStatus?: 'completed' | 'failed';
+  terminalReason?: 'completed' | 'failed' | 'cancelled' | 'interrupted';
 };
 
 export type ConversationProjectionOptions = {

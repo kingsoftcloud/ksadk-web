@@ -348,6 +348,63 @@ async function expectComposerApprovalOnly(page) {
   expect(trayBounds.y + trayBounds.height).toBeLessThanOrEqual(composerBounds.y + 1);
 }
 
+for (const [status, approval] of [
+  ['completed', false], ['completed', true], ['incomplete', false], ['incomplete', true],
+] as const) {
+  test(`Responses ${status} renders both closing messages once in order (approval ${approval})`, async ({ page }) => {
+    const state = { submits: [], resolvedIds: new Set(), sessionCreated: false, events: [] };
+    await installFixture(page, state, { interactionV1: false });
+    const message = (id, text) => ({ id, type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
+    const output = [
+      message('m1', '核对结果'), message('m2', '汇总结果'), message('m1', '核对结果'),
+      ...(approval ? [
+        { id: 'check', run_id: 'r', type: 'mcp_approval_request', name: 'review', arguments: '{"rows":12}' },
+      ] : []),
+    ];
+    const decisions = [];
+    await page.route('**/agentengine/api/v1/RunAgent', async route => {
+      const body = route.request().postDataJSON();
+      const decision = body.ResponsesInput?.find(item => item.type === 'mcp_approval_response');
+      if (decision) decisions.push(body);
+      const frames = decision ? [{ type: 'response.completed', output_text: '已收到决定。' }] : [
+        { type: 'response.created', response: { id: 'response-review' } },
+        { type: 'response.output_text.done', output_index: 0, item_id: 'm1', text: '初稿' },
+        { type: 'response.' + status, response: { id: 'response-review', status, output } },
+        { type: 'response.output_text.delta', item_id: 'm2', delta: '迟到' },
+      ];
+      await route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse(frames) });
+    });
+    await page.goto('/');
+    const composer = page.getByPlaceholder('发送消息…');
+    await composer.fill('查看任务');
+    await composer.press('Enter');
+    const blocks = page.locator('[data-slot="processing-blocks"]');
+    const first = blocks.getByText('核对结果', { exact: true });
+    const second = blocks.getByText('汇总结果', { exact: true });
+    await expect(second).toBeVisible();
+    await expect(first).toBeVisible();
+    await expect(first).toHaveCount(1);
+    await expect(second).toHaveCount(1);
+    expect((await first.boundingBox()).y).toBeLessThan((await second.boundingBox()).y);
+    await expect(blocks.getByText(/初稿|迟到/)).toHaveCount(0);
+    await expect(page.getByTestId('interaction-approve')).toHaveCount(approval ? 1 : 0);
+    expect(decisions).toHaveLength(0);
+    await page.screenshot({ path: test.info().outputPath(`adjacent-${status}-${approval ? 'approval' : 'plain'}.png`) });
+    if (approval) {
+      const approve = status === 'completed';
+      await page.getByTestId(approve ? 'interaction-approve' : 'interaction-reject').click();
+      await expect(page.getByText('已收到决定。', { exact: true })).toHaveCount(1);
+      expect(decisions).toHaveLength(1);
+      expect(decisions[0]).toMatchObject({ SessionId: SESSION_ID, PreviousResponseId: 'response-review',
+        ResponsesInput: [{ type: 'mcp_approval_response', approval_request_id: 'check', approve }] });
+      await expect(page.getByTestId('interaction-tray')).toHaveCount(0);
+      await expect(first).toHaveCount(1);
+      await expect(second).toHaveCount(1);
+    }
+    expect(state.submits).toHaveLength(0);
+  });
+}
+
 for (const protocol of ['mcp', 'ksadk']) {
   test(`legacy ${protocol} approval stays above composer across reload, submits once, and stays resolved`, async ({ page }) => {
     const state = { submits: [], resolvedIds: new Set(), sessionCreated: false, events: [], status: 'paused', approvals: [] };
@@ -485,6 +542,8 @@ test('approve sends exactly one SubmitInteraction and replay never resubmits', a
   // interaction.resolved SessionEvent arrives.
   await expect(tray).toHaveAttribute('data-interaction-status', 'resolving');
   await expect(tray.getByTestId('interaction-submit-progress')).toHaveText('已提交，等待 Agent 处理。处理结果将显示在对话中。');
+  await expect(tray.getByRole('button', { name: '检查进度' })).toBeEnabled();
+  await expect(tray.getByTestId('interaction-approve')).toHaveCount(0);
 
   // Replay after resolution (terminal fact carried by the SessionEvent
   // stream): history shows a read-only anchor, no second request ever

@@ -12,6 +12,18 @@ function sse(events: Array<Record<string, unknown>>): Response {
 }
 
 describe('AguiRunClient', () => {
+  it('preserves an explicit RUN_FINISHED cancellation without reporting success', async () => {
+    const projected: RunEvent[] = [];
+    const client = new AguiRunClient({ url: '/agui', agentId: 'a', threadId: 's',
+      onEvent: event => projected.push(event),
+      fetch: (async () => sse([
+        { type: 'RUN_STARTED', threadId: 's', runId: 'wire' },
+        { type: 'RUN_FINISHED', threadId: 's', runId: 'wire', outcome: { type: 'cancelled' } },
+      ])) as typeof fetch });
+    expect((await client.run('input', 'wire')).status).toBe('cancelled');
+    expect(projected.filter(event => event.type === 'terminal')).toMatchObject([{ status: 'cancelled' }]);
+  });
+
   it('binds the initial user input to its admitted command before consuming the stream', async () => {
     const admit = vi.fn();
     const client = new AguiRunClient({ url: '/agui', agentId: 'a', threadId: 's', onEvent: () => {},

@@ -13,6 +13,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { InteractionTray } from '../components/chat/InteractionTray.js';
 import { interactionFromSessionEvent } from '../core/interaction/adapters/session-events.js';
 import { interactionFromAguiInterrupt } from '../core/interaction/adapters/agui.js';
+import { interactionFromResponsesApproval } from '../core/interaction/adapters/responses.js';
 
 function readSource(relativePath: string): string {
   return readFileSync(
@@ -72,16 +73,21 @@ describe('InteractionTray contract', () => {
     }
   });
 
-  it('distinguishes sending from durable acceptance while retaining disabled controls', () => {
+  it('shows a read-only progress check after acceptance and hides the original decision', () => {
     const record = interactionFromSessionEvent({ family: 'interaction', session_id: 'session',
       event_type: 'interaction.requested', payload: { interaction_id: 'wait', kind: 'approval' } })!;
-    for (const accepted of [false, true]) {
+    for (const phase of ['sending', 'accepted', 'processing']) {
+      const accepted = phase !== 'sending';
       const html = renderToStaticMarkup(createElement(InteractionTray, {
-        interactions: [{ ...record, status: 'resolving', extensions: accepted ? { submit_command_id: 'command' } : {} }],
-        activeIndex: 0, onSelectIndex: () => {}, onRespond: () => {},
+        interactions: [{ ...record, status: 'resolving', extensions: accepted
+          ? { submit_command_id: 'command', submit_processing: phase === 'processing' } : {} }],
+        activeIndex: 0, onSelectIndex: () => {}, onRespond: () => {}, onCheckStatus: () => {},
       }));
-      expect(html).toContain(accepted ? '已提交，等待 Agent 处理' : '正在发送，请稍候');
-      expect(html).not.toContain(accepted ? '正在发送，请稍候' : '已提交，等待 Agent 处理');
+      expect(html).toContain(phase === 'processing' ? 'Agent 正在处理'
+        : accepted ? '已提交，等待 Agent 处理' : '正在发送，请稍候');
+      expect(html.includes('检查进度')).toBe(accepted);
+      expect(html.includes('interaction-approve')).toBe(!accepted);
+      expect(html.includes('interaction-reject')).toBe(!accepted);
       expect(html).toContain('role="status"');
       expect(html).toContain('disabled=""');
     }
@@ -267,4 +273,33 @@ describe('native question fields', () => {
       allowOther: true, required: true, description: '请选择检查项目',
     }]);
   });
+});
+
+it('renders plain Responses arguments once without requiring a risk field', () => {
+  const record = interactionFromResponsesApproval({ sessionId: 's', approvalRequestId: 'request',
+    args: JSON.stringify({ rows: 12, command: 'save review' }), name: 'review' })!;
+  const html = renderToStaticMarkup(createElement(InteractionTray, {
+    interactions: [record], activeIndex: 0, onSelectIndex: () => {}, onRespond: () => {},
+  }));
+  expect(html).toContain('rows');
+  expect(html.match(/save review/g)).toHaveLength(1);
+});
+
+it('renders only the bounded public approval preview and keeps risk and truncation visible', () => {
+  const record = interactionFromSessionEvent({ family: 'interaction', session_id: 'session',
+    event_type: 'interaction.requested', payload: { interaction_id: 'wait', kind: 'approval' } })!;
+  const render = (fields: Record<string, unknown>) => renderToStaticMarkup(createElement(InteractionTray, {
+    interactions: [{ ...record, title: 'save_review', message: JSON.stringify(fields) }],
+    activeIndex: 0, onSelectIndex: () => {}, onRespond: () => {},
+  }));
+  const html = render({ arguments: { rows: 12, nested: { token: '[REDACTED]' } },
+    risk: 'high', previewTruncated: true });
+  expect(html.match(/save_review/g)).toHaveLength(1);
+  expect(html).toContain('<dt');
+  expect(html).toContain('rows');
+  expect(html).toContain('[REDACTED]');
+  expect(html).toContain('高风险');
+  expect(html).toContain('预览已截断');
+  expect(html).not.toContain('&quot;arguments&quot;');
+  expect(render({ arguments: {}, warning: 'custom warning' })).toContain('custom warning');
 });

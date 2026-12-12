@@ -113,3 +113,30 @@ test('run state utils build subscribe URLs with session and invocation id', asyn
     '/agentengine/api/v1/SubscribeRunEvents?SessionId=sess-1&InvocationId=inv-1&AfterSeqId=7',
   );
 });
+
+test('tool and child statuses cannot settle a root and late progress cannot restart it', async () => {
+  const { findActiveRunIds } = await loadRunStateUtils();
+  const frame = (InvocationId, EventType, Content = {}) => ({ InvocationId, EventType, Content });
+  assert.deepEqual(findActiveRunIds([
+    frame('done', 'run.canceled'), frame('done', 'run.progress'),
+    frame('done2', 'run.started'), frame('done2', 'run.cancelled'),
+    frame('active', 'run.started'), frame('active', 'tool_result', { status: 'completed' }),
+    frame('parent', 'run.started'), frame('parent', 'run.failed', { runtime_event: { parent_scope_id: 'parent' } }),
+    frame('wait', 'run.started'), frame('wait', 'run.interrupted', { runtime_event: { interaction_id: 'approval' } }),
+    frame('wait', 'run.progress'),
+  ]), ['active', 'parent', 'wait']);
+});
+
+test('a reason-only ADK interrupt waits for input while a backend timeout still ends the run', async () => {
+  const { sessionEventRunStatus, findActiveRunIds } = await loadRunStateUtils();
+  const row = (reason, parent_scope_id) => ({
+    EventType: 'run.interrupted', InvocationId: 'run',
+    Content: { runtime_event: { status: 'interrupted', reason, parent_scope_id } },
+  });
+  assert.equal(sessionEventRunStatus(row('input_required')), 'waiting_input');
+  assert.equal(sessionEventRunStatus(row('input_required', 'parent')), '');
+  assert.equal(sessionEventRunStatus(row('runtime_backend_timeout')), 'interrupted');
+  const resumed = { InvocationId: 'run', EventType: 'run.progress' };
+  assert.deepEqual(findActiveRunIds([row('input_required'), resumed]), ['run']);
+  assert.deepEqual(findActiveRunIds([row('runtime_backend_timeout'), resumed]), []);
+});

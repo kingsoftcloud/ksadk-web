@@ -12,6 +12,7 @@ import type {
 import type { ApiFacade } from '../core/api/types.js';
 import { useA2uiCatalogRegistry } from '../core/a2ui/provider.js';
 import { isUserPendingInteraction } from '../core/interaction/pending.js';
+import { rememberAcceptedTarget } from '../core/interaction/submission-replay.js';
 import { useBootstrapStore } from '../stores/bootstrap.js';
 
 import { observeMcpConnections } from '../core/mcp-authorization/recovery.js';
@@ -117,6 +118,7 @@ export function useInteractions(ctx: UseInteractionsContext) {
       return client.respond({ ...input, sessionId: currentSessionId }).then((receipt) => {
         if (interaction && (interactionV1Enabled || interaction.source === 'interaction_v1')
           && (receipt.status === 'accepted' || receipt.status === 'duplicate')) {
+          rememberAcceptedTarget(interaction, receipt.command_id);
           onAcceptedInteraction?.(interaction);
         }
         return receipt;

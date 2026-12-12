@@ -481,6 +481,211 @@ describe('RunEngineImpl', () => {
     useCheckpointStore.getState().clearSessionCheckpoints();
     resetDispatcherState();
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it.each(['cancelled', 'interrupted'] as const)('distinguishes %s from a failed canonical turn', async status => {
+    const result = canonicalResult();
+    result.state.items[1].payload.status = status;
+    result.presentation = projectConversationItems(result.state);
+    const engine = createRunEngine(createApiFacade([]));
+    engine.updateConfig({
+      agentId: 'agent-canonical', apiFormats: ['responses'], agentFramework: 'codex',
+      selectedModel: '', thinkingMode: 'auto',
+      conversationClient: {
+        getSurface: async () => ({ buildId: 'build-canonical', surface: CANONICAL_SURFACE }),
+        streamTurn: async options => { options.onUpdate?.(result); return result; },
+      },
+    });
+    const events: RunEvent[] = [];
+    const onSettled = vi.fn();
+    engine.subscribe(event => events.push(event));
+    engine.start({ sessionId: 'session-canonical', text: 'one input', attachments: [], onSettled });
+    await vi.waitFor(() => expect(onSettled).toHaveBeenCalledWith('session-canonical',
+      status === 'cancelled' ? 'cancelled' : 'unknown'));
+    expect(events.filter(event => event.type === 'stream_ended')).toHaveLength(1);
+    expect(events.some(event => event.type === 'activity' && event.status === 'failed')).toBe(false);
+  });
+
+  it('drains a completed unkeyed response without allowing late actions to reopen it', async () => {
+    const api = createApiFacade([]);
+    api.runAgent = async () => new ReadableStream({ start(controller) {
+      for (const frame of [
+        { type: 'response.completed', output_text: 'final' },
+        { type: 'response.output_text.delta', delta: 'late' }, { type: 'response.failed' },
+      ]) controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(frame) + '\n\n'));
+      controller.close();
+    } });
+    const engine = createRunEngine(api);
+    engine.updateConfig({ agentId: 'agent', apiFormats: ['responses'], agentFramework: 'langgraph',
+      selectedModel: '', thinkingMode: 'auto' });
+    const events: RunEvent[] = [];
+    engine.subscribe(event => events.push(event));
+    const onSettled = vi.fn();
+    engine.start({ sessionId: 'session-live', text: 'one input', attachments: [], onSettled });
+    await vi.waitFor(() => expect(onSettled).toHaveBeenCalledWith('session-live', 'completed'));
+    expect(events.filter(event => event.type === 'terminal')).toHaveLength(1);
+    expect(events.filter(event => event.type === 'activity' && event.status === 'completed')).toHaveLength(1);
+    expect(events.some(event => event.type === 'text_delta' && event.text === 'late')).toBe(false);
+  });
+
+  it('keeps the terminal result if the connection drops while draining compaction', async () => {
+    const api = createApiFacade([]);
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    api.runAgent = async () => new ReadableStream({ start(controller) {
+      stream = controller;
+      controller.enqueue(new TextEncoder().encode('data: {"type":"response.completed","output_text":"final"}\n\n'));
+    } });
+    const engine = createRunEngine(api);
+    engine.updateConfig({ agentId: 'agent', apiFormats: ['responses'], agentFramework: 'langgraph',
+      selectedModel: '', thinkingMode: 'auto' });
+    const events: RunEvent[] = [];
+    engine.subscribe(event => events.push(event));
+    const onSettled = vi.fn();
+    engine.start({ sessionId: 'session-live', text: 'one input', attachments: [], onSettled });
+    await vi.waitFor(() => expect(events.some(event => event.type === 'terminal')).toBe(true));
+    stream.error(new TypeError('Connection closed'));
+    await vi.waitFor(() => expect(onSettled).toHaveBeenCalledWith('session-live', 'completed'));
+    expect(events.filter(event => event.type === 'terminal')).toHaveLength(1);
+    expect(events.filter(event => event.type === 'stream_ended')).toHaveLength(1);
+  });
+
+  it('settles a snapshot-only approval without counting a foreign failure or the wait as a failure', async () => {
+    const api = createApiFacade([]);
+    api.runAgent = async () => new ReadableStream({ start(controller) {
+      for (const frame of [
+        { type: 'response.created', response: { id: 'mine' } },
+        { type: 'response.failed', response: { id: 'other' } },
+        { type: 'response.incomplete', response: { id: 'mine', output: [
+          { id: 'a', run_id: 'r', type: 'mcp_approval_request', name: 'review', arguments: '{"rows":12}' },
+          { id: 'b', run_id: 'r', type: 'mcp_approval_request', name: 'review', arguments: '{"rows":24}' },
+        ] } },
+      ]) controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(frame) + '\n\n'));
+      controller.close();
+    } });
+    const engine = createRunEngine(api);
+    engine.updateConfig({ agentId: 'agent', apiFormats: ['responses'], agentFramework: 'langgraph',
+      selectedModel: '', thinkingMode: 'auto' });
+    const events: RunEvent[] = [];
+    useSessionStore.getState().setCurrentSessionId('session-wait');
+    engine.subscribe(event => events.push(event));
+    engine.subscribe(dispatchRunEventToStores);
+    const onSettled = vi.fn();
+    engine.start({ sessionId: 'session-wait', text: 'review', attachments: [], onSettled });
+    await vi.waitFor(() => expect(onSettled).toHaveBeenCalledWith('session-wait', 'awaiting-input'));
+    const message = useMessageStore.getState().messages.at(-1)!;
+    expect(events.filter(event => event.type === 'activity' && event.status === 'failed')).toHaveLength(0);
+    expect(Object.values(message.tools || {}).map(tool => tool.approvalRequestId)).toEqual(['a', 'b']);
+    expect(message.blocks?.flatMap(block => block.type === 'tool' ? [block.extra?.approvalRequestId] : [])).toEqual(['a', 'b']);
+    expect(sharedInteractionStore.get('session-wait', 'a')?.message).toContain('rows');
+  });
+
+  it.each([
+    ['completed', false, 'completed'], ['completed', true, 'awaiting-input'],
+    ['incomplete', false, 'failed'], ['incomplete', true, 'awaiting-input'],
+  ] as const)(
+    'keeps adjacent Responses message IDs and their revisions through %s (approval %s)', async (status, approval, outcome) => {
+      const sessionId = 'consecutive-' + status + approval;
+      const api = createApiFacade([]);
+      const message = (id: string, text: string) => ({ id, type: 'message', role: 'assistant',
+        content: [{ type: 'output_text', text }] });
+      const output = [
+        message('m1', '核对'), message('m2', '汇总'), message('m1', '核对'), message('m2', '汇总'),
+        ...(!approval ? [] : ['a', 'b'].map(id => ({
+          id, run_id: 'r', type: 'mcp_approval_request', name: 'review', arguments: '{"rows":12}',
+        }))),
+      ];
+      api.runAgent = async () => new ReadableStream({ start(controller) {
+        for (const frame of [
+          { type: 'response.created', response: { id: 'mine' } },
+          { type: 'response.output_text.delta', item_id: 'm1', output_index: 0, delta: '初' },
+          { type: 'response.output_text.done', item_id: 'm1', output_index: 0, text: '初稿' },
+          { type: 'response.' + status, response: { id: 'mine', output } },
+          { type: 'response.output_text.delta', item_id: 'm1', delta: '迟到' },
+        ]) controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(frame) + '\n\n'));
+        controller.close();
+      } });
+      const engine = createRunEngine(api);
+      engine.updateConfig({ agentId: 'agent', apiFormats: ['responses'], agentFramework: 'langgraph',
+        selectedModel: '', thinkingMode: 'auto' });
+      const events: RunEvent[] = [];
+      useSessionStore.getState().setCurrentSessionId(sessionId);
+      engine.subscribe(event => events.push(event));
+      engine.subscribe(dispatchRunEventToStores);
+      const onSettled = vi.fn();
+      engine.start({ sessionId, text: 'review', attachments: [], onSettled });
+      await waitForEngineIdle(engine);
+      expect(onSettled).toHaveBeenCalledExactlyOnceWith(sessionId, outcome);
+      expect(events.filter(event => event.type === 'text_final').map(event => [event.itemId, event.text]))
+        .toEqual([['m1', '初稿'], ['m1', '核对'], ['m2', '汇总']]);
+      const assistant = useMessageStore.getState().messages.at(-1)!;
+      expect(assistant.content).toBe('核对汇总');
+      expect(assistant.blocks?.filter(block => block.type === 'text')).toMatchObject([
+        { itemId: 'm1', content: '核对', status: 'done' }, { itemId: 'm2', content: '汇总', status: 'done' },
+      ]);
+      expect(sharedInteractionStore.listPending(sessionId).map(item => item.interactionId))
+        .toEqual(approval ? ['a', 'b'] : []);
+      if (approval) {
+        expect(events.filter(e => e.type === 'terminal' && e.status === 'completed')).toHaveLength(0);
+        expect(sharedInteractionStore.get(sessionId, 'a')?.extensions.previous_response_id).toBe('mine');
+      }
+      sharedInteractionStore.clearSession(sessionId);
+    },
+  );
+
+  it.each(['resolved', 'run completed', 'other session'] as const)(
+    'honours existing decisions before settling a closing Responses snapshot (%s)', async disposition => {
+      const sessionId = 'closing-' + disposition;
+      const scope = disposition === 'other session' ? 'other' : sessionId;
+      if (disposition === 'run completed') sharedInteractionStore.markRunTerminal(scope, 'r');
+      else sharedInteractionStore.upsert(interactionFromSessionEvent({ family: 'interaction', session_id: scope,
+        run_id: 'r', event_type: 'interaction.resolved', payload: { interaction_id: 'old', revision: 2 } })!);
+      const api = createApiFacade([]);
+      const output = [{ type: 'mcp_approval_request', id: 'old', name: 'review', run_id: 'r' }];
+      api.runAgent = async () => new ReadableStream({ start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify({
+          type: 'response.completed', response: { id: 'next', output },
+        }) + '\n\n'));
+        controller.close();
+      } });
+      const engine = createRunEngine(api);
+      engine.updateConfig({ agentId: 'agent', apiFormats: ['responses'], agentFramework: 'langgraph',
+        selectedModel: '', thinkingMode: 'auto' });
+      useSessionStore.getState().setCurrentSessionId(sessionId);
+      const events: RunEvent[] = [];
+      engine.subscribe(event => events.push(event));
+      engine.subscribe(dispatchRunEventToStores);
+      const onSettled = vi.fn();
+      engine.start({ sessionId, text: 'review', attachments: [], onSettled });
+      await waitForEngineIdle(engine);
+      const open = disposition === 'other session';
+      expect(onSettled).toHaveBeenCalledExactlyOnceWith(sessionId, open ? 'awaiting-input' : 'completed');
+      expect(sharedInteractionStore.listPending(sessionId)).toHaveLength(open ? 1 : 0);
+      expect(events.filter(e => e.type === 'tool_upsert' && e.status === 'paused')).toHaveLength(open ? 1 : 0);
+      sharedInteractionStore.clearSession(sessionId);
+      sharedInteractionStore.clearSession(scope);
+    },
+  );
+
+  it('updates an earlier text item in place across tools, preserving identical sibling text', () => {
+    const messageId = 'msg-revisions';
+    const read = () => useMessageStore.getState().messages.find(row => row.id === messageId)!;
+    dispatchRunEventToStores({ type: 'text_delta', messageId, delta: 's' });
+    dispatchRunEventToStores({ type: 'text_final', messageId, itemId: 0, text: 'same' });
+    dispatchRunEventToStores({ type: 'tool_upsert', messageId, name: 'check', callId: 'c', args: '{}', status: 'running' });
+    dispatchRunEventToStores({ type: 'text_delta', messageId, itemId: 'second', delta: 'x' });
+    const ids = read().blocks!.map(block => block.id);
+    dispatchRunEventToStores({ type: 'text_replace', messageId, itemId: 'second', text: 'same' });
+    expect(read().content).toBe('samesame');
+    dispatchRunEventToStores({ type: 'text_final', messageId, itemId: 0, text: 'updated' });
+    dispatchRunEventToStores({ type: 'text_final', messageId, itemId: 'second', text: 'same' });
+    expect(read().content).toBe('updatedsame');
+    expect(read().blocks!.map(block => block.id)).toEqual(ids);
+    expect(read().blocks).toMatchObject([
+      { type: 'text', itemId: 0, content: 'updated', status: 'done' },
+      { type: 'tool', toolName: 'check' },
+      { type: 'text', itemId: 'second', content: 'same', status: 'done' },
+    ]);
   });
 
   it('uses ConversationSurface as the canonical Hosted UI path without calling legacy RunAgent', async () => {
@@ -978,6 +1183,7 @@ describe('RunEngineImpl', () => {
       approvalStatus: 'pending',
       status: 'paused',
     });
+    expect(Object.keys(useMessageStore.getState().messages.at(-1)?.tools || {})).toEqual(['web_search']);
     expect(sharedInteractionStore.get('session-inline-approval', 'approval-1')).toMatchObject({
       source: 'responses',
       interactionId: 'approval-1',
@@ -1050,7 +1256,11 @@ describe('RunEngineImpl', () => {
     expect(engine.activeInvocationId).toBe('durable-approval-run');
   });
 
-  it.each(['disconnect', 'early EOF'] as const)('replays the admitted AG-UI command after %s', async (failure) => {
+  it.each([
+    ['disconnect', 'completed'], ['early EOF', 'completed'],
+    ['disconnect', 'awaiting-input'], ['early EOF', 'awaiting-input'], ['early EOF', 'cancelled'],
+  ] as const)('replays the admitted AG-UI command after %s to %s', async (failure, outcome) => {
+    const warn = vi.spyOn(console, 'warn');
     const sessionId = 'session-agui-replay';
     const commandId = 'admitted-agui-command';
     const runId = 'original-runtime-run';
@@ -1067,7 +1277,19 @@ describe('RunEngineImpl', () => {
     api.subscribeSessionEvents = vi.fn(async () => new ReadableStream({
       start(controller) {
         controller.enqueue(encode({ seq: 4, family: 'runtime', event_type: 'run.started', run_id: runId, session_id: sessionId }));
-        controller.enqueue(encode({ seq: 8, family: 'runtime', event_type: 'run.completed', run_id: runId, session_id: sessionId }));
+        if (outcome === 'awaiting-input' && failure === 'early EOF') {
+          // ADK can signal the wait before any Interaction/v1 record is available.
+          controller.enqueue(encode({ seq: 8, family: 'runtime', event_type: 'run.interrupted',
+            run_id: runId, session_id: sessionId, reason: 'input_required' }));
+        } else if (outcome === 'awaiting-input') {
+          controller.enqueue(encode({ seq: 6, family: 'interaction', event_type: 'interaction.requested',
+            run_id: runId, session_id: sessionId, interaction_id: 'replayed-wait', kind: 'approval', revision: 1 }));
+          controller.enqueue(encode({ seq: 8, family: 'runtime', event_type: 'run.interrupted',
+            run_id: runId, session_id: sessionId, interaction_id: 'replayed-wait' }));
+        } else {
+          controller.enqueue(encode({ seq: 8, family: 'runtime', event_type: 'run.' + outcome,
+            run_id: runId, session_id: sessionId }));
+        }
         controller.close();
       },
     }));
@@ -1084,6 +1306,8 @@ describe('RunEngineImpl', () => {
     const onRecovered = vi.fn();
     const onSettled = vi.fn();
     const onInvocationCreated = vi.fn();
+    const events: RunEvent[] = [];
+    engine.subscribe(event => events.push(event));
     engine.start({ sessionId, text: 'Keep the original run', attachments: [], onCommandAdmitted,
       onRecovered, onSettled, onInvocationCreated });
     await vi.waitFor(() => expect(onCommandAdmitted).toHaveBeenCalledWith(commandId));
@@ -1097,8 +1321,15 @@ describe('RunEngineImpl', () => {
       sessionId, 0, { commandId, signal: expect.any(AbortSignal) },
     );
     expect(onInvocationCreated).toHaveBeenLastCalledWith(runId);
-    expect(onRecovered).toHaveBeenCalledExactlyOnceWith(sessionId, runId);
-    expect(onSettled).toHaveBeenCalledExactlyOnceWith(sessionId, 'completed');
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('Invalid transition'));
+    if (outcome === 'completed') expect(onRecovered).toHaveBeenCalledExactlyOnceWith(sessionId, runId);
+    else expect(onRecovered).not.toHaveBeenCalled();
+    expect(onSettled).toHaveBeenCalledExactlyOnceWith(sessionId, outcome);
+    if (outcome === 'awaiting-input') {
+      expect(events.filter(event => event.type === 'terminal')).toHaveLength(0);
+      expect(events.filter(event => event.type === 'activity').at(-1)).toMatchObject({ status: 'waiting' });
+      expect(events.filter(event => event.type === 'stream_ended')).toHaveLength(1);
+    }
   });
 
   it('does not replace a durable AG-UI answer with an earlier command replay cursor', () => {
@@ -1117,7 +1348,7 @@ describe('RunEngineImpl', () => {
     expect(useMessageStore.getState().messages.map(row => row.content)).toEqual(['canonical answer']);
   });
 
-  it('keeps a durable AG-UI stream across navigation and restores offscreen progress without a second reader', async () => {
+  it.each(['completed', 'awaiting-input'] as const)('keeps one durable AG-UI reader across navigation until %s', async outcome => {
     const sessionId = 'session';
     const api = createApiFacade([]);
     api.subscribeSessionEvents = vi.fn();
@@ -1155,10 +1386,17 @@ describe('RunEngineImpl', () => {
     const rows = restoreResponsesTranscript([], [], engine.activeResponsesStream);
     expect(rows.filter(row => row.agentBlock)).toHaveLength(1);
     expect(JSON.stringify(rows)).toContain('query_metrics');
-    publish(13, frames.length);
-    push({ type: 'RUN_FINISHED', threadId: sessionId, runId, outcome: { type: 'success' } });
+    if (outcome === 'completed') {
+      publish(13, frames.length);
+      push({ type: 'RUN_FINISHED', threadId: sessionId, runId, outcome: { type: 'success' } });
+    } else {
+      push({ type: 'RUN_FINISHED', threadId: sessionId, runId, outcome: {
+        type: 'interrupt', interrupts: [{ id: 'confirm', reason: 'approval',
+          metadata: { interaction_v1: true, run_id: 'root-run-1' } }],
+      } });
+    }
     stream.close();
-    await vi.waitFor(() => expect(onSettled).toHaveBeenCalledExactlyOnceWith(sessionId, 'completed'));
+    await vi.waitFor(() => expect(onSettled).toHaveBeenCalledExactlyOnceWith(sessionId, outcome));
     expect(engine.activeResponsesStream).toBeUndefined();
     expect(api.subscribeSessionEvents).not.toHaveBeenCalled();
     expect(fetch).toHaveBeenCalledOnce();
@@ -1265,7 +1503,8 @@ describe('RunEngineImpl', () => {
       },
     });
 
-    expect(engine.start({ text: 'run command', attachments: [], sessionId: 'session-approval' })).toBe(true);
+    const onSettled = vi.fn();
+    expect(engine.start({ onSettled, text: 'run command', attachments: [], sessionId: 'session-approval' })).toBe(true);
     for (let attempt = 0; attempt < 20 && fetchMock.mock.calls.length === 0; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
@@ -1283,6 +1522,7 @@ describe('RunEngineImpl', () => {
       approvalStatus: 'pending',
       approvalProtocol: 'ag-ui',
     });
+    expect(onSettled).toHaveBeenCalledExactlyOnceWith('session-approval', 'awaiting-input');
   });
 
   it('starts another AG-UI turn after SubmitInteraction resolves the original wait', async () => {
@@ -1387,7 +1627,7 @@ describe('RunEngineImpl', () => {
     expect(resolved).toEqual(['approval-history-1']);
   });
 
-  it.each(['rejected', 'next-wait', 'incomplete'] as const)('confirms native AG-UI submission from the stream: %s', async scenario => {
+  it.each(['rejected', 'next-wait', 'incomplete', 'cancelled'] as const)('confirms native AG-UI submission from the stream: %s', async scenario => {
     const sessionId = 'typed-confirmation';
     sharedInteractionStore.clearSession(sessionId);
     sharedInteractionStore.upsert(interactionFromAguiInterrupt({
@@ -1398,7 +1638,9 @@ describe('RunEngineImpl', () => {
       const body = JSON.parse(String(init.body));
       expect(body.resume[0].payload).toBe(3);
       const frames: Array<Record<string, unknown>> = [{ type: 'RUN_STARTED', threadId: sessionId, runId: body.runId }];
-      if (scenario !== 'incomplete') frames.push({ type: 'RUN_FINISHED', threadId: sessionId, runId: body.runId,
+      if (scenario === 'cancelled') frames.push({ type: 'RUN_FINISHED', threadId: sessionId, runId: body.runId,
+        outcome: { type: 'cancelled' }, result: { status: 'cancelled' } });
+      else if (scenario !== 'incomplete') frames.push({ type: 'RUN_FINISHED', threadId: sessionId, runId: body.runId,
         outcome: { type: 'interrupt', interrupts: [{
           id: scenario === 'rejected' ? 'old-wait' : 'new-wait', reason: 'structured_input',
           message: 'Enter an integer', responseSchema: { type: 'integer' },
@@ -1415,8 +1657,11 @@ describe('RunEngineImpl', () => {
         Protocol: 'ag-ui', Runtime: 'copilotkit', Endpoint: '/agentengine/agui', Version: '1.0',
         Capabilities: { A2UI: true, Interrupt: true, Cancel: true },
       } });
-    expect(engine.resumeAguiInterrupt({ sessionId, interruptId: 'old-wait', status: 'resolved', payload: 3 })).toBe(true);
+    const onSettled = vi.fn();
+    expect(engine.resumeAguiInterrupt({ sessionId, interruptId: 'old-wait', status: 'resolved', payload: 3, onSettled })).toBe(true);
     await waitForEngineIdle(engine);
+    expect(onSettled).toHaveBeenCalledExactlyOnceWith(sessionId, scenario === 'incomplete' ? 'unknown'
+      : scenario === 'cancelled' ? 'cancelled' : 'awaiting-input');
     const old = sharedInteractionStore.get(sessionId, 'old-wait')!;
     if (scenario === 'rejected') {
       expect(old.status).toBe('failed');
@@ -1426,11 +1671,43 @@ describe('RunEngineImpl', () => {
       expect(old.outcome).toBe('submitted');
       expect(sharedInteractionStore.get(sessionId, 'new-wait')?.kind).toBe('structured_input');
       expect(sharedInteractionStore.get(sessionId, 'new-wait')?.status).toBe('pending');
+    } else if (scenario === 'cancelled') {
+      expect(old.outcome).toBe('cancelled');
+      expect(events.filter(e => e.type === 'terminal')).toMatchObject([{ status: 'cancelled' }]);
     } else {
       expect(old.status).toBe('resolving');
     }
-    expect(events.filter(event => event.type === 'approval_resolved')).toHaveLength(scenario === 'next-wait' ? 1 : 0);
+    expect(events.filter(event => event.type === 'approval_resolved')).toHaveLength(
+      scenario === 'next-wait' || scenario === 'cancelled' ? 1 : 0);
     sharedInteractionStore.clearSession(sessionId);
+  });
+
+  it.each([false, true])('stops an active AG-UI request without turning abort into a failure (resume %s)', async resume => {
+    const api = createApiFacade([]);
+    api.cancelRun = vi.fn(api.cancelRun);
+    const sessionId = 'stop-agui';
+    const fetchMock = vi.fn((_url: string, init: RequestInit) => new Promise<Response>((_, reject) => {
+      init.signal?.addEventListener('abort', () => reject(new DOMException('stopped', 'AbortError')), { once: true });
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    const engine = createRunEngine(api);
+    const events: RunEvent[] = [];
+    engine.subscribe(e => events.push(e));
+    engine.updateConfig({ agentId: 'agent-live', apiFormats: ['responses'], agentFramework: 'langgraph',
+      selectedModel: '', thinkingMode: 'auto', hostedChatTransport: {
+        Protocol: 'ag-ui', Runtime: 'copilotkit', Endpoint: '/agentengine/agui', Version: '1.0',
+        Capabilities: { A2UI: true, Interrupt: true, Cancel: true },
+      } });
+    const onSettled = vi.fn();
+    if (resume) engine.resumeAguiInterrupt({ sessionId, interruptId: 'wait', status: 'resolved', payload: true, onSettled });
+    else engine.start({ sessionId, text: 'continue', attachments: [], onSettled });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    const runId = JSON.parse(String(fetchMock.mock.calls[0][1].body)).runId;
+    engine.stop();
+    await vi.waitFor(() => expect(onSettled).toHaveBeenCalledExactlyOnceWith(sessionId, 'cancelled'));
+    expect(api.cancelRun).toHaveBeenCalledExactlyOnceWith('agent-live', sessionId, runId);
+    expect(events.filter(e => ['terminal', 'approval_resolved', 'error'].includes(e.type))).toHaveLength(0);
+    expect(engine.stage).toBe('idle');
   });
 
   it('uses the latest runtime config when starting a run', async () => {
@@ -1802,6 +2079,7 @@ describe('RunEngineImpl', () => {
     expect(useStreamingStore.getState().currentRunId).toBe(invocationId);
 
     await engine.cancelRemote(invocationId);
+    expect(calls.filter(call => call.cancel)).toHaveLength(1);
     expect(calls.at(-1)).toEqual({
       cancel: { agentId: 'agent-live', sessionId: 'session-live', invocationId },
     });
@@ -2188,6 +2466,100 @@ describe('RunEngineImpl', () => {
     expect(calls.at(-1)).toEqual({
       cancel: { agentId: 'agent-live', sessionId: 'session-live', invocationId },
     });
+  });
+
+  it.each([false, true])('settles a stalled reader once on explicit cancellation (first byte %s)', async sent => {
+    const api = createApiFacade([]);
+    const cancelled = vi.fn();
+    api.cancelRun = vi.fn(api.cancelRun);
+    api.runAgent = async () => new ReadableStream<Uint8Array>({
+      start(controller) {
+        if (sent) controller.enqueue(new TextEncoder().encode('data: {"type":"response.output_text.delta","delta":"working"}\n\n'));
+      },
+      cancel: cancelled,
+    });
+    const engine = createRunEngine(api);
+    const events: RunEvent[] = [];
+    engine.subscribe(e => events.push(e));
+    const onSettled = vi.fn();
+    const onInvocationCreated = vi.fn();
+    engine.updateConfig({ agentId: 'agent-live', apiFormats: ['responses'], agentFramework: 'langgraph',
+      selectedModel: '', thinkingMode: 'auto' });
+    engine.start({ text: 'work', sessionId: 'session-live', attachments: [], onSettled, onInvocationCreated });
+    await vi.waitFor(() => expect(engine.stage).toBe('streaming'));
+    const id = onInvocationCreated.mock.calls[0][0];
+    await engine.cancelRemote(id);
+    engine.stop();
+    await waitForEngineIdle(engine);
+    expect(api.cancelRun).toHaveBeenCalledExactlyOnceWith('agent-live', 'session-live', id);
+    expect(cancelled).toHaveBeenCalledTimes(1);
+    expect(onSettled).toHaveBeenCalledExactlyOnceWith('session-live', 'cancelled');
+    expect(engine.stage).toBe('idle');
+    expect(events.filter(e => e.type === 'error' || e.type === 'terminal')).toEqual([]);
+  });
+
+  it('does not start a checkpoint mutation after the reader was stopped during preview', async () => {
+    const api = createApiFacade([]);
+    let finishPreview!: () => void;
+    api.previewCheckpointResume = vi.fn(() => new Promise<Awaited<ReturnType<ApiFacade['previewCheckpointResume']>>>(
+      resolve => { finishPreview = () => resolve({ Preview: { Risk: { Level: 'medium' } } }); },
+    ));
+    api.resumeRun = vi.fn(api.resumeRun);
+    const engine = createRunEngine(api);
+    const onSettled = vi.fn();
+    engine.updateConfig({ agentId: 'agent-live', apiFormats: ['responses'], agentFramework: 'langgraph',
+      selectedModel: '', thinkingMode: 'auto', checkpointResumePreviewEnabled: true });
+    engine.resumeCheckpoint({ sessionId: 'session-live', runId: 'old', checkpointId: 'cp', onSettled });
+    expect(api.previewCheckpointResume).toHaveBeenCalledOnce();
+    engine.stop();
+    finishPreview();
+    await waitForEngineIdle(engine);
+    expect(api.resumeRun).not.toHaveBeenCalled();
+    expect(onSettled).toHaveBeenCalledExactlyOnceWith('session-live', 'cancelled');
+  });
+
+  it('releases an idle recovery reader without issuing another cancellation', async () => {
+    const api = createApiFacade([]);
+    const cancel = vi.fn();
+    api.cancelRun = vi.fn(api.cancelRun);
+    api.subscribeRunEvents = vi.fn(async () => new ReadableStream<Uint8Array>({ cancel }));
+    const engine = createRunEngine(api);
+    engine.updateConfig({ agentId: 'agent-live', apiFormats: ['responses'], agentFramework: 'langgraph',
+      selectedModel: '', thinkingMode: 'auto' });
+    const recovery = engine.resumeRun({ sessionId: 'session-live', invocationId: 'run', afterSeqId: 2 });
+    await vi.waitFor(() => expect(engine.stage).toBe('streaming'));
+    engine.stop();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(await recovery).toBe('cancelled');
+    expect(api.cancelRun).toHaveBeenCalledExactlyOnceWith('agent-live', 'session-live', 'run');
+  });
+
+  it.each([
+    [{ interaction_id: 'wait' }, false], [{ interaction_id: 'wait' }, true],
+    [{ reason: 'input_required' }, false], [{ reason: 'input_required' }, true],
+  ] as const)('reads past a historical wait %o on replay (completed %s)', async (wait, completed) => {
+    const api = createApiFacade([]);
+    const sessionId = 'session-replay-wait';
+    const invocationId = 'active';
+    api.subscribeRunEvents = async () => new ReadableStream({ start(controller) {
+      const frames = [
+        { EventType: 'run.interrupted', Content: { runtime_event: wait } },
+        ...(completed ? [{ EventType: 'run.completed' }] : []),
+      ];
+      frames.forEach((frame, i) => controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify({
+        SessionId: sessionId, InvocationId: invocationId, SeqId: i + 1, ...frame,
+      }) + '\n\n')));
+      controller.close();
+    } });
+    const engine = createRunEngine(api);
+    const events: RunEvent[] = [];
+    engine.subscribe(e => events.push(e));
+    engine.updateConfig({ agentId: 'agent-live', apiFormats: ['responses'], agentFramework: 'langgraph',
+      selectedModel: '', thinkingMode: 'auto' });
+    const result = await engine.resumeRun({ sessionId, invocationId, afterSeqId: 0 });
+    expect(result).toBe(completed ? 'completed' : 'awaiting-input');
+    expect(events.filter(e => e.type === 'activity').at(-1)).toMatchObject({ status: completed ? 'completed' : 'waiting' });
+    expect(events.filter(e => e.type === 'terminal')).toHaveLength(0);
   });
 
   it('does not call an empty resume subscription completed without a terminal event', async () => {

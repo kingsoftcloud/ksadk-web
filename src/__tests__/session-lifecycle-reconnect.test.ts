@@ -6,6 +6,7 @@ import { useSessionLifecycle } from '../hooks/useSessionLifecycle.js';
 import { useBootstrapStore } from '../stores/bootstrap.js';
 import { useSessionStore } from '../stores/session.js';
 import { useStreamingStore } from '../stores/streaming.js';
+import { sharedInteractionStore } from '../core/interaction/index.js';
 import type { ApiFacade } from '../core/api/types.js';
 import type { UiCapabilities } from '../types/capabilities.js';
 
@@ -143,6 +144,46 @@ describe('session lifecycle reconnect errors', () => {
       status: 'stopped',
     });
     expect(useStreamingStore.getState().banner).toBeNull();
+  });
+
+  it.each(['running', 'waiting_input'])('checking progress replaces the %s observer without stopping the run', async status => {
+    const sessionId = 'recheck-' + status;
+    const signals: AbortSignal[] = [];
+    const subscribeRunEvents = vi.fn((_params, options?: { signal?: AbortSignal }) =>
+      new Promise<ReadableStream<Uint8Array>>((_resolve, reject) => {
+        const signal = options!.signal!;
+        signals.push(signal);
+        signal.addEventListener('abort', () => reject(new CancelledError()), { once: true });
+      }));
+    const events = [
+      { EventType: 'interaction.requested', SessionId: sessionId, InvocationId: 'run',
+        SeqId: 1, Content: { interaction_id: 'approval', kind: 'approval', revision: 1 } },
+      { EventType: 'control.command_accepted', SessionId: sessionId, SeqId: 2, Content: {
+        command_type: 'submit_interaction', status: 'accepted', command_id: 'cmd',
+        interaction_submission: { run_id: 'run', interaction_id: 'approval', expected_revision: 1 },
+      } },
+    ];
+    const actions = lifecycle({
+      listSessionMessages: vi.fn().mockResolvedValue({
+        Messages: [], LatestSeqId: 2, HasMore: false, NextCursor: null,
+      }),
+      listSessionEvents: vi.fn().mockResolvedValue({ Events: events, Total: 2 }),
+      getSession: vi.fn().mockResolvedValue({ ActiveRunStatus: status, ActiveInvocationId: 'run' }),
+      subscribeRunEvents,
+    });
+    try {
+      await actions.loadSession(sessionId);
+      expect(sharedInteractionStore.get(sessionId, 'approval')?.status).toBe('resolving');
+      expect(signals).toHaveLength(1);
+      await actions.loadSession(sessionId);
+      expect(signals[0].aborted).toBe(true);
+      expect(signals).toHaveLength(2);
+      expect(signals[1].aborted).toBe(false);
+      expect(useStreamingStore.getState().getSessionActivity(sessionId)?.status).toBe('running');
+    } finally {
+      actions.runSubscriptionAbortRef.current?.abort();
+      sharedInteractionStore.clearSession(sessionId);
+    }
   });
 
   it('stops a pending subscription when its abort signal is triggered', async () => {

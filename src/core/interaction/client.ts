@@ -152,8 +152,7 @@ export class InteractionClientImpl implements InteractionClient {
     }
 
     // Terminal (resolved by an authoritative SessionEvent): no second
-    // request leaves the client. `resolving` and `failed` stay
-    // submittable — a receipt is never a terminal fact.
+    // request leaves the client. Only a failed attempt allows correction.
     if (record.status === 'resolved' || record.status === 'cancelled' || record.status === 'expired') {
       return syntheticReceipt('duplicate', input.interactionId);
     }
@@ -163,6 +162,9 @@ export class InteractionClientImpl implements InteractionClient {
     // issuing a competing second decision.
     if (record.status === 'resolving') {
       return syntheticReceipt('duplicate', input.interactionId);
+    }
+    if (record.revision !== input.expectedRevision) {
+      return syntheticReceipt('rejected', input.interactionId);
     }
 
     const useInteractionV1 =
@@ -279,6 +281,9 @@ export class InteractionClientImpl implements InteractionClient {
         IdempotencyKey: idempotencyKey,
       });
       const receipt = decodeReceipt(raw);
+      const current = this.store.get(record.sessionId, input.interactionId);
+      if (!current || current.revision !== record.revision || current.runId !== record.runId
+        || isTerminalInteraction(current.status)) return receipt;
 
       if (receipt.status === 'accepted' || receipt.status === 'duplicate') {
         // The receipt only proves the command entered the durable Inbox —
@@ -286,12 +291,24 @@ export class InteractionClientImpl implements InteractionClient {
         // authoritative interaction.resolved/cancelled/expired
         // SessionEvent arrives via the dispatcher or replay. Record the
         // idempotency key for replay correlation.
-        this.store.recordCommand(record.sessionId, input.interactionId, receipt.command_id);
+        if (record.runId && receipt.accepted_seq && receipt.command_id) {
+          this.store.recordAdmission(record.sessionId, {
+            target: { run_id: record.runId, interaction_id: record.interactionId, expected_revision: input.expectedRevision },
+            commandId: receipt.command_id, messageId: receipt.message_id || '',
+            seq: receipt.accepted_seq, processing: false,
+          });
+        } else {
+          this.store.recordCommand(record.sessionId, input.interactionId, receipt.command_id);
+        }
         this.store.recordIdempotencyKey(
           record.sessionId,
           input.interactionId,
           idempotencyKey,
         );
+      } else if (current.extensions.submit_command_id) {
+        // The server admitted a competing command while this request was in
+        // flight. A negative HTTP receipt cannot undo that other admission.
+        return receipt;
       } else if (receipt.status === 'queue_full') {
         // Transient: back to pending so the user can retry.
         this.store.revertToPending(record.sessionId, input.interactionId);
@@ -308,6 +325,11 @@ export class InteractionClientImpl implements InteractionClient {
       }
       return receipt;
     } catch (error) {
+      // A durable admission, updated revision or terminal fact can arrive
+      // over the subscription before the HTTP request fails.
+      const current = this.store.get(record.sessionId, input.interactionId);
+      if (!current || current.revision !== record.revision || current.runId !== record.runId
+        || current.extensions.submit_command_id || isTerminalInteraction(current.status)) throw error;
       const message = error instanceof Error
         ? error.message
         : String(error || '交互提交失败');

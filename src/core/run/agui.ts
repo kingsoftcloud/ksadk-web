@@ -156,6 +156,7 @@ export class AguiRunClient {
   async resume(
     runId: string,
     response: { interruptId: string; status: 'resolved' | 'cancelled'; payload?: unknown; logicalRunId?: string },
+    signal?: AbortSignal,
   ): Promise<AguiRunResult> {
     if (response.status === 'resolved' && response.payload === null) {
       throw new Error('AG-UI 1.0 根 null 答案须通过 Interaction/v1 提交。');
@@ -181,7 +182,7 @@ export class AguiRunClient {
     this.logicalRunId = response.logicalRunId || (typeof originalRun === 'string' ? originalRun : '')
       || this.logicalRunId || this.activeRunId || runId;
     this.activeRunId = runId;
-    return this.execute({ runId, resume });
+    return this.execute({ runId, resume, abortController: this.controllerFor(signal) });
   }
 
   abort(): void {
@@ -331,7 +332,7 @@ export class AguiRunClient {
           ? { ...message, content: snapshot.content } : message) };
       },
       onRunFinishedEvent: ({ outcome }) => {
-        status = outcome === 'interrupt' ? 'interrupted' : 'completed';
+        status = outcome === 'interrupt' ? 'interrupted' : outcome === 'cancelled' ? 'cancelled' : 'completed';
       },
       onRunErrorEvent: () => {
         status = 'failed';
@@ -350,7 +351,7 @@ export class AguiRunClient {
     const pending = this.pendingByRun.get(parameters.runId) || this.agent.pendingInterrupts.slice();
     if (pending.length > 0) {
       this.pendingByRun.set(parameters.runId, pending);
-      if (status !== 'failed') status = 'interrupted';
+      if (status !== 'failed' && status !== 'cancelled') status = 'interrupted';
     }
     return {
       status: finished || status === 'failed' ? status : 'incomplete',
@@ -482,7 +483,7 @@ export class AguiRunClient {
       }
       // Resume consumption is confirmed by RunEngine before its terminal
       // frame closes unresolved cards. A new wait is not a terminal run.
-      if (!resuming) events.push({ type: 'terminal', status: 'completed' });
+      if (!resuming) events.push({ type: 'terminal', status: outcome.type === 'cancelled' ? 'cancelled' : 'completed' });
       this.pendingByRun.set(runId, []);
     } else if (type === 'RUN_ERROR') {
       events.push({ type: 'error', error: new Error('AG-UI 运行失败') });

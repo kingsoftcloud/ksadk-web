@@ -7,6 +7,7 @@ import {
   appendTextBlock,
   finalizeTextBlock,
   replaceTextBlocks,
+  updateTextItem,
   replaceThinkingItem,
   finalizeThinkingBlocks,
   stripMirroredTerminalAnswerFromThinking,
@@ -33,7 +34,7 @@ import {
   sessionEventRunStatus,
 } from '../../utils/session-events.js';
 import { mergeRecoveredRunMessages } from '../../utils/recovered-run.js';
-import { isFailedToolOutput } from '../../utils/tool-display.js';
+import { isFailedToolOutput, toolEntryKey } from '../../utils/tool-display.js';
 import type { Message } from '../../components/chat/types.js';
 import {
   mergeConversationRunMessages,
@@ -42,13 +43,6 @@ import {
 import { sharedInteractionStore } from '../interaction/index.js';
 
 const DEFAULT_RUN_ERROR_MESSAGE = '连接断开或生成出错，请重试';
-
-function toolEntryKey(message: Message, name: string, callId?: string): string {
-  const first = message.tools?.[name];
-  if (!first?.callId) return name;
-  if (callId) return first.callId === callId ? name : callId;
-  return Object.entries(message.tools ?? {}).findLast(([, tool]) => tool.name === name)?.[0] ?? name;
-}
 
 function userFacingRunError(error: Error): string {
   const message = String(error.message || '').trim();
@@ -225,7 +219,9 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
       ms.patchMessages((prev) =>
         prev.map((msg) =>
           msg.id === event.messageId
-            ? {
+            ? event.itemId != null
+              ? { ...msg, ...updateTextItem(msg.blocks, event.itemId, event.delta, event.type) }
+              : {
                 ...msg,
                 content: msg.content + event.delta,
                 blocks: appendTextBlock(msg.blocks, event.delta),
@@ -241,8 +237,11 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
         && event.sessionId !== projection?.draftId) break;
       // This is an authoritative edit of one known message, not a transcript
       // snapshot or a terminal answer (which has separate legacy semantics).
+      if (event.itemId != null) ensureAssistantMessage(ms, event.messageId);
       ms.patchMessages(prev => prev.map(message => message.id === event.messageId && message.role === 'model'
-        ? { ...message, content: event.text, blocks: replaceTextBlocks(message.blocks, event.text) }
+        ? event.itemId != null
+          ? { ...message, ...updateTextItem(message.blocks, event.itemId, event.text, event.type) }
+          : { ...message, content: event.text, blocks: replaceTextBlocks(message.blocks, event.text) }
         : message));
       bumpEventCount(event.sessionId);
       break;
@@ -268,8 +267,9 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
                 return {
                   ...msg,
                   reasoning,
-                  content: event.text,
-                  blocks: finalizeTextBlock(blocks, event.text),
+                  ...(event.itemId != null
+                    ? updateTextItem(blocks, event.itemId, event.text, event.type)
+                    : { content: event.text, blocks: finalizeTextBlock(blocks, event.text) }),
                 };
               })()
             : msg,
@@ -307,7 +307,10 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
       ms.patchMessages((prev) =>
         prev.map((msg) => {
           if (msg.id !== event.messageId) return msg;
-          const key = toolEntryKey(msg, event.name, event.callId);
+          const toolKey = toolEntryKey(msg.tools, event.name, event.callId);
+          const pending = event.extra?.approvalRequestId;
+          const prior = msg.tools?.[toolKey]?.approvalRequestId;
+          const key = typeof pending === 'string' && prior && prior !== pending ? pending : toolKey;
           const current = msg.tools?.[key];
           const extra = event.callId ? { ...event.extra, callId: event.callId } : event.extra;
           const currentApprovalResolved = current?.approvalStatus === 'approved'
@@ -354,8 +357,8 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
       ms.patchMessages((prev) =>
         prev.map((msg) => {
           if (msg.id !== event.messageId) return msg;
-          const status = isFailedToolOutput(event.output) ? 'error' : 'completed';
-          const key = toolEntryKey(msg, event.name, event.callId);
+          const status = event.failed || isFailedToolOutput(event.output) ? 'error' : 'completed';
+          const key = toolEntryKey(msg.tools, event.name, event.callId);
           return {
             ...msg,
             blocks: upsertToolBlock(msg.blocks, event.name, {
@@ -395,7 +398,11 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
       ms.patchMessages((prev) =>
         prev.map((msg) => {
           if (msg.id !== event.messageId) return msg;
-          const existing = msg.tools?.[event.approvalRequestId];
+          // Responses publishes a paused tool followed by its decision card.
+          // Reuse that row even when several requests share the same name.
+          const key = Object.entries(msg.tools || {}).find(([, tool]) =>
+            tool.approvalRequestId === event.approvalRequestId)?.[0] ?? event.approvalRequestId;
+          const existing = msg.tools?.[key];
           const alreadyResolved = existing?.approvalStatus === 'approved'
             || existing?.approvalStatus === 'rejected'
             || existing?.approvalStatus === 'cancelled';
@@ -418,7 +425,7 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
             }),
             tools: {
               ...(msg.tools || {}),
-              [event.approvalRequestId]: {
+              [key]: {
                 ...(existing || {}),
                 name: event.name,
                 args: event.args,
@@ -735,7 +742,7 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
       for (const interaction of projected.interactions) {
         sharedInteractionStore.upsert(interaction);
       }
-      if (wire?.runId === event.result.runId) {
+      if (wire && (wire.runId === event.result.runId || wire.runId === event.replacesInvocationId)) {
         // A replay starts before the outage. Keep the visible wire prefix until
         // the replay reaches it, including while the owner is in the background.
         const prefix = wire.message?.content || '';

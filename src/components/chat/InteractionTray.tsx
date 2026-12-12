@@ -43,6 +43,7 @@ export type InteractionTrayProps = {
   activeIndex: number;
   onSelectIndex: (index: number) => void;
   onRespond: (input: InteractionTrayRespondInput) => void | Promise<unknown>;
+  onCheckStatus?: (sessionId: string) => void;
   /** Local pinned A2UI catalog used for digest validation. */
   localCatalog?: unknown;
   mcpAuthorization?: McpAuthorizationRequest;
@@ -109,7 +110,8 @@ function approvalSummary(interaction: Interaction): {
   cwd: string;
 } {
   const detail = parseRecord(interaction.extensions.detail);
-  const args = parseRecord(interaction.extensions.arguments);
+  const args = asRecord(parseRecord(interaction.message)?.arguments)
+    ? null : parseRecord(interaction.extensions.arguments);
   const source = detail || args || {};
   const rawOperation = interaction.title.replace(/^审批[：:]\s*/, '').trim();
   const operation = ({
@@ -125,6 +127,39 @@ function approvalSummary(interaction: Interaction): {
   };
 }
 
+const RISK_LABELS = new Map([
+  ['low', '低风险'], ['medium', '中等风险'], ['high', '高风险'], ['critical', '极高风险'],
+]);
+
+function ApprovalMessage({ message }: { message: string }) {
+  // Render only the public preview. Unknown fields may be important safety
+  // information, so keep the original text for any unrecognized shape.
+  const preview = parseRecord(message);
+  const args = asRecord(preview?.arguments);
+  const risk = typeof preview?.risk === 'string' ? RISK_LABELS.get(preview.risk) : undefined;
+  if (!preview || !args || ('risk' in preview && !risk)
+    || ('previewTruncated' in preview && typeof preview.previewTruncated !== 'boolean')
+    || Object.keys(preview).some(key => !['arguments', 'risk', 'previewTruncated'].includes(key))) {
+    return <p className="whitespace-pre-wrap break-words">{message}</p>;
+  }
+  return (
+    <div className="space-y-1 text-xs">
+      {risk && <p className="font-semibold">{risk}</p>}
+      {preview.previewTruncated === true && <p className="font-semibold">预览已截断，请核对完整操作后再决定。</p>}
+      {Object.keys(args).length > 0 && (
+        <dl className="max-h-36 space-y-1 overflow-auto rounded-xl bg-[var(--ksadk-interaction-muted-background)] px-2.5 py-2">
+          {Object.entries(args).map(([key, value]) => (
+            <div className="flex items-baseline gap-3 leading-5" key={key}>
+              <dt className="max-w-[40%] shrink-0 break-all text-[var(--ksadk-interaction-muted)]">{key}</dt>
+              <dd className="min-w-0 whitespace-pre-wrap break-all font-mono">{JSON.stringify(value, null, 2)}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </div>
+  );
+}
+
 const OUTCOME_LABEL: Record<string, string> = {
   approved: '已同意',
   rejected: '已拒绝',
@@ -138,12 +173,13 @@ export function InteractionTray({
   activeIndex,
   onSelectIndex,
   onRespond,
+  onCheckStatus,
   localCatalog,
   mcpAuthorization,
   className,
 }: InteractionTrayProps) {
   const registry = useA2uiCatalogRegistry();
-  const [comment, setComment] = useState('');
+  const [feedback, setFeedback] = useState({ key: '', text: '' });
   const [localError, setLocalError] = useState<{ id: string; message: string } | null>(null);
   const [approvalRenderFailure, setApprovalRenderFailure] = useState('');
   const isImeComposing = useImeComposition();
@@ -153,10 +189,13 @@ export function InteractionTray({
   const oauth = active.extensions.mcpAuthorization as McpAuthorizationSnapshot | undefined;
 
   const expired = isExpired(active);
+  const accepted = active.status === 'resolving' && Boolean(active.extensions.submit_command_id);
   const submitError = readSubmitError(active);
   const summary = approvalSummary(active);
   const approvalPreview = validatedApprovalA2ui(active, registry);
   const approvalKey = JSON.stringify([active.sessionId, active.interactionId, active.revision]);
+  const comment = feedback.key === approvalKey ? feedback.text : '';
+  const setComment = (text: string) => setFeedback({ key: approvalKey, text });
   const approvalBindings = approvalPreview && approvalRenderFailure !== approvalKey
     ? a2uiApprovalBindings(approvalPreview, registry) : [];
   const customApproval = approvalBindings.length > 0;
@@ -189,7 +228,7 @@ export function InteractionTray({
     if (disabled) return;
     let answer: JsonValue;
     try { answer = jsonValue(response); } catch {
-      setLocalError({ id: active.interactionId, message: '答案必须是合法 JSON 值。' }); return;
+      setLocalError({ id: approvalKey, message: '答案必须是合法 JSON 值。' }); return;
     }
     setLocalError(null);
     void Promise.resolve(
@@ -228,7 +267,7 @@ export function InteractionTray({
             <span data-testid="interaction-tray-title">
               {active.title}
             </span>
-            {summary.operation ? (
+            {summary.operation && summary.operation !== active.title.trim() ? (
               <span className="truncate text-[11px] text-[var(--ksadk-interaction-muted)]">
                 {summary.operation}
               </span>
@@ -277,10 +316,10 @@ export function InteractionTray({
 
         {oauth ? <McpAuthorizationCard key={active.interactionId} sessionId={active.sessionId}
           snapshot={oauth} request={mcpAuthorization} /> : <>
-        {active.message !== summary.command ? (
-          <p className="mt-2 whitespace-pre-wrap break-words text-sm font-medium leading-5 text-[var(--ksadk-interaction-foreground)]" data-testid="interaction-tray-message">
-            {active.message}
-          </p>
+        {active.message && active.message !== summary.command ? (
+          <div className="mt-2 whitespace-pre-wrap break-words text-sm font-medium leading-5 text-[var(--ksadk-interaction-foreground)]" data-testid="interaction-tray-message">
+            {active.kind === 'approval' ? <ApprovalMessage message={active.message} /> : active.message}
+          </div>
         ) : null}
 
         {summary.command || summary.reason || summary.cwd ? (
@@ -310,7 +349,7 @@ export function InteractionTray({
           </p>
         ) : null}
 
-        {localError?.id === active.interactionId ? <p role="alert">{localError.message}</p> : null}
+        {localError?.id === approvalKey ? <p role="alert">{localError.message}</p> : null}
         {submitError ? (
           <p className="mt-2 text-xs font-medium text-rose-600 dark:text-rose-400" data-testid="interaction-tray-error">
             提交失败（{submitError.code}）：{submitError.message}
@@ -318,6 +357,7 @@ export function InteractionTray({
           </p>
         ) : null}
 
+        {!accepted && <>
         {approvalPreview ? (
           <div data-testid={customApproval ? 'interaction-approval-a2ui' : 'interaction-approval-preview'}
             className={customApproval ? undefined : '[&_button]:hidden [&_[role=button]]:hidden'}>
@@ -444,13 +484,20 @@ export function InteractionTray({
           </div>
         )}
 
+        </>}
         {active.status === 'resolving' ? (
-          <p role="status" data-testid="interaction-submit-progress" className="mt-2 flex items-center gap-1.5 text-xs text-[var(--ksadk-interaction-muted)]">
-            <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-            {active.extensions.submit_command_id
-              ? '已提交，等待 Agent 处理。处理结果将显示在对话中。'
-              : '正在发送，请稍候…'}
-          </p>
+          <div className="mt-2 flex items-center gap-1.5 text-xs text-[var(--ksadk-interaction-muted)]">
+            <p role="status" data-testid="interaction-submit-progress" className="flex items-center gap-1.5">
+              <LoaderCircle className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+              {!accepted ? '正在发送，请稍候…' : active.extensions.submit_processing
+                ? 'Agent 正在处理，结果将显示在对话中。'
+                : '已提交，等待 Agent 处理。处理结果将显示在对话中。'}
+            </p>
+            {accepted && onCheckStatus ? (
+              <button type="button" className="ml-auto shrink-0 underline underline-offset-2"
+                onClick={() => onCheckStatus(active.sessionId)}>检查进度</button>
+            ) : null}
+          </div>
         ) : null}
         </>}
       </div>

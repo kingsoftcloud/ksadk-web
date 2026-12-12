@@ -1,4 +1,6 @@
 import { orderTranscript } from './transcript-order.js';
+import { isInputInterrupt } from './run-state.js';
+import { runtimePlanKind } from '../core/conversation/plan.js';
 import { langGraphToolResultCallId, RuntimeConversationIngress } from '../core/conversation/runtime-ingress.js';
 import { interactionFromSessionEvent } from '../core/interaction/adapters/session-events.js';
 import { projectConversationItems } from '../core/conversation/presentation.js';
@@ -26,6 +28,23 @@ function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
     : null;
+}
+
+/** The public InvocationId can alias a native run. Nested native identities
+ * must still agree before a row can bind a cursor or enter history. */
+export function sessionEventIdentity(row: PersistedSessionEventRecord, sessionId: string) {
+  const raw = row as Record<string, unknown>;
+  const content = row.Content;
+  const envelope = record(content?.session_event || content?.sessionEvent);
+  const frame = record(content?.runtime_event || content?.runtimeEvent);
+  const payload = record(envelope?.payload ?? raw.payload);
+  if ([row.SessionId, raw.session_id, envelope?.session_id, frame?.session_id, payload?.session_id]
+    .some(owner => owner && owner !== sessionId)) return null;
+  const runs = [raw.run_id, envelope?.run_id, frame?.run_id, payload?.run_id].filter(Boolean);
+  const runId = runs[0];
+  if (!runId) return {};
+  if (typeof runId !== 'string' || runs.some(candidate => candidate !== runId)) return null;
+  return { runId };
 }
 
 /** For display, a native ToolNode result belongs to the call in its parent graph.
@@ -524,13 +543,7 @@ export function rebuildPersistedSessionHistory(
   const canonicalTerminalRunIds = new Set<string>();
   const fullyObservedRunIds = new Set<string>();
 
-  const orderedRecords = [...(records || [])].filter(row => {
-    const content = row.Content;
-    const envelope = record(content?.session_event || content?.sessionEvent);
-    const frame = record(content?.runtime_event || content?.runtimeEvent);
-    return [row.SessionId, envelope?.session_id, frame?.session_id]
-      .every(owner => !owner || owner === sessionId);
-  }).sort(
+  const orderedRecords = (records || []).filter(row => sessionEventIdentity(row, sessionId)).sort(
     (left, right) => Number(left.SeqId || 0) - Number(right.SeqId || 0),
   );
   const startsAtSessionBeginning = Number(firstSourceSeqId ?? orderedRecords[0]?.SeqId ?? 0) <= 1;
@@ -607,17 +620,27 @@ export function rebuildPersistedSessionHistory(
     frames.some(hasDescriptor)).map(([runId]) => runId));
   const replayedRuns = new Map<string, Message[]>();
   const failedStrictRuns = new Set<string>();
+  const supplementalMessages: Message[] = [];
   for (const [runId, frames] of framesByRun) {
-    if (!remoteRuns.has(runId) && !completeCanonicalRunIds.has(runId)
-      && !frames.some(frame => ['item.failed', 'run.failed'].includes(String(frame.event_type)))) continue;
     const hasRootStart = frames.some(frame => frame.event_type === 'run.started' && !frame.parent_scope_id);
+    const terminal = frames.find(frame => !frame.parent_scope_id && !isInputInterrupt(frame)
+      && ['run.completed', 'run.failed', 'run.canceled', 'run.cancelled', 'run.interrupted'].includes(String(frame.event_type)));
+    const stopped = terminal && ['run.canceled', 'run.cancelled', 'run.interrupted'].includes(String(terminal.event_type));
+    const canReplay = remoteRuns.has(runId) || completeCanonicalRunIds.has(runId) || stopped
+      || frames.some(frame => ['item.failed', 'run.failed'].includes(String(frame.event_type)));
     const starts = new Set<string>();
     const descriptorStartsLoaded = frames.every(frame => {
       const key = JSON.stringify([frame.scope_id, frame.item_id]);
       if (frame.event_type === 'item.started') starts.add(key);
       return !hasDescriptor(frame) || starts.has(key);
     });
-    if (!hasRootStart || !descriptorStartsLoaded) continue;
+    // A newest-only page may contain a plan or root stop without the reply.
+    // These rows supplement the fallback until a complete run can replace it.
+    const partial = !canReplay || !hasRootStart || !descriptorStartsLoaded;
+    const replayFrames = partial
+      ? frames.filter(frame => (stopped && frame === terminal) || (!frame.parent_scope_id && runtimePlanKind(frame)))
+      : frames;
+    if (!replayFrames.length) continue;
     // One malformed run must not prevent other runs or independent
     // Interaction/v1 records on this page from being hydrated.
     try {
@@ -625,7 +648,7 @@ export function rebuildPersistedSessionHistory(
       const operations: HistoryReplayOperation[] = [];
       const mayInterleave = frames.some(frame => frame.item_kind === 'tool_call')
         && frames.some(frame => frame.event_type === 'run.completed' && !frame.parent_scope_id);
-      for (const frame of frames) {
+      for (const frame of replayFrames) {
         const item = ingress.apply(frame);
         if (!item || !mayInterleave) continue;
         const assistantText = item.kind === 'assistant_text' && item.visibility === 'public';
@@ -647,12 +670,16 @@ export function rebuildPersistedSessionHistory(
       }).messages.map((message, index) => {
         // Agent-block rows use a qualified [run, scope, item] identity. Both
         // profiles must retain the item's position, not the root run's start.
-        const first = frames.find(frame => (frame.item_id === message.itemId
+        const first = frames.find(frame => (frame.event_id === message.eventId || frame.item_id === message.itemId
           || JSON.stringify([frame.run_id, frame.scope_id, frame.item_id]) === message.itemId)
           && (!message.scopeId || frame.scope_id === message.scopeId)) || frames[0];
         return { ...message, invocationId: runId, timestamp: timestamp + index,
           historyOrder: { seq: Number(first.seq), index } };
       });
+      if (partial) {
+        supplementalMessages.push(...messages);
+        continue;
+      }
       replayedRuns.set(runId, presentation.terminalStatus === 'completed'
         ? interleaveHistoricalText(messages, operations) : messages);
     } catch (error) {
@@ -716,7 +743,7 @@ export function rebuildPersistedSessionHistory(
     return seq && Number.isSafeInteger(seq)
       ? { ...message, historyOrder: { ...message.historyOrder, seq } } : message;
   });
-  let messages = orderTranscript([...retainedFallback, ...canonicalMessages, ...orderedPartial]);
+  let messages = orderTranscript([...retainedFallback, ...canonicalMessages, ...orderedPartial, ...supplementalMessages]);
 
   for (const [runId, projectedRemote] of replayedRuns) {
     if (!projectedRemote.length) continue;
