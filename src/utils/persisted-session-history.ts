@@ -78,11 +78,12 @@ function eventTimestamp(value: unknown): number {
 
 // LangGraph approvals can omit the call ID. The HITL middleware writes one
 // ToolMessage per rejected call, in the scope that requested it.
-function applyRejectedToolCalls(
+function applyPersistedToolOutcomes(
   messages: Message[], records: PersistedSessionEventRecord[], frames: Array<KernelSessionEventFrame | null>,
   sessionId: string, terminalRunIds: Set<string>,
 ): Message[] {
   const rejectedRuns = new Set<string>();
+  const timedOutRuns = new Set<string>();
   const key = (run: string, id: string) => JSON.stringify([run, id]);
   const rejectedApprovals = new Set<string>();
   for (const row of records) {
@@ -94,6 +95,12 @@ function applyRejectedToolCalls(
   }
   const scopesByCall = new Map<string, Set<string>>();
   for (const frame of frames) {
+    // Recovery can close the root under a different scope ID. A partial
+    // page can also lack run.started. Do not settle resumable interrupts.
+    if (frame?.event_type === 'run.interrupted' && !frame.parent_scope_id
+      && frame.reason === 'runtime_backend_timeout' && typeof frame.run_id === 'string') {
+      timedOutRuns.add(frame.run_id);
+    }
     if (frame?.item_kind !== 'data' || frame.event_type !== 'item.completed'
       || typeof frame.run_id !== 'string' || typeof frame.scope_id !== 'string'
       || record(frame.source)?.framework !== 'langgraph') continue;
@@ -113,7 +120,7 @@ function applyRejectedToolCalls(
       }
     }
   }
-  if (!rejectedRuns.size) return messages;
+  if (!rejectedRuns.size && !timedOutRuns.size) return messages;
   // After coalescing, an unscoped row left beside scoped owners is ambiguous.
   const scopedCalls = new Set<string>();
   for (const message of messages) {
@@ -127,7 +134,7 @@ function applyRejectedToolCalls(
     if (message.agentBlock) return { ...message, agentBlock: { ...message.agentBlock,
       messages: message.agentBlock.messages.map(settle) } };
     const run = message.invocationId || message.runId;
-    if (!run || !rejectedRuns.has(run) || message.role !== 'model') return message;
+    if (!run || (!rejectedRuns.has(run) && !timedOutRuns.has(run)) || message.role !== 'model') return message;
     const statusFor = (id: unknown, approvalId: unknown, status: string) => {
       if (!['running', 'paused', 'unknown'].includes(status)) return;
       const call = typeof id === 'string' ? key(run, id) : '';
@@ -136,7 +143,7 @@ function applyRejectedToolCalls(
         || (scopes && (message.scopeId ? scopes.has(message.scopeId) : scopes.size === 1 && !scopedCalls.has(call)))) {
         return { status: 'completed' as const, approvalStatus: 'rejected' as const };
       }
-      if (status !== 'unknown' && terminalRunIds.has(run)) return { status: 'unknown' as const };
+      if (status !== 'unknown' && (terminalRunIds.has(run) || timedOutRuns.has(run))) return { status: 'unknown' as const };
     };
     return { ...message,
       tools: message.tools && Object.fromEntries(Object.entries(message.tools).map(([name, tool]) =>
@@ -731,7 +738,7 @@ export function rebuildPersistedSessionHistory(
     applyLegacyTerminalReceipts(messages, orderedRecords, canonicalTerminalRunIds),
   ));
   return {
-    messages: applyRejectedToolCalls(transcript, orderedRecords, historyFrames, sessionId, canonicalTerminalRunIds),
+    messages: applyPersistedToolOutcomes(transcript, orderedRecords, historyFrames, sessionId, canonicalTerminalRunIds),
     canonicalRunIds: [...completeCanonicalRunIds],
     translatedEvents,
   };
