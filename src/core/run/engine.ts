@@ -923,6 +923,7 @@ export class RunEngineImpl implements RunEngine {
       if (terminalStatus) this.emit({ type: 'stream_ended', runId: params.invocationId });
       if (terminalStatus || !params.reconnect) params.onSessionReloadNeeded?.();
       if (terminalStatus === 'completed') return 'completed';
+      if (terminalStatus === 'interrupted') return 'unknown';
       if (terminalStatus === 'cancelled' || terminalStatus === 'canceled' || terminalStatus === 'aborted') return 'cancelled';
       return terminalStatus ? 'failed' : 'unknown';
     } catch (error) {
@@ -1016,7 +1017,8 @@ export class RunEngineImpl implements RunEngine {
       && TERMINAL_RUN_STATUSES.has(status)) return status;
     if (signal.aborted) return null;
     const history = await this.api.listSessionEvents(sessionId, {
-      eventTypes: ['run_status', 'run.completed', 'run.failed', 'run.canceled', 'run.cancelled'], limit: 20, signal,
+      eventTypes: ['run_status', 'run.completed', 'run.failed', 'run.canceled', 'run.cancelled',
+        'run.interrupted', 'control.run_transition'], limit: 20, signal,
     });
     for (const event of history.Events as SessionEventRecord[]) {
       if (event.SessionId === sessionId && replay.matches(event.InvocationId) && replay.accepts(event)) {

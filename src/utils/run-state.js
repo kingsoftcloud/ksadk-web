@@ -51,10 +51,24 @@ export function isInputInterrupt(frame, type = frame?.event_type) {
   return type === 'run.interrupted' && (Boolean(frame?.interaction_id) || frame?.reason === 'input_required');
 }
 
+// A committed transition ends a run even if its preceding runtime frame
+// described a temporary wait. SSE flattens the payload, history retains it.
+export function terminalControlStatus(frame) {
+  if (frame?.family !== 'control' || frame.event_type !== 'control.run_transition'
+    || frame.parent_scope_id || frame.payload?.parent_scope_id) return '';
+  const state = String(frame.payload?.state ?? frame.state ?? '').toLowerCase();
+  return RUN_TERMINAL_STATUSES.has(state) ? state : '';
+}
+
 export function sessionEventRunStatus(event) {
   const type = eventType(event);
-  if (type !== 'run_status' && !type.startsWith('run.')) return '';
   const content = event?.Content || event?.content || {};
+  if (type === 'control.run_transition') {
+    const transition = content.session_event ?? content.sessionEvent ?? event;
+    if (transition.session_id && event.SessionId && transition.session_id !== event.SessionId) return '';
+    return terminalControlStatus(transition);
+  }
+  if (type !== 'run_status' && !type.startsWith('run.')) return '';
   const payload = content?.payload || event?.payload || {};
   const frame = content.runtime_event ?? content.runtimeEvent
     ?? content.session_event?.payload ?? content.sessionEvent?.payload ?? payload;

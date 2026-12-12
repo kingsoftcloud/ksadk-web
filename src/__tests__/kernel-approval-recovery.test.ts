@@ -162,6 +162,23 @@ it('clears an ADK wait on resolution without losing a parallel interaction', asy
   expect(replay.awaitingInput()).toBe(false);
 });
 
+it('limits control terminals to root transitions for this session', async () => {
+  const { sessionEventRunStatus } = await import('../utils/run-state.js');
+  const status = (fields = {}) => sessionEventRunStatus({
+    EventType: 'control.run_transition', SessionId: 'session', InvocationId: 'run',
+    Content: { session_event: {
+      session_id: 'session', family: 'control', event_type: 'control.run_transition',
+      run_id: 'run', payload: { state: 'interrupted' }, ...fields,
+    } },
+  });
+  expect(status()).toBe('interrupted');
+  expect(status({ session_id: 'other' })).toBe('');
+  expect(status({ parent_scope_id: 'child' })).toBe('');
+  expect(status({ payload: { parent_scope_id: 'child', state: 'cancelled' } })).toBe('');
+  expect(status({ family: 'runtime' })).toBe('');
+  expect(status({ event_type: 'control.command_rejected' })).toBe('');
+});
+
 it('applies the same nested ownership checks to history pages and live recovery', async () => {
   const { createRunReplay } = await import('../core/run/replay.js');
   const { rebuildPersistedSessionHistory } = await import('../utils/persisted-session-history.js');

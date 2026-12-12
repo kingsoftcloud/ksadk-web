@@ -157,6 +157,30 @@ describe('command-bound native hosted streaming', () => {
 });
 
 describe('terminal ownership in a single kernel read', () => {
+  it('ends an input wait on a durable interruption before a late completion', async () => {
+    const frames = [
+      { seq: 1, family: 'runtime', event_type: 'run.started', run_id: 'root' },
+      { seq: 2, family: 'runtime', event_type: 'run.interrupted', reason: 'input_required', run_id: 'root' },
+      { seq: 3, family: 'control', event_type: 'control.run_transition', state: 'interrupted', run_id: 'root' },
+      { seq: 4, family: 'runtime', event_type: 'run.completed', run_id: 'root' },
+    ];
+    const api = {
+      runAgent: vi.fn(async () => bytes(JSON.stringify({ Data: { ReceiptStatus: 'accepted', CommandId: commandId } }))),
+      subscribeSessionEvents: vi.fn(async () => bytes(new TextDecoder().decode(encode(frames)))),
+    } as unknown as ApiFacade;
+    const engine = createRunEngine(api);
+    const settled = vi.fn();
+    const events: RunEvent[] = [];
+    engine.subscribe(event => events.push(event));
+    engine.updateConfig({ agentId: 'agent', apiFormats: ['responses'], agentFramework: 'langgraph',
+      selectedModel: '', thinkingMode: 'auto', kernelSessionEventsEnabled: true, kernelCommandEventsEnabled: true });
+    engine.start({ text: 'task', sessionId: 'session', attachments: [], onSettled: settled });
+    await vi.waitFor(() => expect(settled).toHaveBeenCalled());
+    expect(settled).toHaveBeenCalledExactlyOnceWith('session', 'unknown');
+    expect(api.subscribeSessionEvents).toHaveBeenCalledTimes(1);
+    expect(events.some(event => event.type === 'activity' && event.status === 'stopped')).toBe(true);
+  });
+
   it.each([
     ['run.canceled', 'run.completed', 'cancelled'],
     ['run.completed', 'run.failed', 'completed'],

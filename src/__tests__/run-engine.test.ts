@@ -2562,6 +2562,39 @@ describe('RunEngineImpl', () => {
     expect(events.filter(e => e.type === 'terminal')).toHaveLength(0);
   });
 
+  it.each([
+    ['interrupted', 'unknown', 'stopped'],
+    ['cancelled', 'cancelled', 'stopped'],
+    ['failed', 'failed', 'failed'],
+    ['waiting', 'completed', 'completed'],
+  ])('respects the durable %s transition after a reason-only wait on replay', async (state, outcome, status) => {
+    const sessionId = 'session-replay-transition';
+    const invocationId = 'active';
+    const api = createApiFacade([]);
+    api.subscribeRunEvents = async () => new ReadableStream({ start(controller) {
+      const frames = [
+        { EventType: 'run.interrupted', Content: { runtime_event: { reason: 'input_required' } } },
+        { EventType: 'control.run_transition', Content: { session_event: {
+          family: 'control', event_type: 'control.run_transition', session_id: sessionId,
+          run_id: invocationId, payload: { state },
+        } } },
+        { EventType: 'run.completed' },
+      ];
+      frames.forEach((frame, i) => controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify({
+        SessionId: sessionId, InvocationId: invocationId, SeqId: i + 1, ...frame,
+      }) + '\n\n')));
+      controller.close();
+    } });
+    const engine = createRunEngine(api);
+    const events: RunEvent[] = [];
+    engine.subscribe(e => events.push(e));
+    engine.updateConfig({ agentId: 'agent-live', apiFormats: ['responses'], agentFramework: 'langgraph',
+      selectedModel: '', thinkingMode: 'auto' });
+    expect(await engine.resumeRun({ sessionId, invocationId, afterSeqId: 0 })).toBe(outcome);
+    expect(events.filter(e => e.type === 'activity').at(-1)).toMatchObject({ status });
+    expect(events.filter(e => e.type === 'stream_ended')).toHaveLength(1);
+  });
+
   it('does not call an empty resume subscription completed without a terminal event', async () => {
     const api = createApiFacade([]);
     api.subscribeRunEvents = async () => new ReadableStream<Uint8Array>({ start(controller) { controller.close(); } });

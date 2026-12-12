@@ -12,7 +12,7 @@
  */
 
 import { runtimePlanKind } from '../conversation/plan.js';
-import { isInputInterrupt } from '../../utils/run-state.js';
+import { isInputInterrupt, terminalControlStatus } from '../../utils/run-state.js';
 import { cancelReaderOnAbort } from '../transport/abort-reader.js';
 
 export type KernelSessionEventFrame = Record<string, unknown>;
@@ -38,8 +38,6 @@ const RUN_STATUS_BY_EVENT_TYPE: Record<string, string> = {
   'run.cancelled': 'cancelled',
   'run.interrupted': 'interrupted',
 };
-
-const TERMINAL_CONTROL_STATES = new Set(['completed', 'failed', 'cancelled', 'canceled']);
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -237,8 +235,8 @@ export class KernelRunEventTranslator {
         return { ...base(), EventType: eventType, Content: frame };
       }
       if (eventType === 'control.run_transition') {
-        const state = String(frame.state || '').toLowerCase();
-        if (TERMINAL_CONTROL_STATES.has(state)) {
+        const state = terminalControlStatus(frame);
+        if (state) {
           return { ...base(), EventType: 'run_status', Content: { status: state } };
         }
       }
