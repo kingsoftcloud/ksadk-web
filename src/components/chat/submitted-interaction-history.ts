@@ -35,6 +35,19 @@ export function interactionForA2uiActivity(
   return candidates.length === 1 ? candidates[0] : undefined;
 }
 
+/** A native review may finish without ever producing a tool or A2UI message.
+ * Require both the original decision schema and a matching terminal fact. */
+export function hasRecordedDecision(interaction: Interaction): boolean {
+  if (interaction.kind !== 'approval' || interaction.status !== 'resolved'
+    || interaction.presentation?.a2ui || interaction.extensions.mcpAuthorization) return false;
+  const action = interaction.outcome === 'approved' ? 'approve' : interaction.outcome === 'rejected' ? 'reject' : null;
+  const properties = interaction.requestSchema?.properties;
+  if (!action || !properties || typeof properties !== 'object' || !('decision' in properties)) return false;
+  const { decision } = properties;
+  return !!decision && typeof decision === 'object' && 'enum' in decision
+    && Array.isArray(decision.enum) && decision.enum.includes(action);
+}
+
 /** Attach unprojected metadata to its loaded run, independently of virtualization. */
 export function missingSubmittedInputHistory(
   messages: readonly Message[], interactions: readonly Interaction[] = [],
@@ -75,7 +88,7 @@ export function missingSubmittedInputHistory(
   const seen = new Set<string>();
   for (const interaction of interactions) {
     const approvalHistory = ['resolved', 'expired'].includes(interaction.status)
-      && (validatedApprovalA2ui(interaction, registry) || batchApproval(interaction));
+      && (hasRecordedDecision(interaction) || validatedApprovalA2ui(interaction, registry) || batchApproval(interaction));
     if (!interaction.runId || (!submittedResponse(interaction) && !approvalHistory) || seen.has(interaction.interactionId)) continue;
     seen.add(interaction.interactionId);
     const anchor = !anchors.has(interaction.interactionId);

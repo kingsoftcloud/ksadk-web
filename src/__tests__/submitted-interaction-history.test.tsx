@@ -23,6 +23,42 @@ const render = (messages: Message[], records = [interaction]) => renderToStaticM
   onRespondToApproval={() => {}} onSubmitFeedback={() => {}} onDeleteFeedback={() => {}} />);
 
 describe('unprojected submitted node input history', () => {
+  it('keeps each resolved native decision on its own run when the graph returned text directly', () => {
+    const first: Interaction = {
+      ...interaction, kind: 'approval', outcome: 'approved', title: '写入临时核对回执', interactionId: 'first',
+      requestSchema: { type: 'object', properties: { decision: { type: 'string', enum: ['approve', 'reject'] } },
+        required: ['decision'] },
+      message: JSON.stringify({ arguments: { file: 'hidden-argument.csv' } }),
+    };
+    const second = { ...first, title: '生成本次核对摘要', interactionId: 'second', outcome: 'rejected' as const };
+    const records = [first, first, second];
+    const messages = [row('final'), row('foreign', 'other', 20)];
+    const html = render(messages, records);
+    expect(html.match(/data-testid="interaction-history-anchor"/g)).toHaveLength(2);
+    expect(html).toContain('写入临时核对回执');
+    expect(html).toContain('已同意');
+    expect(html).toContain('生成本次核对摘要');
+    expect(html).toContain('已拒绝');
+    expect(html).toContain('执行结果请查看任务记录');
+    expect(html).not.toMatch(/>decision<|hidden-argument|accepted-resource|interaction-approve|interaction-reject/);
+    const anchored = missingSubmittedInputHistory(messages, records);
+    expect([...anchored.keys()]).toEqual(['final']);
+    expect(anchored.get('final')?.map(r => r.interaction.interactionId)).toEqual(['first', 'second']);
+    expect(missingSubmittedInputHistory(messages, [
+      { ...first, status: 'pending', outcome: null }, { ...second, status: 'cancelled', outcome: 'cancelled' },
+      { ...first, requestSchema: null }, { ...first, runId: 'missing' },
+    ]).size).toBe(0);
+  });
+
+  it('does not duplicate a native decision already attached to a tool', () => {
+    const record: Interaction = { ...interaction, kind: 'approval', outcome: 'rejected',
+      requestSchema: { type: 'object', properties: { decision: { enum: ['approve', 'reject'] } } } };
+    const tool = { name: 'save', args: '', status: 'completed' as const, approvalRequestId: 'input' };
+    const message = { ...row('with-tool'), tools: { save: tool } };
+    expect(missingSubmittedInputHistory([message], [record]).size).toBe(0);
+    expect(render([message], [record]).match(/data-testid="interaction-history-anchor"/g)).toHaveLength(1);
+  });
+
   it.each([false, true])('distinguishes pending input from approval in the timeline (%s)', blocks => {
     const tool = { name: 'input', args: '', status: 'paused' as const,
       approvalRequestId: 'input', approvalStatus: 'pending' as const };
