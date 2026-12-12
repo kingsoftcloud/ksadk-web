@@ -9,6 +9,7 @@ import type {
   ConversationTimelineEntry,
 } from './types.js';
 import { mergeA2uiMessages } from '../a2ui/history.js';
+import { langGraphOutputRefs, selectedLangGraphText } from './langgraph-output.js';
 import { planSteps } from './plan.js';
 import { findA2uiActivityOwner, type A2uiActivityOwner } from '../a2ui/transcript.js';
 
@@ -270,6 +271,34 @@ function projectTimeline(items: ConversationItem[]): ConversationTimelineEntry[]
   });
 }
 
+function selectLangGraphReplies(items: ConversationItem[]): ConversationItem[] {
+  const selections = new Map<string, ReadonlySet<string> | undefined>();
+  for (const item of items) {
+    if (item.nativeRef.framework !== 'langgraph' || selections.has(item.runId)) continue;
+    const reason = conversationTerminalReason(item);
+    if (reason) selections.set(item.runId, reason === 'completed'
+      ? langGraphOutputRefs(item.payload.outputRefs ?? item.payload.output_refs) : undefined);
+  }
+  if (!selections.size) return items;
+  return items.flatMap(item => {
+    const refs = selections.get(item.runId);
+    if (!refs || item.kind !== 'assistant_text' || item.nativeRef.framework !== 'langgraph'
+      || item.parentItemId) return [item];
+    const native = item.nativeRef;
+    const child = Boolean(native.parentScopeId || native.parent_scope_id);
+    if (!selectedLangGraphText(refs, native.scopeId ?? native.scope_id,
+      native.runtimeItemId ?? native.runtime_item_id, child, item.lifecycle === 'failed')) return [];
+    if (!child) return [item];
+    if (item.lifecycle !== 'completed' || item.visibility !== 'public') return [];
+    // Use the selected snapshot in the root summary without changing the
+    // reducer's child identity, which remains necessary for replay.
+    const nativeRef = { ...native };
+    delete nativeRef.parentScopeId;
+    delete nativeRef.parent_scope_id;
+    return [{ ...item, nativeRef }];
+  });
+}
+
 /**
  * Produce passive renderer data. Unknown kinds or payload schema versions are
  * converted to fallback cards; A2UI and approvals remain typed data and are
@@ -283,6 +312,7 @@ export function projectConversationItems(
     item.visibility === 'public'
     || (options.includeInternal === true && item.visibility === 'internal')
   ));
+  visible = selectLangGraphReplies(visible);
   if (options.profile === 'flat-v1' && visible.some(item => item.kind === 'agent')) {
     const agents = visible.filter(item => item.kind === 'agent');
     const triggers = new Set(agents.flatMap(agent => triggerFamily(agent, visible).map(item => item.itemId)));

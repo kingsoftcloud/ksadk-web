@@ -1,6 +1,7 @@
 import { orderTranscript } from './transcript-order.js';
 import { isInputInterrupt } from './run-state.js';
 import { runtimePlanKind } from '../core/conversation/plan.js';
+import { langGraphOutputRefs, selectedLangGraphText } from '../core/conversation/langgraph-output.js';
 import { langGraphToolResultCallId, RuntimeConversationIngress } from '../core/conversation/runtime-ingress.js';
 import { interactionFromSessionEvent } from '../core/interaction/adapters/session-events.js';
 import { projectConversationItems } from '../core/conversation/presentation.js';
@@ -518,6 +519,32 @@ function cancelledInteractionRunIds(
   return cancelled;
 }
 
+function excludedLangGraphTexts(frames: (KernelSessionEventFrame | null)[]) {
+  // Newest-first pages can lack run.started. Apply the same decision before
+  // compatibility translation combines multiple items into a single string.
+  const selections = new Map<string, ReadonlySet<string> | undefined>();
+  for (const frame of frames) {
+    if (!frame || frame.parent_scope_id || typeof frame.run_id !== 'string'
+      || record(frame.source)?.framework !== 'langgraph' || selections.has(frame.run_id)) continue;
+    if (frame.event_type === 'run.completed') {
+      selections.set(frame.run_id, langGraphOutputRefs(frame.output_refs));
+    } else if (['run.failed', 'run.canceled', 'run.cancelled'].includes(String(frame.event_type))) {
+      selections.set(frame.run_id, undefined);
+    }
+  }
+  const excluded = new Set<string>();
+  if (!selections.size) return excluded;
+  for (const frame of frames) {
+    if (!frame || frame.item_kind !== 'message' || record(frame.source)?.framework !== 'langgraph') continue;
+    const refs = selections.get(String(frame.run_id));
+    if (refs && !selectedLangGraphText(refs, frame.scope_id, frame.item_id,
+      Boolean(frame.parent_scope_id), frame.event_type === 'item.failed')) {
+      excluded.add(JSON.stringify([frame.run_id, frame.scope_id, frame.item_id]));
+    }
+  }
+  return excluded;
+}
+
 /**
  * Rebuild the transcript for runs that have canonical RuntimeEvent/v2
  * history. Cumulative ListSessionMessages rows remain only a compatibility
@@ -548,6 +575,7 @@ export function rebuildPersistedSessionHistory(
   );
   const startsAtSessionBeginning = Number(firstSourceSeqId ?? orderedRecords[0]?.SeqId ?? 0) <= 1;
   const historyFrames = toolHistoryFrames(orderedRecords);
+  const excludedText = excludedLangGraphTexts(historyFrames);
   // A partial page may contain the message start but not the root run start.
   // The compatibility translator emits its text after the tool has completed.
   // Match full replay order without changing the event sequence used by cursors.
@@ -574,6 +602,8 @@ export function rebuildPersistedSessionHistory(
       const key = JSON.stringify([runId, frame.scope_id || runId, frame.item_id]);
       if (!messageStarts.has(key)) messageStarts.set(key, Number(persisted.SeqId || frame.seq));
     }
+    if (excludedText.size && frame.item_kind === 'message'
+      && excludedText.has(JSON.stringify([runId, frame.scope_id, frame.item_id]))) continue;
     const translated = translator.translate(frame);
     if (!translated) continue;
     translatedEvents.push({
