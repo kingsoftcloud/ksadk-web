@@ -181,6 +181,7 @@ function runtimeItemMetadata(
  */
 export class KernelRunEventTranslator {
   private readonly seen = new Set<string>();
+  private readonly closedMessages = new Set<string>();
   private readonly textByPart = new Map<string, string>();
   private readonly toolNameByCallId = new Map<string, string>();
   private readonly toolCallByItemId = new Map<string, { callId: string; name: string }>();
@@ -244,6 +245,14 @@ export class KernelRunEventTranslator {
     }
 
     if (family !== 'runtime' || runtimePlanKind(frame)) return null;
+    const nativeKind = frameNativeKind(frame);
+    // Preserve closure even if the terminal itself is filtered out below.
+    // New completed snapshots remain authoritative, including revisions.
+    if (frame.item_id && (frame.item_kind === 'message' || nativeKind === 'agentMessage')) {
+      if (eventType === 'item.completed' || eventType === 'item.failed') {
+        this.closedMessages.add(itemKey);
+      } else if (this.closedMessages.has(itemKey)) return null;
+    }
     const metadata = asRecord(asRecord(frame.source)?.metadata);
     const visibility = metadata?.conversation_visibility ?? metadata?.visibility;
     if (eventType.startsWith('item.') && ['internal', 'hidden'].includes(String(visibility))) {
@@ -254,8 +263,6 @@ export class KernelRunEventTranslator {
     if (runStatus) {
       return { ...base(), EventType: 'run_status', Content: { status: runStatus } };
     }
-
-    const nativeKind = frameNativeKind(frame);
 
     if (eventType === 'item.started') {
       const parts = frameParts(frame, 'initial');

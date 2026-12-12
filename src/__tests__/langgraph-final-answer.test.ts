@@ -78,6 +78,31 @@ describe.each(['flat-v1', 'agent-block-v1'] as const)('LangGraph final answers i
     expect(history(frames, profile)).toEqual(expected);
   });
 
+  it.each(['append', 'replace', 'snapshot', 'started'])(
+    'keeps a terminal reply when a late %s arrives with a new event ID',
+    kind => {
+      const [started, updated, completed] = answer(root, 'final');
+      const [, late, stale] = answer(root, 'draft');
+      const replay = kind === 'started' ? started : kind === 'snapshot'
+        ? { ...stale, event_type: 'item.snapshot_replaced' }
+        : { ...late, op: kind };
+      const frames = run([started, updated, completed, replay], [root]);
+      expect.soft(project(frames, profile)).toEqual({ output: 'final', texts: ['final'] });
+      expect.soft(history(frames, profile)).toEqual(['final']);
+      expect(history(frames.slice(1), profile)).toEqual(['final']);
+    },
+  );
+
+  it('allows a new completed revision but never reopens a hidden terminal with a public delta', () => {
+    const [, update, revised] = answer(root, 'revision');
+    const corrected = run([...answer(root, 'original'), revised], [root]);
+    expect(project(corrected, profile).texts).toEqual(['revision']);
+    expect(history(corrected, profile)).toEqual(['revision']);
+    const hidden = run([...answer(root, 'hidden', { hidden: true }), update], [root]);
+    expect(project(hidden, profile).texts).toEqual([]);
+    expect(history(hidden, profile)).toEqual([]);
+  });
+
   it('does not restore a failed draft or unselected child on a newest-only page', () => {
     const frames = run([
       ...answer(child, 'trace'),

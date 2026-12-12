@@ -39,6 +39,29 @@ const AGENT_SNAPSHOT = (text: string) => ({
 });
 
 describe('KernelRunEventTranslator', () => {
+  it.each(['item.completed', 'item.failed'])(
+    'ignores late streaming frames for a %s message only within its run and scope',
+    type => {
+      const t = new KernelRunEventTranslator('sess-1');
+      const id = { item_id: 'same', scope_id: 'main' };
+      const chunk = { ...id, op: 'append', update: { part_id: 'p2', content_type: 'text', text: 'late' } };
+      t.translate(itemFrame(1, type, 'agentMessage', { ...id, ...AGENT_SNAPSHOT('final') }));
+      expect(t.translate(itemFrame(2, 'item.updated', 'agentMessage', chunk))).toBeNull();
+      expect(t.translate(itemFrame(3, 'item.started', 'agentMessage', id))).toBeNull();
+      expect(t.translate(itemFrame(4, 'item.snapshot_replaced', 'agentMessage', {
+        ...id, ...AGENT_SNAPSHOT('draft'),
+      }))).toBeNull();
+      expect(t.translate(itemFrame(5, 'item.completed', 'agentMessage', {
+        ...id, ...AGENT_SNAPSHOT('revised'),
+      }))?.Content).toEqual({ parts: [{ text: 'revised' }] });
+      for (const other of [{ scope_id: 'child' }, { run_id: 'run-2' }]) {
+        expect(t.translate(itemFrame(6, 'item.updated', 'agentMessage', {
+          ...chunk, ...other,
+        }))?.Content).toEqual({ parts: [{ text: 'late' }] });
+      }
+    },
+  );
+
   it('projects userMessage completion to a user_message record', () => {
     const t = new KernelRunEventTranslator('sess-1');
     const record = t.translate(itemFrame(9, 'item.completed', 'userMessage', USER_SNAPSHOT));

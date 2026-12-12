@@ -244,6 +244,14 @@ export class RuntimeConversationIngress {
       const existing = this.runtime
         .snapshot()
         .items.find((i) => i.scopeId === scope && i.itemId === nativeItem);
+      // A late nonterminal frame must not inherit the previous terminal's
+      // status and republish its accumulated text under different visibility.
+      // An authoritative completed revision can still replace that text.
+      if ((!parent || nativeScope) && existing?.itemKind === 'message' && existing.status !== 'open'
+        && ['item.started', 'item.updated', 'item.snapshot_replaced'].includes(type)) {
+        this.seen.add(event);
+        return null;
+      }
       // Native subgraphs reuse tool item identity after a checkpoint interrupt.
       // Remote AgentBlock terminal items remain immutable.
       if (parent && !nativeScope && existing && existing.status !== 'open') {
