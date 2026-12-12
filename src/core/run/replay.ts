@@ -1,5 +1,5 @@
 import type { SessionEventRecord } from '../../types/session-events.js';
-import { sessionEventRunStatus } from '../../utils/run-state.js';
+import { isNonPublicRunFrame, sessionEventRunStatus } from '../../utils/run-state.js';
 import { persistedRuntimeFrame, sessionEventIdentity, type PersistedSessionEventRecord } from '../../utils/persisted-session-history.js';
 import { RuntimeConversationIngress } from '../conversation/runtime-ingress.js';
 import { projectConversationItems } from '../conversation/presentation.js';
@@ -38,6 +38,7 @@ export function createRunReplay(
     const content = event.Content;
     const envelope = content?.session_event ?? content?.sessionEvent;
     const frame = content?.runtime_event ?? content?.runtimeEvent ?? envelope?.payload ?? content?.payload;
+    if (event.EventType?.startsWith('run.') && isNonPublicRunFrame(frame)) return;
     const id = (frame as Record<string, unknown> | undefined)?.interaction_id;
     const status = sessionEventRunStatus(event);
     if (status === 'running' || event.EventType === 'run.resumed') waits.clear();
@@ -56,7 +57,7 @@ export function createRunReplay(
   function replay(event: SessionEventRecord, publish?: (result: ConversationStreamResult) => void): boolean {
     const frame = persistedRuntimeFrame(event);
     if (frame?.schema_version !== 2 || !frame.run_id || !accepts(event)) return false;
-    if (frame.parent_scope_id && String(frame.event_type).startsWith('run.')) return true;
+    if (String(frame.event_type).startsWith('run.') && isNonPublicRunFrame(frame)) return true;
     if (ingress.apply(frame) && publish) {
       const state = ingress.snapshot();
       publish({ state, presentation: projectConversationItems(state, { profile }),

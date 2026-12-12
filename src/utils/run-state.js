@@ -51,6 +51,14 @@ export function isInputInterrupt(frame, type = frame?.event_type) {
   return type === 'run.interrupted' && (Boolean(frame?.interaction_id) || frame?.reason === 'input_required');
 }
 
+// Child and private runtime lifecycle facts cannot settle the public turn
+// or clear its pending interaction. Durable control transitions are separate.
+export function isNonPublicRunFrame(frame) {
+  const metadata = frame?.source?.metadata;
+  const visibility = metadata?.conversation_visibility ?? metadata?.visibility;
+  return Boolean(frame?.parent_scope_id) || visibility === 'hidden' || visibility === 'internal';
+}
+
 // A committed transition ends a run even if its preceding runtime frame
 // described a temporary wait. SSE flattens the payload, history retains it.
 export function terminalControlStatus(frame) {
@@ -72,7 +80,7 @@ export function sessionEventRunStatus(event) {
   const payload = content?.payload || event?.payload || {};
   const frame = content.runtime_event ?? content.runtimeEvent
     ?? content.session_event?.payload ?? content.sessionEvent?.payload ?? payload;
-  if (frame?.parent_scope_id || event?.parent_scope_id) return '';
+  if (isNonPublicRunFrame(frame) || isNonPublicRunFrame(event)) return '';
   const kind = type === 'run_status' ? frame?.event_type : type;
   if (isInputInterrupt(frame, kind) || isInputInterrupt(event, kind)) return 'waiting_input';
   return String(

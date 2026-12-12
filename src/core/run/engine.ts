@@ -20,7 +20,7 @@ import type { StreamAction } from '../stream/types.js';
 import { createProtocol } from '../stream/index.js';
 import { shouldStopReadingRunStream } from '../../utils/stream-control.js';
 import { sessionEventRunStatus } from '../../utils/session-events.js';
-import { isInputInterrupt } from '../../utils/run-state.js';
+import { isInputInterrupt, isNonPublicRunFrame } from '../../utils/run-state.js';
 import { parseSseChunk, splitSseBuffer } from '../transport/sse-parser.js';
 import { cancelReaderOnAbort } from '../transport/abort-reader.js';
 import type { SessionEventRecord } from '../../types/session-events.js';
@@ -1680,13 +1680,13 @@ export class RunEngineImpl implements RunEngine {
                   && frame.command_id === receipt.commandId;
                 continue;
               }
+              if (String(frame.event_type).startsWith('run.') && isNonPublicRunFrame(frame)) continue;
               const frameRunId = String(frame.run_id || '');
               if (!kernelRunId && frameRunId) {
                 kernelRunId = frameRunId;
                 this.publishInvocation(kernelRunId);
                 onInvocationCreated?.(kernelRunId);
               }
-              if (frame.parent_scope_id && String(frame.event_type).startsWith('run.')) continue;
               if (isInputInterrupt(frame) && !frame.interaction_id) waitingForInput = true;
               if (frame.event_type === 'run.resumed') waitingForInput = false;
               if (String(frame.event_type).startsWith('mcp.authorization.')) {

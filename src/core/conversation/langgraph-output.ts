@@ -1,4 +1,4 @@
-import { isInputInterrupt } from '../../utils/run-state.js';
+import { isInputInterrupt, isNonPublicRunFrame } from '../../utils/run-state.js';
 
 export type LangGraphOutputRefs = ReadonlyMap<string, readonly (string | null)[]>;
 
@@ -37,10 +37,8 @@ export function selectedParts<T>(ids: readonly (string | null)[], parts: Readonl
 
 /** Undefined leaves the run open. Null settles it without selecting parts. */
 export function langGraphTerminalRefs(frame: Record<string, unknown>): LangGraphOutputRefs | null | undefined {
-  const source = frame.source as { framework?: string; metadata?: Record<string, unknown> } | undefined;
-  if (frame.parent_scope_id || source?.framework !== 'langgraph' || isInputInterrupt(frame)) return;
-  const visibility = source.metadata?.conversation_visibility ?? source.metadata?.visibility;
-  if (visibility === 'internal' || visibility === 'hidden') return;
+  const source = frame.source as { framework?: string } | undefined;
+  if (isNonPublicRunFrame(frame) || source?.framework !== 'langgraph' || isInputInterrupt(frame)) return;
   if (frame.event_type === 'run.completed') return langGraphOutputRefs(frame.output_refs) ?? null;
   if (['run.failed', 'run.canceled', 'run.cancelled', 'run.interrupted'].includes(String(frame.event_type))) return null;
 }

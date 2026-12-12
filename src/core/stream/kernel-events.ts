@@ -12,7 +12,7 @@
  */
 
 import { runtimePlanKind } from '../conversation/plan.js';
-import { isInputInterrupt, terminalControlStatus } from '../../utils/run-state.js';
+import { isInputInterrupt, isNonPublicRunFrame, terminalControlStatus } from '../../utils/run-state.js';
 import { cancelReaderOnAbort } from '../transport/abort-reader.js';
 
 export type KernelSessionEventFrame = Record<string, unknown>;
@@ -200,7 +200,7 @@ export class KernelRunEventTranslator {
     const eventType = String(frame.event_type || '');
     const runId = String(frame.run_id || '');
     if (frame.session_id && frame.session_id !== this.sessionId) return null;
-    if (frame.parent_scope_id && eventType.startsWith('run.')) return null;
+    if (eventType.startsWith('run.') && isNonPublicRunFrame(frame)) return null;
     if (isInputInterrupt(frame)) return null;
     if (frame.event_id) {
       const source = JSON.stringify([runId, family, frame.event_id]);
