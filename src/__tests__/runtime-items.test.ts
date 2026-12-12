@@ -71,6 +71,25 @@ function project(reducer: RuntimeItemReducer) {
 }
 
 describe('RuntimeItemReducer', () => {
+  it('returns a scoped copy without exposing mutable item or text state', () => {
+    const reducer = new RuntimeItemReducer();
+    reducer.apply(append('id', 'original'));
+    const item = reducer.getItem(SCOPE, 'id')!;
+    item.parts[0].text = 'changed';
+    item.parts.pop();
+    item.status = 'failed';
+    expect(reducer.getItem(SCOPE, 'id')).toEqual(reducer.snapshot().items[0]);
+    expect(reducer.getItem(SCOPE, 'id')).toMatchObject({ status: 'open', parts: [{ text: 'original' }] });
+    expect(reducer.getItem('other', 'id')).toBeUndefined();
+  });
+
+  it('keeps scope and item IDs distinct even when one contains a separator', () => {
+    const reducer = new RuntimeItemReducer();
+    reducer.apply(append('item\u0000tail', 'left', 'scope'));
+    reducer.apply(append('tail', 'right', 'scope\u0000item'));
+    expect(reducer.snapshot().items.map(item => item.parts[0].text)).toEqual(['left', 'right']);
+  });
+
   it('replaces a completed snapshot without appending it twice', () => {
     const reducer = new RuntimeItemReducer();
     reducer.apply(start('item-1'));

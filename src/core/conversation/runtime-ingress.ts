@@ -204,13 +204,9 @@ export class RuntimeConversationIngress {
           !parent
         )
           throw new Error('Invalid scope descriptor locator');
-        const triggerItem = this.runtime
-          .snapshot()
-          .items.find(
-            (item) =>
-              item.scopeId === trigger.scope_id &&
-              item.itemId === trigger.item_id,
-          );
+        const triggerItem = typeof trigger.item_id === 'string'
+          ? this.runtime.getItem(parent, trigger.item_id)
+          : undefined;
         if (
           triggerItem &&
           !triggerItem.parts.some(
@@ -241,9 +237,7 @@ export class RuntimeConversationIngress {
         )
           throw new Error('Scope trigger call mismatch');
       }
-      const existing = this.runtime
-        .snapshot()
-        .items.find((i) => i.scopeId === scope && i.itemId === nativeItem);
+      const existing = this.runtime.getItem(scope, nativeItem);
       // A late nonterminal frame must not inherit the previous terminal's
       // status and republish its accumulated text under different visibility.
       // An authoritative completed revision can still replace that text.
@@ -282,9 +276,7 @@ export class RuntimeConversationIngress {
           : {}),
       } as RuntimeItemOperation;
       this.runtime.apply(op);
-      const item = this.runtime
-        .snapshot()
-        .items.find((i) => i.scopeId === scope && i.itemId === nativeItem);
+      const item = this.runtime.getItem(scope, nativeItem);
       if (!item) return null;
       if (parent && item.itemKind === 'status' && item.status === 'open' && !item.parts.length) return null;
       const failedCall = item.status === 'failed' ? langGraphToolResultCallId(frame) : undefined;
