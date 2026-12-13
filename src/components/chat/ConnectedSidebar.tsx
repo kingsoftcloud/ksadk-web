@@ -1,7 +1,8 @@
+import { X } from 'lucide-react';
 import { useSessionStore } from '../../stores/session.js';
 import { useResponsiveViewport } from '../../hooks/useResponsiveViewport';
 import { ChatSidebar } from './ChatSidebar';
-import { Sheet, SheetContent, SheetDescription, SheetTitle } from '../ui/sheet';
+import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle } from '../ui/sheet';
 import { useUIStore } from '../../stores/ui.js';
 import { isHostedChatEnabled } from '../../utils/capabilities.js';
 import { resolveSidebarVisibility } from '../../utils/mobile-layout.js';
@@ -78,11 +79,20 @@ export function ConnectedSidebar({
     <Sheet open={mobileSidebarOpen} onOpenChange={(v) => useUIStore.getState().setMobileSidebarOpen(v)}>
       <SheetContent
         side="left"
+        showCloseButton={false}
         className="w-[88vw] max-w-sm border-slate-200 bg-slate-50 p-0 dark:border-slate-800 dark:bg-slate-950"
       >
         <SheetTitle className="sr-only">历史记录</SheetTitle>
         <SheetDescription className="sr-only">查看和切换历史对话。</SheetDescription>
         <ChatSidebar
+          headerAction={(
+            <SheetClose
+              aria-label="关闭历史记录"
+              className="flex size-10 shrink-0 items-center justify-center rounded-[10px] text-sidebar-text-secondary hover:bg-sidebar-hover hover:text-sidebar-text focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <X className="size-4" />
+            </SheetClose>
+          )}
           sessions={sessions}
           currentSessionId={currentSessionId}
           onCreateNewSession={createNewSession}
