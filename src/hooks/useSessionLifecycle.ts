@@ -40,6 +40,7 @@ import type { ApiFacade } from '../core/api/types.js';
 import { catchUpSessionItems, itemPageRecords, prependItemHistory } from '../utils/session-items.js';
 import type { ListSessionMessagesOptions, ListSessionMessagesResponse } from '../api/messages.js';
 import { dispatchRunEventToStores } from '../core/run/dispatcher.js';
+import { cancelReaderOnAbort } from '../core/transport/abort-reader.js';
 import { parseSseChunk, splitSseBuffer } from '../core/transport/sse-parser.js';
 import {
   createSessionEventCursor,
@@ -533,13 +534,17 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         });
 
         while (!terminalStatusSeen && isCurrentSubscription()) {
+          let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+          let detach: (() => void) | undefined;
           try {
+            controller.signal.throwIfAborted();
             const scope = useSessionStore.getState().messageHistory[options.sessionId];
             if (reconnecting && scope?.historyView === 'items-v1' && scope.historyEpoch) {
               afterSeqId = await catchUpSessionItems(api, options.sessionId, afterSeqId,
                 scope.historyEpoch, controller.signal, event => {
-                  if (isCurrentSubscription()) applyEvent(event);
+                  if (isCurrentSubscription() && !controller.signal.aborted) applyEvent(event);
                 });
+              controller.signal.throwIfAborted();
               if (terminalStatusSeen || !isCurrentSubscription()) break;
             }
             reconnecting = true;
@@ -551,21 +556,22 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
               },
               { signal: controller.signal },
             );
+            // An adapter can resolve after cancellation or leave read()
+            // pending. Own its reader before checking for a replacement.
+            reader = stream.getReader();
+            detach = cancelReaderOnAbort(reader, controller.signal);
+            controller.signal.throwIfAborted();
             if (!isCurrentSubscription()) {
               controller.abort();
               return;
             }
-            const reader = stream.getReader();
             const decoder = new TextDecoder();
             let buffer = '';
 
             while (!terminalStatusSeen && isCurrentSubscription()) {
               const { value, done } = await reader.read();
-              if (!isCurrentSubscription()) {
-                void reader.cancel().catch(() => {});
-                break;
-              }
-              if (done) break;
+              controller.signal.throwIfAborted();
+              if (done || !isCurrentSubscription()) break;
               buffer += decoder.decode(value, { stream: true });
               const split = splitSseBuffer(buffer);
               buffer = split.remainder;
@@ -597,9 +603,6 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
                 }
                 if (terminalStatusSeen) break;
               }
-            }
-            if (terminalStatusSeen) {
-              void reader.cancel().catch(() => {});
             }
           } catch (error) {
             const isAbortError = error instanceof DOMException && error.name === 'AbortError';
@@ -652,6 +655,12 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
               detail: options.invocationId,
               countEvent: false,
             });
+          } finally {
+            detach?.();
+            if (reader) {
+              if (!controller.signal.aborted) void reader.cancel().catch(() => {});
+              reader.releaseLock();
+            }
           }
 
           if (!terminalStatusSeen && isCurrentSubscription()) {

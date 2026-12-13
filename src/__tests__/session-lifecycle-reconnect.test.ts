@@ -32,6 +32,17 @@ function lifecycle(api: Partial<ApiFacade>) {
   return actions;
 }
 
+function observeLiveRun(subscribeRunEvents: ApiFacade['subscribeRunEvents']) {
+  return lifecycle({
+    listSessionMessages: vi.fn().mockResolvedValue({
+      Messages: [], LatestSeqId: 0, HasMore: false, NextCursor: null,
+    }),
+    listSessionEvents: vi.fn().mockResolvedValue({ Events: [], Total: 0 }),
+    getSession: vi.fn().mockResolvedValue({ ActiveRunStatus: 'running', ActiveInvocationId: 'run' }),
+    subscribeRunEvents,
+  });
+}
+
 describe('session lifecycle reconnect errors', () => {
   beforeEach(() => {
     useBootstrapStore.getState().setAgentId('agent-a');
@@ -184,6 +195,79 @@ describe('session lifecycle reconnect errors', () => {
       actions.runSubscriptionAbortRef.current?.abort();
       sharedInteractionStore.clearSession(sessionId);
     }
+  });
+
+  it.each(['open', 'late'] as const)('releases the %s recovery stream even when the bridge ignores abort', async timing => {
+    const sid = 'bridge-' + timing;
+    const cancelled = vi.fn();
+    const stream = new ReadableStream<Uint8Array>({ cancel: cancelled });
+    let deliver!: (stream: ReadableStream<Uint8Array>) => void;
+    const pending = new Promise<ReadableStream<Uint8Array>>(resolve => { deliver = resolve; });
+    const subscribeRunEvents = vi.fn()
+      .mockReturnValueOnce(pending)
+      .mockRejectedValue(new CancelledError());
+    const actions = observeLiveRun(subscribeRunEvents);
+    await actions.loadSession(sid);
+    await vi.waitFor(() => expect(subscribeRunEvents).toHaveBeenCalledTimes(1));
+    if (timing === 'open') {
+      deliver(stream);
+      await vi.waitFor(() => expect(stream.locked).toBe(true));
+    }
+    actions.runSubscriptionAbortRef.current?.abort();
+    if (timing === 'late') deliver(stream);
+    await vi.waitFor(() => expect(cancelled).toHaveBeenCalledTimes(1));
+    expect(stream.locked).toBe(false);
+    expect(subscribeRunEvents).toHaveBeenCalledTimes(1);
+    expect(useStreamingStore.getState().isSessionStreaming(sid)).toBe(false);
+    expect(useStreamingStore.getState().getSessionActivity(sid)?.status).toBe('stopped');
+  });
+
+  it('disposes only the old reader when checking the same live run again', async () => {
+    const sid = 'recheck-reader';
+    const stopped = [vi.fn(), vi.fn()];
+    const streams = stopped.map(cancel => new ReadableStream<Uint8Array>({ cancel }));
+    const subscribeRunEvents = vi.fn()
+      .mockResolvedValueOnce(streams[0])
+      .mockResolvedValueOnce(streams[1])
+      .mockRejectedValue(new CancelledError());
+    const actions = observeLiveRun(subscribeRunEvents);
+    try {
+      await actions.loadSession(sid);
+      await vi.waitFor(() => expect(streams[0].locked).toBe(true));
+      await actions.loadSession(sid);
+      await vi.waitFor(() => expect(streams[1].locked).toBe(true));
+      expect(stopped[0]).toHaveBeenCalledTimes(1);
+      expect(streams[0].locked).toBe(false);
+      expect(stopped[1]).not.toHaveBeenCalled();
+      expect(useStreamingStore.getState().getSessionActivity(sid)?.status).toBe('running');
+    } finally {
+      actions.runSubscriptionAbortRef.current?.abort();
+    }
+  });
+
+  it('does not reconnect if the observer is cancelled during the retry delay after EOF', async () => {
+    const sid = 'between-reads';
+    const eof = vi.fn();
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        eof();
+        controller.close();
+      },
+    }, { highWaterMark: 0 });
+    const subscribeRunEvents = vi.fn()
+      .mockResolvedValueOnce(stream)
+      .mockRejectedValue(new CancelledError());
+    const actions = observeLiveRun(subscribeRunEvents);
+    await actions.loadSession(sid);
+    await vi.waitFor(() => {
+      expect(subscribeRunEvents).toHaveBeenCalledTimes(1);
+      expect(eof).toHaveBeenCalledTimes(1);
+      expect(stream.locked).toBe(false);
+    });
+    actions.runSubscriptionAbortRef.current?.abort();
+    await vi.waitFor(() => expect(actions.runSubscriptionAbortRef.current).toBeNull());
+    expect(subscribeRunEvents).toHaveBeenCalledTimes(1);
+    expect(useStreamingStore.getState().getSessionActivity(sid)?.status).toBe('stopped');
   });
 
   it('stops a pending subscription when its abort signal is triggered', async () => {
