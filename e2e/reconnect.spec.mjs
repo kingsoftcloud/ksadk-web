@@ -181,6 +181,8 @@ async function installReconnectFixture(page, options = {}) {
     const url = new URL(request.url());
     const action = url.pathname.split('/').pop();
 
+    if (action === 'ListSessions' && options.directoryGate) await options.directoryGate;
+
     if (action === 'SubscribeRunEvents') {
       state.subscriptionRequests.push(Object.fromEntries(url.searchParams.entries()));
       if (subscriptionGate) await subscriptionGate;
@@ -301,6 +303,27 @@ async function installReconnectFixture(page, options = {}) {
 
   return state;
 }
+
+test('a slow startup restore keeps the mobile drawer open until the user switches sessions', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  let release;
+  const directoryGate = new Promise(resolve => { release = resolve; });
+  await installReconnectFixture(page, { directoryGate, completedSession: true, initialAssistantText: '自动恢复' });
+  const pending = page.waitForRequest('**/ListSessions');
+  await page.goto('/');
+  await pending;
+  const drawer = page.getByRole('dialog');
+  try {
+    await page.getByRole('button', { name: '打开历史记录' }).click();
+    await expect(drawer).toBeVisible();
+  } finally {
+    release();
+  }
+  await expect(drawer.locator('[aria-current="page"]')).toContainText('正在生成的会话');
+  await drawer.getByText('另一个会话', { exact: true }).click();
+  await expect(drawer).toBeHidden();
+  await expect(page.getByText('另一个会话的历史回复。')).toBeVisible();
+});
 
 test('continues a LangGraph RuntimeEvent run after reload', async ({ page }) => {
   const fixture = await installReconnectFixture(page, { finalAssistantText: RESTORED_ANSWER });

@@ -86,7 +86,12 @@ export function ConnectedSidebar({
           sessions={sessions}
           currentSessionId={currentSessionId}
           onCreateNewSession={createNewSession}
-          onSelectSession={loadSession}
+          onSelectSession={(sessionId) => {
+            // Only a user's selection should dismiss the drawer. History
+            // restoration and background refreshes also call loadSession.
+            useUIStore.getState().setMobileSidebarOpen(false);
+            loadSession(sessionId);
+          }}
           onDeleteSession={(sessionId, event) => {
             event.stopPropagation();
             deleteSession(sessionId);

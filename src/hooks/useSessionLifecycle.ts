@@ -817,10 +817,6 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         store.setSessionStreaming(sessionId, false);
         store.updateActivity({ sessionId, ...terminal, countEvent: false });
       };
-      if (isMobile) {
-        useUIStore.getState().setMobileSidebarOpen(false);
-      }
-
       try {
         const timeline = capabilities.HistoryTimeline === true;
         const messageOptions: ListSessionMessagesOptions = {
@@ -1307,7 +1303,6 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     },
     [
       api,
-      isMobile,
       loadFeedbackForMessages,
       resetCompaction,
       responsesStreamRef,

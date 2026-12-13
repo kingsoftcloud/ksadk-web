@@ -6,17 +6,18 @@ import { useSessionLifecycle } from '../hooks/useSessionLifecycle.js';
 import { useSessionStore } from '../stores/session.js';
 import { useMessageStore } from '../stores/message.js';
 import { useBootstrapStore } from '../stores/bootstrap.js';
+import { useUIStore } from '../stores/ui.js';
 import type { ApiFacade } from '../core/api/types.js';
 import type { UiCapabilities } from '../types/capabilities.js';
 import type { Session } from '../components/chat/types.js';
 import { CancelledError } from '../api/client.js';
 import { sharedInteractionStore } from '../core/interaction/index.js';
 
-function lifecycle(api: Partial<ApiFacade>, restoreSession = false, currentSessionId: string | null = 'current') {
+function lifecycle(api: Partial<ApiFacade>, restoreSession = false, currentSessionId: string | null = 'current', isMobile = false) {
   let actions!: ReturnType<typeof useSessionLifecycle>;
   function Probe() {
     actions = useSessionLifecycle({ agentId: 'agent-a', currentSessionId,
-      isMobile: false, uiCapabilities: { RunLifecycle: { Enabled: false } } as UiCapabilities, api: api as ApiFacade,
+      isMobile, uiCapabilities: { RunLifecycle: { Enabled: false } } as UiCapabilities, api: api as ApiFacade,
       resetCompaction: () => {}, restoreSession });
     return null;
   }
@@ -109,6 +110,28 @@ describe('shared session lifecycle actions', () => {
     await pending;
     expect(useSessionStore.getState().sessions).toEqual([]);
     expect(useSessionStore.getState().currentSessionId).toBeNull();
+  });
+
+  it('keeps a mobile drawer opened during a slow automatic session restore', async () => {
+    useSessionStore.getState().setCurrentSessionId(null);
+    let finish!: (value: Awaited<ReturnType<ApiFacade['listSessions']>>) => void;
+    const actions = lifecycle({
+      listSessions: () => new Promise(resolve => { finish = resolve; }),
+      listSessionMessages: vi.fn().mockResolvedValue({ Messages: [] }),
+      listSessionEvents: vi.fn().mockResolvedValue({ Events: [], Total: 0 }),
+      getResponseFeedback: vi.fn().mockResolvedValue(null),
+      getSession: vi.fn().mockResolvedValue({}),
+    }, true, null, true);
+    const directory = actions.fetchInitialSessions('agent-a', null);
+    useUIStore.getState().setMobileSidebarOpen(true);
+    try {
+      finish({ Sessions: [{ SessionId: 'latest' } as Session], Total: 1 });
+      await directory;
+      expect(useSessionStore.getState().currentSessionId).toBe('latest');
+      expect(useUIStore.getState().mobileSidebarOpen).toBe(true);
+    } finally {
+      useUIStore.getState().setMobileSidebarOpen(false);
+    }
   });
 
   it.each(['continue', 'switch', 'new'] as const)(
