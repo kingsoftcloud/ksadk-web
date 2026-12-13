@@ -54,16 +54,38 @@ export function createRunReplay(
     }
   }
 
-  function replay(event: SessionEventRecord, publish?: (result: ConversationStreamResult) => void): boolean {
+  type Publish = (result: ConversationStreamResult) => void;
+  let pending: { publish: Publish; cursor: number; runId: string } | undefined;
+  let sentFirstText = false;
+
+  function flush() {
+    if (!pending) return;
+    const { publish, cursor, runId } = pending;
+    pending = undefined;
+    const state = ingress.snapshot();
+    publish({ state, presentation: projectConversationItems(state, { profile }), runId, cursor });
+  }
+
+  function replay(event: SessionEventRecord, publish?: Publish, batchText = false): boolean {
     const frame = persistedRuntimeFrame(event);
+    // Only readers with an explicit end-of-read flush may group text.
+    // Legacy records (including approvals) also form visible boundaries.
+    const message = batchText && publish && frame?.item_kind === 'message'
+      && String(frame.event_type).startsWith('item.');
+    if (!message) flush();
     if (frame?.schema_version !== 2 || !frame.run_id || !accepts(event)) return false;
     if (String(frame.event_type).startsWith('run.') && isNonPublicRunFrame(frame)) return true;
-    if (ingress.apply(frame) && publish) {
-      const state = ingress.snapshot();
-      publish({ state, presentation: projectConversationItems(state, { profile }),
-        runId: String(frame.run_id), cursor: event.SeqId ?? 0 });
+    const item = ingress.apply(frame);
+    if (item && publish) {
+      pending = { publish, runId: String(frame.run_id), cursor: event.SeqId ?? 0 };
+      if (!message || item.kind !== 'assistant_text') {
+        flush();
+      } else if (!sentFirstText && item.visibility === 'public' && item.payload.text) {
+        sentFirstText = true;
+        flush();
+      }
     }
     return true;
   }
-  return Object.assign(replay, { accepts, matches, observeWait, awaitingInput: () => waits.size > 0 });
+  return Object.assign(replay, { accepts, matches, observeWait, flush, awaitingInput: () => waits.size > 0 });
 }

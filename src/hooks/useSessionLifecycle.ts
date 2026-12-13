@@ -491,7 +491,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       // Envelope identity belongs to this subscription, including its session and epoch.
       const sessionCursor = createSessionEventCursor();
       let reconnecting = false;
-      const applyEvent = (event: SessionEventRecord) => {
+      const applyEvent = (event: SessionEventRecord, batchText = false) => {
         // A stale wrapped row cannot establish a new public/native alias.
         if (terminalStatusSeen || (event.SeqId && event.SeqId <= afterSeqId) || !replay.accepts(event)) return;
         const envelopeSeq = (event as { seq?: unknown }).seq;
@@ -504,10 +504,10 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         });
         const transcriptOwned = (replayFromStart || itemsHistory) && replay(event, seq < visibleThrough ? undefined : result => {
           dispatchRunEventToStores({
-            type: 'conversation_snapshot', sessionId: options.sessionId, result,
+            type: 'conversation_snapshot', sessionId: options.sessionId, result, countEvent: false,
             ...(result.runId !== options.invocationId ? { replacesInvocationId: options.invocationId } : {}),
           });
-        });
+        }, batchText);
         dispatchRunEventToStores({ type: 'stream_event', sessionId: options.sessionId, event, transcriptOwned });
         if (eventHasTerminalRunStatus(event)) {
           terminalStatusSeen = true;
@@ -598,11 +598,12 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
                   if (!transportEvent.data || typeof transportEvent.data !== 'object') continue;
                   const event = transportEvent.data as SessionEventRecord;
                   if (!isCurrentSubscription()) break;
-                  applyEvent(event);
+                  applyEvent(event, true);
                   if (terminalStatusSeen) break;
                 }
                 if (terminalStatusSeen) break;
               }
+              if (isCurrentSubscription() && !controller.signal.aborted) replay.flush();
             }
           } catch (error) {
             const isAbortError = error instanceof DOMException && error.name === 'AbortError';

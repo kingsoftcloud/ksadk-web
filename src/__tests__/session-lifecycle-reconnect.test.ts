@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, CancelledError } from '../api/client.js';
 import { useSessionLifecycle } from '../hooks/useSessionLifecycle.js';
 import { useBootstrapStore } from '../stores/bootstrap.js';
+import { useMessageStore } from '../stores/message.js';
 import { useSessionStore } from '../stores/session.js';
 import { useStreamingStore } from '../stores/streaming.js';
 import { sharedInteractionStore } from '../core/interaction/index.js';
@@ -194,6 +195,41 @@ describe('session lifecycle reconnect errors', () => {
     } finally {
       actions.runSubscriptionAbortRef.current?.abort();
       sharedInteractionStore.clearSession(sessionId);
+    }
+  });
+
+  it('restores a burst once per read after the first token while counting all records', async () => {
+    const sid = 'burst';
+    const item = { item_id: 'reply', item_kind: 'message' };
+    const text = '片'.repeat(40);
+    const frames = [
+      { event_type: 'run.started' },
+      { ...item, event_type: 'item.started', phase: 'final_answer' },
+      ...Array.from(text, token => ({ ...item, event_type: 'item.updated', op: 'append',
+        update: { content_type: 'text', part_id: 'part', text: token } })),
+    ];
+    const chunk = frames.map((frame, index) => 'data: ' + JSON.stringify({
+      SessionId: sid, InvocationId: 'run', SeqId: index + 1, EventType: frame.event_type,
+      Content: { runtime_event: { ...frame, event_id: 'e' + index, schema_version: 2,
+        session_id: sid, run_id: 'run', scope_id: 'root', source: { framework: 'langgraph' } } },
+    }) + '\n\n').join('');
+    const actions = observeLiveRun(async () => new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode(chunk)); },
+    }));
+    const seen: string[] = [];
+    const stop = useMessageStore.subscribe(state => {
+      const value = state.messages.at(-1)?.content;
+      if (value && value !== seen.at(-1)) seen.push(value);
+    });
+    try {
+      await actions.loadSession(sid);
+      await vi.waitFor(() => expect(seen.at(-1)).toBe(text));
+      expect(seen).toEqual(['片', text]);
+      expect(useStreamingStore.getState().lastSeqId).toBe(frames.length);
+      expect(useStreamingStore.getState().getSessionActivity(sid)?.eventCount).toBe(frames.length);
+    } finally {
+      stop();
+      actions.runSubscriptionAbortRef.current?.abort();
     }
   });
 

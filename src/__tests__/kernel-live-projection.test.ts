@@ -95,6 +95,58 @@ afterEach(() => {
   resetDispatcherState();
 });
 
+describe('reconnecting to a canonical run', () => {
+  it.each(['flat-v1', 'agent-block-v1'] as const)('batches %s snapshots without skipping events, the first token or an approval boundary', async profile => {
+    const rows = Array.from({ length: 40 }, (_, i) => message('row ' + i, { item_id: 'reply-' + i }));
+    const frames: Frame[] = packet(rows.flat());
+    const records = frames.map(frame => ({
+      SessionId: 's', InvocationId: 'r', SeqId: Number(frame.seq), EventType: frame.event_type,
+      Content: { runtime_event: frame },
+    }));
+    const approval = { SessionId: 's', InvocationId: 'r', SeqId: 62, EventType: 'interaction.requested',
+      Content: { interaction_id: 'review', revision: 1 } };
+    const snapshots: Snapshot[] = [];
+    const events: number[] = [];
+    let beforeRead: number | undefined;
+    let beforeApproval: number | undefined;
+    let reads = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (reads++ === 0) {
+          controller.enqueue(new TextEncoder().encode(encodeFrames(records.slice(0, 31))));
+          return;
+        }
+        beforeRead = snapshots.at(-1)?.cursor;
+        const tail = records.slice(61).map(row => ({ ...row, SeqId: row.SeqId + 1 }));
+        controller.enqueue(new TextEncoder().encode(encodeFrames([
+          ...records.slice(30, 61), { ...approval, SessionId: 'other', SeqId: 9999 }, approval, ...tail,
+        ])));
+        controller.close();
+      },
+    }, { highWaterMark: 0 });
+    const engine = new RunEngineImpl({ subscribeRunEvents: async () => stream } as ApiFacade);
+    engine.updateConfig({ agentId: 'agent', apiFormats: ['responses'], agentFramework: 'langgraph',
+      selectedModel: '', thinkingMode: 'auto', presentationProfile: profile });
+    engine.subscribe(event => {
+      if (event.type === 'conversation_snapshot') {
+        snapshots.push(event.result);
+      } else if (event.type === 'stream_event') {
+        events.push(Number(event.event.SeqId));
+        if (event.event.EventType === 'interaction.requested') beforeApproval = snapshots.at(-1)?.cursor;
+      }
+    });
+    expect(await engine.resumeRun({ sessionId: 's', invocationId: 'r', afterSeqId: 0 })).toBe('completed');
+    expect(events).toEqual(Array.from({ length: frames.length + 1 }, (_, i) => i + 1));
+    expect(snapshots.find(row => row.state.items.some(item => item.payload.text))?.cursor).toBe(3);
+    expect(beforeRead).toBe(31);
+    expect(beforeApproval).toBe(61);
+    expect(snapshots.at(-1)?.presentation.terminalStatus).toBe('completed');
+    expect(snapshots.at(-1)?.state.items.filter(item => item.kind === 'assistant_text')
+      .map(item => item.payload.text)).toEqual(rows.map((_, i) => 'row ' + i));
+    expect(snapshots.length).toBeLessThanOrEqual(7);
+  });
+});
+
 describe('public root lifecycle in a kernel stream', () => {
   it.each(['run.failed', 'run.completed', 'run.interrupted'])('ignores an internal %s', async event_type => {
     const frames = packet([{ event_type, source: privateSource }, ...message('public')]);

@@ -976,9 +976,9 @@ export class RunEngineImpl implements RunEngine {
             if (!replay.accepts(event)) continue;
             replay.observeWait(event);
             const transcriptOwned = run.afterSeqId === 0 && replay(event, result => this.emit({
-              type: 'conversation_snapshot', sessionId, result,
+              type: 'conversation_snapshot', sessionId, result, countEvent: false,
               ...(result.runId !== invocationId ? { replacesInvocationId: invocationId } : {}),
-            }));
+            }), true);
             // Legacy producers recover through their own durable message projection.
             // Relinquish the Responses row when that producer starts publishing output.
             if (!transcriptOwned && this.activeResponsesStream?.runId === invocationId
@@ -999,6 +999,7 @@ export class RunEngineImpl implements RunEngine {
             if (status) return status;
           }
         }
+        if (ownsRun() && !signal.aborted) replay.flush();
       }
       return replay.awaitingInput() ? 'waiting_input' : null;
     } finally {
