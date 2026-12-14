@@ -209,11 +209,28 @@ async function switchSessions(before) {
   const second = '生成本次核对摘要';
   const rejected = '已拒绝写入，未生成回执。';
   const accepted = '核对完成，12 行全部通过。';
+  const bootstrap = await page.request.post(new URL('/agentengine/api/v1/GetAgentUiBootstrap', base).href, { data: {} });
+  assert.equal(bootstrap.status(), 200);
+  const { Capabilities: caps } = (await bootstrap.json()).Data;
+  const view = caps.HistoryTimeline === true || caps.HistoryRead?.Timeline === true ? 'timeline-v1' : 'items-v1';
+  const sessions = new Map();
   const choose = async (input, other) => {
     const request = page.waitForResponse(response => response.url().endsWith('/ListSessionMessages')
-      && response.request().postDataJSON()?.HistoryView === 'items-v1', { timeout: 12000 });
+      && response.request().postDataJSON()?.HistoryView === view
+      && !response.request().postDataJSON()?.ContentSeqId, { timeout: 12000 });
     await page.getByRole('complementary').getByRole('button', { name: new RegExp(input) }).click();
-    assert.equal((await request).status(), 200);
+    const response = await request;
+    assert.equal(response.status(), 200);
+    const { Data: historyPage } = await response.json();
+    // Live sessions and stores without timeline support return the initial items view.
+    assert.ok(historyPage.HistoryView === view
+      || (view === 'timeline-v1' && historyPage.HistoryView === 'items-v1'));
+    assert.ok(historyPage.SessionId);
+    assert.equal(historyPage.SessionId, response.request().postDataJSON().SessionId);
+    if (input === a) assert.equal(historyPage.SessionId, decisions[0].SessionId);
+    if (sessions.has(input)) assert.equal(historyPage.SessionId, sessions.get(input));
+    assert.notEqual(historyPage.SessionId, sessions.get(other));
+    sessions.set(input, historyPage.SessionId);
     await expect(page.getByRole('main').getByText(other, { exact: true })).toHaveCount(0);
   };
   await startTurn(a);

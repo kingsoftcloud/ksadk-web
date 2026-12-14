@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.26 - 2026-12-14
+
+- Restore submitted approvals without making them actionable again while a later decision is being prepared. Display bounded multi-action previews and retain reviewed decisions.
+- Keep distinct reply items, tool receipts, plan updates and selected LangGraph answers consistent across reconnects and paged history.
+- Batch text updates without crossing approval boundaries, discard stale events and release replaced readers. Keep the mobile history drawer open during restoration.
+
 ## 0.3.25 - 2026-12-12
 
 - Restore long conversations across refreshes and session switches, even when the newest page contains only internal records. Keep restored messages visible while live updates reconnect.
