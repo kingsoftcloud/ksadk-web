@@ -10,6 +10,10 @@ the KSADK embedded static UI.
   and keeps private deployment shell files such as Docker, nginx, Helm, image
   tags, and runtime environment injection outside this repository.
 
+## 0.3.26 candidate
+
+This candidate improves consecutive approval recovery, streamed replies and paged history. Hosts that include the submission target in the accepted command event can restore an in-flight decision even without tab storage. See the [local recovery checks](docs/长会话兼容验收.md).
+
 ## Upgrade to 0.3.25
 
 Install the release with `npm install --save-exact @kingsoftcloud/ksadk-web@0.3.25`. This release restores long conversations after a refresh or session switch, keeps approvals and remote-agent cards in the correct turn, and preserves download links when copying messages. See the [changelog](CHANGELOG.md) for details.
