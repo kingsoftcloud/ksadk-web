@@ -39,13 +39,13 @@ export type RunEvent =
   | { type: 'user_message_added'; messageId: string; sessionId?: string | null }
   | { type: 'assistant_message_created'; messageId: string; invocationId?: string; sessionId?: string | null }
   | { type: 'run_identity_bound'; sessionId: string; previousInvocationId: string; invocationId: string }
-  | { type: 'text_delta'; messageId: string; delta: string; sessionId?: string | null }
-  | { type: 'text_replace'; messageId: string; text: string; sessionId?: string | null }
-  | { type: 'text_final'; messageId: string; text: string; sessionId?: string | null }
+  | { type: 'text_delta'; messageId: string; delta: string; itemId?: string | number; sessionId?: string | null }
+  | { type: 'text_replace'; messageId: string; text: string; itemId?: string | number; sessionId?: string | null }
+  | { type: 'text_final'; messageId: string; text: string; itemId?: string | number; sessionId?: string | null }
   | { type: 'reasoning_delta'; messageId: string; delta: string; itemId?: string; sessionId?: string | null }
   | { type: 'reasoning_snapshot'; messageId: string; text: string; itemId: string; sessionId?: string | null }
   | { type: 'tool_upsert'; messageId: string; name: string; callId?: string; args: string; status: string; extra?: Record<string, unknown>; sessionId?: string | null }
-  | { type: 'tool_result'; messageId: string; name: string; callId?: string; output: string; sessionId?: string | null }
+  | { type: 'tool_result'; failed?: boolean; messageId: string; name: string; callId?: string; output: string; sessionId?: string | null }
   | {
       type: 'approval_requested';
       messageId: string;
@@ -90,7 +90,7 @@ export type RunEvent =
   | { type: 'rate_limited'; retryAfterSec?: number; message?: string; sessionId?: string | null }
   | { type: 'terminal'; status: string; sessionId?: string | null }
   | { type: 'stream_event'; transcriptOwned?: boolean; event: import('../../types/session-events.js').SessionEventRecord; sessionId?: string | null }
-  | { type: 'conversation_snapshot'; result: ConversationStreamResult; sessionId?: string | null; optimisticMessageId?: string; replacesInvocationId?: string }
+  | { type: 'conversation_snapshot'; result: ConversationStreamResult; sessionId?: string | null; optimisticMessageId?: string; replacesInvocationId?: string; countEvent?: boolean }
   | { type: 'a2ui_surface_begin'; surfaceId: string; surface: import('../stream/types.js').A2UISurface; sessionId?: string | null }
   | { type: 'a2ui_surface_update'; surfaceId: string; surface: import('../stream/types.js').A2UISurface; sessionId?: string | null }
   | { type: 'a2ui_surface_end'; surfaceId: string; sessionId?: string | null }

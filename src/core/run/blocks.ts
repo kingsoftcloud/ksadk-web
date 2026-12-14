@@ -35,6 +35,8 @@ export interface ToolBlock {
 export interface TextBlock {
   id: string;
   type: 'text';
+  /** Responses output item ID, or its numeric index when streamed before the ID. */
+  itemId?: string | number;
   content: string;
   status: BlockStatus;
 }
@@ -103,6 +105,33 @@ export function appendTextBlock(
     return next;
   }
   return [...next, { id: nextId('text'), type: 'text', content: delta, status: 'streaming' }];
+}
+
+/** A Responses snapshot seals one output item. Other text and tools keep their positions. */
+export function updateTextItem(
+  current: ProcessingBlock[] | undefined,
+  itemId: string | number,
+  text: string,
+  operation: 'text_delta' | 'text_replace' | 'text_final',
+): { blocks: ProcessingBlock[]; content: string } {
+  const blocks = finalizeOpenThinkingBlocks(current ?? []);
+  let index = blocks.findIndex(block => block.type === 'text' && block.itemId === itemId);
+  const last = blocks.at(-1);
+  // Some bridges omit identity on a partial delta, then seal the item by ID.
+  if (index < 0 && operation !== 'text_delta' && last?.type === 'text'
+    && last.itemId == null && last.status === 'streaming' && text.startsWith(last.content)) {
+    index = blocks.length - 1;
+  }
+  const prior = blocks[index];
+  const block: TextBlock = {
+    id: prior?.id ?? nextId('text'),
+    type: 'text',
+    itemId,
+    content: operation === 'text_delta' && prior?.type === 'text' ? prior.content + text : text,
+    status: operation === 'text_final' ? 'done' : 'streaming',
+  };
+  blocks[index < 0 ? blocks.length : index] = block;
+  return { blocks, content: blocks.filter(b => b.type === 'text').map(b => b.content).join('') };
 }
 
 /** Replace only the changed aggregate text range; retain non-text blocks and ids. */
@@ -196,11 +225,13 @@ export function upsertToolBlock(
 ): ProcessingBlock[] {
   const next = [...(blocks ?? [])];
   const callId = patch.extra?.callId;
+  const approvalId = patch.extra?.approvalRequestId;
   let existingIndex = callId
     ? next.findIndex(b => b.type === 'tool' && b.extra?.callId === callId && b.toolName === toolName)
     : -1;
   if (existingIndex < 0) {
     existingIndex = next.findLastIndex(b => b.type === 'tool' && b.toolName === toolName
+      && (!approvalId || !b.extra?.approvalRequestId || b.extra.approvalRequestId === approvalId)
       && (!callId || (!b.extra?.callId && (b.status === 'running' || b.status === 'paused'))));
   }
   if (existingIndex >= 0 && next[existingIndex].type === 'tool') {

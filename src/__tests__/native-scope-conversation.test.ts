@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { RuntimeItemReducer } from '../core/stream/runtime-items';
 import { RuntimeConversationIngress } from '../core/conversation/runtime-ingress';
 import { KernelRunEventTranslator } from '../core/stream/kernel-events';
 import { interactionFromSessionEvent } from '../core/interaction/adapters/session-events';
@@ -10,6 +11,23 @@ const frame = (event_type: string, event_id: string, extra = {}) => ({
  parent_scope_id: 'graph', source: { framework: 'langgraph' }, event_type, event_id, ...extra,
 });
 describe('native graph scopes alongside managed experts', () => {
+ it('reads individual runtime items without copying the whole run for every frame', () => {
+  const snapshots = vi.spyOn(RuntimeItemReducer.prototype, 'snapshot');
+  try {
+   const ingress = new RuntimeConversationIngress('session');
+   for (let i = 0; i < 80; i++) {
+    ingress.apply(frame('item.completed', 'event-' + i, {
+     item_id: 'item-' + i, item_kind: 'message',
+     snapshot: { parts: [{ part_id: 'text', content_type: 'text', text: String(i) }] },
+    }));
+   }
+   expect(ingress.snapshot().items).toHaveLength(80);
+   expect(snapshots.mock.calls.length).toBeLessThanOrEqual(1);
+  } finally {
+   snapshots.mockRestore();
+  }
+ });
+
  it('keeps internal state out of public text while preserving business JSON and tool output', () => {
   const ingress = new RuntimeConversationIngress('parent-session');
   ingress.apply(frame('run.started', 'begin', { scope_id: 'graph', parent_scope_id: undefined }));

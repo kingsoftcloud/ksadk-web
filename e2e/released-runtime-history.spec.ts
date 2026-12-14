@@ -98,6 +98,18 @@ test('retains chat messages and their negotiated page cursor across an older-pag
   expect(cursors).toEqual(expectedCursors);
 });
 
+// Playwright records a step for each expect. Compare every sequence number
+// in wire order, with one step per page so trace bookkeeping for 17k events
+// does not dominate the measured time to load older messages.
+function expectContiguousPage(items: { SeqId: number }[], before: number) {
+  expect(items.length).toBeGreaterThan(0);
+  const first = before - items.length;
+  expect(items.map(item => item.SeqId)).toStrictEqual(
+    Array.from({ length: items.length }, (_, index) => first + index),
+  );
+  return first;
+}
+
 test('opens the giant call and exhausts every compatible item page', async ({ page }) => {
   test.setTimeout(15 * 60_000);
   await page.goto('/e2e/fixtures/local-heavy-history.html');
@@ -115,8 +127,7 @@ test('opens the giant call and exhausts every compatible item page', async ({ pa
         break;
       }
       expect(received.request().postDataJSON().ItemCursor ?? null).toBe(cursor);
-      expect(Data.Items.length).toBeGreaterThan(0);
-      for (const item of [...Data.Items].reverse()) expect(item.SeqId).toBe(--boundary);
+      boundary = expectContiguousPage(Data.Items, boundary);
       total += Data.Items.length;
       cursor = Data.NextItemCursor;
     }
@@ -151,9 +162,8 @@ test('displays a rich giant invocation in sequence order with distinct same-name
       const { Code, Data } = await received.json();
       expect(Code).toBe(0);
       expect(Data.HistoryView).toBe('items-v1');
-      expect(Data.Items.length).toBeGreaterThan(0);
       expect(received.request().postDataJSON().ItemCursor ?? null).toBe(cursor);
-      for (const item of [...Data.Items].reverse()) expect(item.SeqId).toBe(--boundary);
+      boundary = expectContiguousPage(Data.Items, boundary);
       cursor = Data.NextItemCursor;
     }
   };

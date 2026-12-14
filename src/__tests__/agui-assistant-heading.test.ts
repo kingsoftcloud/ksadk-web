@@ -57,6 +57,31 @@ it('gives streamed reasoning, tools and text one logical run and one assistant h
   expect(html).toContain('The result is 42.');
 });
 
+it.each([false, true])('hides an empty corrected reply without losing tools (%s)', async withTool => {
+  useMessageStore.getState().setMessages([{ id: 'user', role: 'user', content: 'Check status', timestamp: 1 }]);
+  await client(runId => [
+    { type: 'RUN_STARTED', threadId: 'session', runId },
+    { type: 'TEXT_MESSAGE_START', messageId: 'answer', role: 'assistant' },
+    { type: 'TEXT_MESSAGE_CONTENT', messageId: 'answer', delta: 'temporary reply' },
+    { type: 'TEXT_MESSAGE_END', messageId: 'answer' },
+    ...(withTool ? [
+      { type: 'TOOL_CALL_START', toolCallId: 'tool', toolCallName: 'check_progress' },
+      { type: 'TOOL_CALL_ARGS', toolCallId: 'tool', delta: '{}' },
+      { type: 'TOOL_CALL_END', toolCallId: 'tool' },
+      { type: 'TOOL_CALL_RESULT', toolCallId: 'tool', messageId: 'res', role: 'tool', content: 'done' },
+    ] : []),
+    { type: 'CUSTOM', name: 'ksadk.text_message_snapshot',
+      value: { version: 1, threadId: 'session', runId, messageId: 'answer', content: '' } },
+    { type: 'RUN_FINISHED', threadId: 'session', runId, outcome: { type: 'success' } },
+  ]).run('check', 'run');
+  const html = render();
+  expect(html).toContain('Check status');
+  expect(html).not.toContain('temporary reply');
+  if (withTool) expect(html).toContain('check_progress');
+  else expect(html).not.toContain('data-history-role="model"');
+  expect(html.match(/data-slot="assistant-header"/g) ?? []).toHaveLength(withTool ? 1 : 0);
+});
+
 it('keeps a separate assistant heading for each new user turn', async () => {
   const agent = client();
   await agent.run('first', 'first');

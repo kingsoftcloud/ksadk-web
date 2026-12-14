@@ -1,3 +1,12 @@
+/** Keep the legacy name key for a single call. Live and restored rows must
+ * choose the same key when a tool is called more than once. */
+export function toolEntryKey(tools, name, callId) {
+  const first = tools?.[name];
+  if (!first?.callId) return name;
+  if (callId) return first.callId === callId ? name : callId;
+  return Object.entries(tools).findLast(([, tool]) => tool.name === name)?.[0] ?? name;
+}
+
 function decodeEscapedUnicode(text) {
   return String(text || '').replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) =>
     String.fromCharCode(Number.parseInt(hex, 16)),

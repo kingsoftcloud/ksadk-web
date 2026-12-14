@@ -15,6 +15,26 @@ const message = (overrides: Partial<Message>): Message => ({
 });
 
 describe('continuesAssistantTurn', () => {
+  it('keeps the next visible heading and lets custom renderers own cleared blocks', () => {
+    const cleared = message({
+      id: 'cleared', invocationId: 'r', blocks: [{ id: 'text', type: 'text', content: '', status: 'done' }],
+    });
+    const answer = message({ id: 'answer', invocationId: 'r', content: 'Final answer' });
+    const props = {
+      agentName: 'Test agent', messages: [cleared, answer], isMobile: false, isStreaming: false,
+      activity: null, contextIndicator: null, scrollRef: { current: null },
+      onOpenAttachmentPreview() {}, onRespondToApproval() {}, onSubmitFeedback() {}, onDeleteFeedback() {},
+    };
+    const html = renderToStaticMarkup(createElement(ChatMessageList, props));
+    expect(html).not.toContain('data-message-id="cleared"');
+    expect(html).toContain('data-message-id="answer"');
+    expect(html.match(/data-slot="assistant-header"/g)).toHaveLength(1);
+    const custom = renderToStaticMarkup(createElement(ChatMessageList, {
+      ...props, renderProcessingBlock: () => 'Custom annotation',
+    }));
+    expect(custom).toContain('Custom annotation');
+  });
+
   it('groups reasoning, tools and answer rows from the same run under one agent header', () => {
     const reasoning = message({ id: 'reasoning', role: 'system', historyContentKind: 'reasoning', invocationId: 'run-1' });
     const tool = message({ id: 'tool', invocationId: 'run-1' });

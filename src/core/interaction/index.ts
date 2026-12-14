@@ -48,6 +48,7 @@ export {
 export type { A2uiRenderMode } from './a2ui-validate.js';
 
 import { InteractionStore } from './store.js';
+import { replaySubmission } from './submission-replay.js';
 import { interactionFromSessionEvent } from './adapters/session-events.js';
 import { interactionFromResponsesApproval, interactionFromResponsesQuestion } from './adapters/responses.js';
 import { restoreLegacyApprovals } from './legacy-history.js';
@@ -94,14 +95,7 @@ export function ingestSessionEventRecord(
   const envelope = typeof raw === 'object' && raw !== null
     ? raw as Record<string, unknown>
     : null;
-  if (envelope?.EventType === 'control.command_rejected') {
-    const content = envelope.Content as Record<string, unknown> | undefined;
-    sharedInteractionStore.rejectCommand(
-      String(envelope.SessionId || fallbackSessionId || ''),
-      String(content?.command_id || ''),
-      String(content?.reason || 'command_rejected'),
-    );
-  }
+  replaySubmission(sharedInteractionStore, raw, fallbackSessionId);
   const terminalStatus = envelope
     ? sessionEventRunStatus(envelope as never)
     : null;

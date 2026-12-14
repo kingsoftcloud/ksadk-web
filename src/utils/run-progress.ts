@@ -19,15 +19,22 @@ export function runProgressLabel({
 
   const phase = activity?.phase || '';
   if (/重连|恢复连接|网络异常/.test(phase)) return '连接中断，正在重连…';
-  if (/同步|恢复.*进展/.test(phase)) return '正在同步任务进展…';
+  const runId = activity?.runId;
+  const currentInteractions = interactions.filter(item => !runId || item.runId === runId);
+  const visible = currentInteractions.filter(isUserPendingInteraction);
+  // A restored subscription can stay silent until the user acts. A matching
+  // decision already in the tray takes precedence over the initial sync label.
+  const restoredDecision = activity?.source === 'restore' && runId && visible.length > 0;
+  if (!restoredDecision && /同步|恢复.*进展/.test(phase)) return '正在同步任务进展…';
   if (/确认.*状态/.test(phase)) return '正在确认任务状态…';
   if (/上传/.test(phase)) return '正在上传附件…';
   if (/入队|排队/.test(phase)) return '正在等待执行…';
   if (/创建会话|连接运行时|连接会话/.test(phase)) return '正在提交…';
 
-  const runId = activity?.runId;
-  const currentInteractions = interactions.filter(item => !runId || item.runId === runId);
-  if (currentInteractions.some(isUserPendingInteraction)) return '等待你的确认…';
+  if (visible.some(item => item.status !== 'resolving')) return '等待你的确认…';
+  // The tray already announces submission progress. A cached pause or wait
+  // phase must not prompt for the same decision a second time.
+  if (visible.length) return null;
   // A native OAuth checkpoint can interrupt AG-UI without requesting user input.
   // Keep that internal handoff out of both the tray and the trailing feedback.
   if (currentInteractions.some(item => item.status === 'pending'

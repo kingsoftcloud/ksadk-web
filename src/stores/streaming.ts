@@ -117,7 +117,10 @@ export const useStreamingStore = create<StreamingStore>()((set, get) => ({
   setBanner: (banner) => set({
     banner: banner ? { ...banner, createdAt: Date.now() } : null,
   }),
-  setLastSeqId: (seqId) => set({ lastSeqId: seqId }),
+  setLastSeqId: (seqId) => {
+    // The engine and the dispatcher may both observe the same frame.
+    if (get().lastSeqId !== seqId) set({ lastSeqId: seqId });
+  },
   setActiveInvocationId: (invocationId) => set({ activeInvocationId: invocationId }),
   setSessionStreaming: (sessionId, streaming) => set((state) => {
     // The empty key owns the draft while CreateSession has not returned yet.

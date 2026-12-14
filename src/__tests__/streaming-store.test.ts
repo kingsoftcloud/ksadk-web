@@ -19,6 +19,19 @@ describe('streaming store session activity', () => {
     useStreamingStore.getState().resetRun();
   });
 
+  it('notifies subscribers once for each cursor change, including an explicit reset', () => {
+    const seen: number[] = [];
+    const unsubscribe = useStreamingStore.subscribe(state => seen.push(state.lastSeqId));
+    try {
+      for (const seq of [0, 1, 1, 1, 7, 7, 7, 0, 0, 2, 2]) {
+        useStreamingStore.getState().setLastSeqId(seq);
+      }
+      expect(seen).toEqual([1, 7, 0, 2]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it('keeps a session-scoped banner active until that session is stopped', () => {
     const store = useStreamingStore.getState();
 

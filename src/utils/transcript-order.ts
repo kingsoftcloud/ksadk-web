@@ -68,7 +68,7 @@ export function restoreResponsesRow(history: Message[], current: Message[], outp
 /** Both live transports belong to the original submitted turn across navigation. */
 export function restoreResponsesTranscript(history: Message[], current: Message[], stream?: ActiveResponsesStream): Message[] {
   if (!stream?.replay) return restoreResponsesRow(history, current, stream?.message);
-  const rows = mergeConversationRunMessages(history, stream.replay);
+  const rows = mergeConversationRunMessages(history, stream.replay, undefined, stream.runId);
   return preserveRecoveredUserInput(rows, current.find(row => row.role === 'user' && runOf(row) === stream.runId));
 }
 

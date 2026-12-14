@@ -6,13 +6,21 @@ export {
   projectRuntimeItems,
 } from '../core/stream/runtime-items.ts';
 
-export function createResponsesStreamState() {
+export function createResponsesStreamState({ includeTextItemIds = false } = {}) {
   return {
+    includeTextItemIds,
+    messageKeysByIndex: new Map(),
+    messageKeysById: new Map(),
     toolNames: new Map(),
     toolArguments: new Map(),
     callIds: new Map(),
     currentResponseId: '',
-    sawTextDelta: false,
+    seenEventIds: new Set(),
+    approvalIds: new Set(),
+    resolvedApprovals: new Map(),
+    settledCalls: new Set(),
+    finalMessages: new Map(),
+    terminal: false,
     messageTextByItem: new Map(),
     reasoningByItem: new Map(),
     reasoningByIndex: new Map(),
@@ -86,10 +94,40 @@ function rememberTool(state, key, item, name, args) {
   }
 }
 
-function rememberMessageText(state, key, index, text, snapshot) {
+// A provider can announce an ID on output_item.added and send only an
+// output_index on the deltas (or first supply the ID in the final snapshot).
+// Keep the first key stable. Numeric indices never collide with opaque IDs.
+function messageKey(state, item, data) {
+  const id = itemKey(item, { item_id: data?.item_id });
+  const index = data?.output_index;
+  if (!Number.isInteger(index)) return state.messageKeysById.get(id) ?? id;
+  const known = state.messageKeysByIndex.get(index);
+  if (!id) return known ?? index;
+  const key = state.messageKeysById.get(id)
+    ?? (known === undefined && state.messageTextByItem.has(index) ? index : id);
+  state.messageKeysByIndex.set(index, key);
+  state.messageKeysById.set(id, key);
+  return key;
+}
+
+function textAction(state, type, key, text) {
+  return state.includeTextItemIds && key !== '' ? { type, itemId: key, text } : { type, text };
+}
+
+function rememberMessageText(state, key, text, snapshot) {
   const content = snapshot ? text : (state.messageTextByItem.get(key) || '') + text;
-  if (key) state.messageTextByItem.set(key, content);
-  if (Number.isInteger(index)) state.messageTextByItem.set(index, content);
+  // The empty key tracks legacy deltas with no item ID or index.
+  state.messageTextByItem.set(key, content);
+}
+
+function alreadyDisplayed(state, text, id) {
+  const messages = state.messageTextByItem;
+  if (messages.get(id) === text) return true;
+  if (id !== '') return messages.get('') === text;
+  // An unkeyed terminal snapshot can be the concatenation of several
+  // streamed items.
+  const parts = [...messages.values()];
+  return parts.includes(text) || parts.join('') === text || parts.join('\n\n') === text;
 }
 
 function toolNameFor(state, key, item, fallback = 'tool') {
@@ -111,22 +149,11 @@ function extractItemText(item) {
   return firstString(item.output_text, item.text, item.summary_text, item.summary, item.delta, contentText);
 }
 
-function extractCompletedText(data) {
-  const payload = data?.response && typeof data.response === 'object' ? data.response : data;
-  const direct = firstString(payload?.output_text, payload?.text);
-  if (direct) {
-    return direct;
-  }
-
-  const output = Array.isArray(payload?.output) ? payload.output : [];
-  for (const item of output) {
-    if (item?.type !== 'message') continue;
-    const text = extractItemText(item);
-    if (text) {
-      return text;
-    }
-  }
-  return '';
+function finalMessage(state, key, text) {
+  if (!text || (key !== '' && state.finalMessages.get(key) === text)) return [];
+  if (key !== '') state.finalMessages.set(key, text);
+  rememberMessageText(state, key, text, true);
+  return [textAction(state, 'text_final', key, text)];
 }
 
 function completedOutputItems(data) {
@@ -176,6 +203,31 @@ function reasoningActions(state, key, text, outputIndex, snapshot = false) {
   return [{ type: 'reasoning_delta', text: delta, ...(entry.itemId && { itemId: entry.itemId }) }];
 }
 
+function toolResult(state, name, callId, output, failed) {
+  if (callId && state.settledCalls.has(callId)) return [];
+  if (callId) state.settledCalls.add(callId);
+  return [{ type: 'tool_result', name, output: stringifyPayload(output),
+    ...(callId && { callId }), ...(failed && { failed: true }) }];
+}
+
+function approvalMessage(item, args) {
+  const risk = ['low', 'medium', 'high', 'critical'].includes(item.risk) ? item.risk : undefined;
+  if (!risk && item.previewTruncated !== true) return {};
+  let parsed;
+  try { parsed = JSON.parse(args); } catch { parsed = null; }
+  const fields = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { value: args };
+  return { message: JSON.stringify({ arguments: fields, risk,
+    ...(item.previewTruncated === true && { previewTruncated: true }) }) };
+}
+
+function pendingApprovalId(item, data, state) {
+  if (item?.type !== 'mcp_approval_request') return '';
+  const id = String(item.id || item.approval_request_id || '');
+  const runId = String(item.run_id || item.runId || data?.run_id || data?.runId || '');
+  if (!id || state.resolvedApprovals.has(id) || state.isApprovalClosed?.(id, runId)) return '';
+  return id;
+}
+
 function normalizeOutputItem({ data, state, status }) {
   const item = data?.item || data?.output_item || data || {};
   const type = String(item.type || '').trim();
@@ -183,22 +235,23 @@ function normalizeOutputItem({ data, state, status }) {
 
   if (type === 'function_call') {
     const name = toolNameFor(state, key, item);
-    const args = stringifyPayload(item.arguments ?? item.args ?? item.input);
+    const args = stringifyPayload(item.arguments ?? item.args ?? item.input ?? state.toolArguments.get(key));
+    const callId = item.call_id || state.callIds.get(key);
+    if (callId && state.settledCalls.has(callId)) return [];
     rememberTool(state, key, item, name, args);
-    const callId = state.callIds.get(key);
-    return [{ type: 'tool_upsert', name, args, status, ...(callId && { callId }) }];
+    const failed = item.status === 'failed' || item.status === 'error';
+    const action = { type: 'tool_upsert', name, args, status: failed ? 'error' : status, ...(callId && { callId }) };
+    // The local host carries the receipt on function_call itself. A standard
+    // function_call without output must still accept a later function_call_output.
+    if (status !== 'completed' || item.output == null || item.output === '' || item.status === 'in_progress') return [action];
+    return [action, ...toolResult(state, name, callId, item.output, failed)];
   }
 
   if (type === 'function_call_output') {
+    const output = item.output ?? item.result ?? item.content;
+    if (status === 'running' && (item.status === 'in_progress' || output == null || output === '')) return [];
     const name = toolNameFor(state, key, item);
-    return [
-      {
-        type: 'tool_result',
-        name,
-        ...(item.call_id && { callId: item.call_id }),
-        output: stringifyPayload(item.output ?? item.result ?? item.content),
-      },
-    ];
+    return toolResult(state, name, item.call_id, output, ['failed', 'error'].includes(item.status));
   }
 
   if (type === 'mcp_user_question') {
@@ -217,7 +270,9 @@ function normalizeOutputItem({ data, state, status }) {
   if (type === 'mcp_approval_request') {
     const name = String(item.name || 'approval');
     const args = stringifyPayload(item.arguments ?? item.args);
-    const approvalRequestId = String(item.id || item.approval_request_id || '');
+    const approvalRequestId = pendingApprovalId(item, data, state);
+    if (!approvalRequestId || state.approvalIds.has(approvalRequestId)) return [];
+    state.approvalIds.add(approvalRequestId);
     const runId = String(item.run_id || item.runId || data?.run_id || data?.runId || '');
     return [
       {
@@ -240,6 +295,7 @@ function normalizeOutputItem({ data, state, status }) {
         ...(runId ? { runId } : {}),
         name,
         args,
+        ...approvalMessage(item, args),
       },
     ];
   }
@@ -251,24 +307,58 @@ function normalizeOutputItem({ data, state, status }) {
 
   if (type === 'message') {
     const text = extractItemText(item);
-    if (text) rememberMessageText(state, key, data?.output_index, text, true);
-    return text ? [{ type: status === 'completed' ? 'text_final' : 'text_delta', text }] : [];
+    const messageId = messageKey(state, item, data);
+    if (status === 'completed') return finalMessage(state, messageId, text);
+    if (state.finalMessages.has(messageId)) return [];
+    if (text) rememberMessageText(state, messageId, text, true);
+    return text ? [textAction(state, 'text_delta', messageId, text)] : [];
   }
 
   return [];
 }
 
+/** A resumed connection may see only the closing snapshot of a response. */
+function closingOutput(data, state, status) {
+  const items = completedOutputItems(data);
+  const actions = items.flatMap((item, output_index) => {
+    if (status !== 'completed' && !['message', 'function_call', 'function_call_output'].includes(item?.type)
+      && !(status === 'incomplete' && item?.type === 'mcp_approval_request')) return [];
+    if (item?.type === 'message') {
+      const id = messageKey(state, item, { output_index });
+      const content = extractItemText(item);
+      if (alreadyDisplayed(state, content, id)
+        || (!itemKey(item, {}) && items.length === 1 && alreadyDisplayed(state, content, ''))) return [];
+    }
+    return normalizeOutputItem({ data: { ...data, output_index, item }, state, status: 'completed' });
+  });
+  const payload = data?.response ?? data;
+  const direct = firstString(payload?.output_text, payload?.text);
+  if (direct && !items.some(item => item?.type === 'message' && extractItemText(item))
+    && !alreadyDisplayed(state, direct, '')) actions.push({ type: 'text_final', text: direct });
+  return actions;
+}
+
 export function normalizeResponsesStreamEvent({ eventName, data, state }) {
   const eventType = String(data?.type || eventName || '').trim();
-  const responseId = String(data?.id || data?.response?.id || data?.response_id || '');
-  if (responseId.startsWith('resp_')) {
-    state.currentResponseId = responseId;
+  // One state belongs to one HTTP response. IDs are opaque (local hosts
+  // also use run_*). A delta's own id is not the parent response id.
+  const responseId = String(data?.response?.id || data?.response_id
+    || (eventType === 'response.created' ? data?.id : '') || '');
+  if (state.terminal || (responseId && state.currentResponseId && responseId !== state.currentResponseId)) return [];
+  if (responseId) state.currentResponseId = responseId;
+  if (data?.event_id) {
+    if (state.seenEventIds.has(data.event_id)) return [];
+    state.seenEventIds.add(data.event_id);
+  }
+  if (state.currentResponseId && ['response.completed', 'response.failed', 'response.incomplete', 'response.cancelled', 'response.canceled'].includes(eventType)) {
+    state.terminal = true;
   }
 
   if (eventType === 'response.tool_call') {
     const name = String(data?.name || data?.tool_name || 'tool');
     const args = stringifyPayload(data?.args ?? data?.arguments);
     const callId = data?.call_id;
+    if (callId && state.settledCalls.has(callId)) return [];
     if (callId) rememberTool(state, callId, data, name, args);
     return [{ type: 'tool_upsert', name, args, status: 'running', ...(callId && { callId }) }];
   }
@@ -276,7 +366,7 @@ export function normalizeResponsesStreamEvent({ eventName, data, state }) {
   if (eventType === 'response.tool_result' || eventType === 'response.ksadk.tool_result') {
     const name = String(data?.name || data?.tool_name || 'tool');
     const callId = data?.call_id || state.callIds.get(data?.run_id);
-    return [{ type: 'tool_result', name, output: stringifyPayload(data?.output ?? data?.result), ...(callId && { callId }) }];
+    return toolResult(state, name, callId, data?.output ?? data?.result, ['failed', 'error'].includes(data?.status));
   }
 
   if (eventType === 'response.output_item.added') {
@@ -289,6 +379,7 @@ export function normalizeResponsesStreamEvent({ eventName, data, state }) {
 
   if (eventType === 'response.function_call_arguments.delta') {
     const key = String(data?.item_id || data?.call_id || '');
+    if (state.settledCalls.has(state.callIds.get(key) || key)) return [];
     const name = toolNameFor(state, key, data);
     const args = `${state.toolArguments.get(key) || ''}${String(data?.delta || '')}`;
     state.toolArguments.set(key, args);
@@ -298,6 +389,7 @@ export function normalizeResponsesStreamEvent({ eventName, data, state }) {
 
   if (eventType === 'response.function_call_arguments.done') {
     const key = String(data?.item_id || data?.call_id || '');
+    if (state.settledCalls.has(state.callIds.get(key) || key)) return [];
     const name = toolNameFor(state, key, data);
     const args = stringifyPayload(data?.arguments ?? state.toolArguments.get(key));
     state.toolArguments.set(key, args);
@@ -316,24 +408,23 @@ export function normalizeResponsesStreamEvent({ eventName, data, state }) {
   }
 
   if (eventType === 'response.output_text.delta') {
+    const key = messageKey(state, null, data);
+    if (state.finalMessages.has(key)) return [];
     if (data?.replace === true && (typeof data.delta === 'string' || typeof data.text === 'string')) {
-      state.sawTextDelta = true;
       const text = typeof data.delta === 'string' ? data.delta : data.text;
-      rememberMessageText(state, itemKey(null, data), data.output_index, text, true);
-      return [{ type: 'text_replace', text }];
+      rememberMessageText(state, key, text, true);
+      return [textAction(state, 'text_replace', key, text)];
     }
     const text = firstString(data?.delta, data?.text);
     if (text) {
-      state.sawTextDelta = true;
-      rememberMessageText(state, itemKey(null, data), data?.output_index, text, false);
+      rememberMessageText(state, key, text, false);
     }
-    return text ? [{ type: 'text_delta', text }] : [];
+    return text ? [textAction(state, 'text_delta', key, text)] : [];
   }
 
   if (eventType === 'response.output_text.done') {
     const text = firstString(data?.text, data?.delta);
-    if (text) rememberMessageText(state, itemKey(null, data), data?.output_index, text, true);
-    return text ? [{ type: 'text_final', text }] : [];
+    return finalMessage(state, messageKey(state, null, data), text);
   }
 
   if (eventType === 'response.content_part.delta') {
@@ -343,34 +434,21 @@ export function normalizeResponsesStreamEvent({ eventName, data, state }) {
     if (partType.includes('reasoning')) {
       return reasoningActions(state, itemKey(null, data), text, data?.output_index);
     }
-    state.sawTextDelta = true;
-    rememberMessageText(state, itemKey(null, data), data?.output_index, text, false);
-    return [{ type: 'text_delta', text }];
+    const key = messageKey(state, null, data);
+    if (state.finalMessages.has(key)) return [];
+    rememberMessageText(state, key, text, false);
+    return [textAction(state, 'text_delta', key, text)];
   }
 
   if (eventType === 'response.completed') {
-    const text = extractCompletedText(data);
-    const outputActions = completedOutputItems(data).flatMap((item, output_index) => {
-      if (state.sawTextDelta && item?.type === 'message') {
-        const id = itemKey(item, {});
-        const content = extractItemText(item);
-        // Older unkeyed snapshots can summarize several streamed messages.
-        if (!id || !state.messageTextByItem.size || state.messageTextByItem.get(id) === content
-          || state.messageTextByItem.get(output_index) === content) return [];
-      }
-      return normalizeOutputItem({
-        data: { ...data, output_index, item },
-        state,
-        status: 'completed',
-      });
-    });
-    const hasFinalTextAction = outputActions.some((action) => action.type === 'text_final');
+    const output = closingOutput(data, state, 'completed');
+    // A completed Response can ask for a decision in the next Response.
+    // Check the actual snapshot: an item sent earlier may be deduplicated
+    // above, or absent from the final output because it is no longer open.
+    const awaitingInput = completedOutputItems(data).some(item => pendingApprovalId(item, data, state));
     return [
-      ...outputActions,
-      ...(text && !state.sawTextDelta && !hasFinalTextAction
-        ? [{ type: 'text_final', text }]
-        : []),
-      { type: 'terminal', status: 'completed' },
+      ...output,
+      { type: 'terminal', status: 'completed', ...(awaitingInput && { awaitingInput: true }) },
     ];
   }
 
@@ -383,13 +461,15 @@ export function normalizeResponsesStreamEvent({ eventName, data, state }) {
 
   if (eventType === 'response.incomplete') {
     return [
+      ...closingOutput(data, state, 'incomplete'),
       { type: 'incomplete' },
       { type: 'terminal', status: 'incomplete' },
     ];
   }
 
-  if (eventType === 'response.cancelled') {
+  if (eventType === 'response.cancelled' || eventType === 'response.canceled') {
     return [
+      ...closingOutput(data, state, 'cancelled'),
       { type: 'terminal', status: 'cancelled' },
     ];
   }
@@ -397,6 +477,8 @@ export function normalizeResponsesStreamEvent({ eventName, data, state }) {
   if (eventType === 'response.approval_request' || eventType === 'response.ksadk.approval_request') {
     const interruptInfo = unwrapInterruptInfo(data?.interrupt_info);
     const approvalRequestId = String(interruptInfo.approval_request_id || interruptInfo.id || '');
+    if (!approvalRequestId || state.approvalIds.has(approvalRequestId)) return [];
+    state.approvalIds.add(approvalRequestId);
     const previousResponseId = String(data?.response_id || state.currentResponseId || '');
     const runId = String(data?.run_id || data?.runId || '');
     // 把审批详情(工具名/参数/允许决定)转成可交互 tool_upsert(status=paused),
@@ -450,18 +532,25 @@ export function normalizeResponsesStreamEvent({ eventName, data, state }) {
 
   if (eventType === 'response.approval_resolved' || eventType === 'response.ksadk.approval_resolved') {
     const rawDecision = String(data?.decision || data?.outcome || '').toLowerCase();
-    const decision = rawDecision === 'reject' || rawDecision === 'rejected' || rawDecision === 'denied'
+    const decision = ['reject', 'rejected', 'deny', 'denied', 'decline'].includes(rawDecision)
       ? 'rejected'
-      : rawDecision === 'cancel' || rawDecision === 'cancelled' || rawDecision === 'canceled'
+      : ['cancel', 'cancelled', 'canceled'].includes(rawDecision)
         ? 'cancelled'
-        : 'approved';
+        : ['approve', 'approved', 'approve_session', 'approved_session', 'allow', 'accept', 'accepted'].includes(rawDecision)
+          ? 'approved' : null;
+    const approvalRequestId = String(
+      data?.approval_request_id || data?.approvalRequestId || data?.approval_id || data?.approvalId || '',
+    );
+    const revision = Number(data?.revision ?? 2);
+    if (!approvalRequestId || !decision || !Number.isSafeInteger(revision)
+      || revision <= (state.resolvedApprovals.get(approvalRequestId) ?? 0)) return [];
+    state.resolvedApprovals.set(approvalRequestId, revision);
+    state.approvalIds.add(approvalRequestId);
     return [{
       type: 'approval_resolved',
-      approvalRequestId: String(
-        data?.approval_request_id || data?.approvalRequestId || data?.approval_id || data?.approvalId || '',
-      ),
+      approvalRequestId,
       decision,
-      revision: Number(data?.revision || 2),
+      revision,
     }];
   }
 

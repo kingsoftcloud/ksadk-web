@@ -12,6 +12,7 @@ import {
   type InteractionEvent,
 } from './types.js';
 import { DEFAULT_INTERACTION_MESSAGE, DEFAULT_INTERACTION_TITLE, DEFAULT_INPUT_MESSAGE, DEFAULT_INPUT_TITLE } from './adapters/normalize.js';
+import type { Admission } from './submission-replay.js';
 
 export type InteractionStoreListener = (event: InteractionEvent) => void;
 
@@ -21,6 +22,9 @@ export class InteractionStore {
   /** Run terminal facts can arrive before replay reaches its interaction. */
   private terminalRuns = new Set<string>();
   private rejectedCommands = new Map<string, string>();
+  // Newer history pages can arrive before the request they refer to.
+  private admissions = new Map<string, Admission[]>();
+  private submittedMessages = new Map<string, Admission | 'claimed'>();
   private listeners = new Set<InteractionStoreListener>();
 
   private key(sessionId: string, interactionId: string): string {
@@ -44,6 +48,11 @@ export class InteractionStore {
 
   get(sessionId: string, interactionId: string): Interaction | null {
     return this.records.get(this.key(sessionId, interactionId)) || null;
+  }
+
+  isClosed(sessionId: string, interactionId: string, runId?: string): boolean {
+    return isTerminalInteraction(this.get(sessionId, interactionId)?.status ?? 'pending')
+      || Boolean(runId && this.terminalRuns.has(this.runKey(sessionId, runId)));
   }
 
   listPending(sessionId: string): readonly Interaction[] {
@@ -125,7 +134,8 @@ export class InteractionStore {
       // or discard the command identity needed for a deliberate retry.
       next = existing;
       event = { type: 'interaction_updated', interaction: next };
-    } else if (existing.status === 'resolving' && !isTerminalInteraction(interaction.status)) {
+    } else if (existing.status === 'resolving' && existing.revision === interaction.revision
+      && !isTerminalInteraction(interaction.status)) {
       // An in-flight submit is never demoted by a non-terminal fact (the
       // receipt path no longer resolves locally): keep resolving until the
       // authoritative terminal SessionEvent arrives.
@@ -157,6 +167,13 @@ export class InteractionStore {
       event = { type: 'interaction_updated', interaction: next };
     }
 
+    if (!existing || next.revision !== existing.revision || next.runId !== existing.runId) {
+      const admission = this.currentAdmission(next);
+      if (admission && !isTerminalInteraction(next.status)) {
+        next = this.withAdmission(next, admission);
+        event = { ...event, interaction: next };
+      }
+    }
     this.records.set(this.key(next.sessionId, next.interactionId), next);
     this.emit(event);
     return event;
@@ -169,6 +186,7 @@ export class InteractionStore {
     const extensions = { ...existing.extensions };
     delete extensions.submit_error;
     delete extensions.submit_command_id;
+    delete extensions.submit_processing;
     this.records.set(this.key(sessionId, interactionId), {
       ...existing,
       status: 'resolving',
@@ -198,6 +216,75 @@ export class InteractionStore {
     this.emit({ type: 'interaction_resolved', interaction: next });
   }
 
+  private submissionKey(record: Pick<Interaction, 'sessionId' | 'interactionId' | 'runId' | 'revision'>) {
+    return this.key(record.sessionId, JSON.stringify([record.runId, record.interactionId, record.revision]));
+  }
+
+  // Competing tabs can receive distinct admissions for the same revision.
+  // A rejection releases only its own command. Offer a retry only when all
+  // observed attempts failed, using the most recent one for retry identity.
+  private currentAdmission(record: Interaction): Admission | undefined {
+    const attempts = this.admissions.get(this.submissionKey(record));
+    return attempts?.find(attempt => !this.rejectedCommands.has(this.key(record.sessionId, attempt.commandId)))
+      ?? attempts?.[0];
+  }
+
+  private withAdmission(record: Interaction, admission: Admission): Interaction {
+    const extensions = { ...record.extensions };
+    delete extensions.submit_error;
+    delete extensions.rejected_command_id;
+    extensions.submit_command_id = admission.commandId;
+    extensions.submit_processing = admission.processing;
+    const reason = this.rejectedCommands.get(this.key(record.sessionId, admission.commandId));
+    if (reason) {
+      extensions.rejected_command_id = admission.commandId;
+      extensions.submit_error = this.rejectionError(reason);
+    }
+    return { ...record, status: reason ? 'failed' : 'resolving', extensions };
+  }
+
+  recordAdmission(sessionId: string, admission: Admission) {
+    const { target, messageId } = admission;
+    const key = this.submissionKey({
+      sessionId, interactionId: target.interaction_id, runId: target.run_id, revision: target.expected_revision,
+    });
+    const attempts = this.admissions.get(key) ?? [];
+    if (attempts.some(attempt => attempt.commandId === admission.commandId)) return;
+    if (messageId) {
+      const messageKey = this.key(sessionId, messageId);
+      if (this.submittedMessages.get(messageKey) === 'claimed') admission = { ...admission, processing: true };
+      this.submittedMessages.set(messageKey, admission);
+    }
+    attempts.push(admission);
+    this.admissions.set(key, attempts.sort((a, b) => b.seq - a.seq));
+    const record = this.get(sessionId, target.interaction_id);
+    if (!record || isTerminalInteraction(record.status) || this.submissionKey(record) !== key) return;
+    if (this.currentAdmission(record) !== admission) return;
+    const next = this.withAdmission(record, admission);
+    this.records.set(this.key(sessionId, next.interactionId), next);
+    this.emit({ type: 'interaction_updated', interaction: next });
+  }
+
+  markProcessing(sessionId: string, messageId: string) {
+    const key = this.key(sessionId, messageId);
+    const admission = this.submittedMessages.get(key);
+    if (!admission) {
+      this.submittedMessages.set(key, 'claimed');
+      return;
+    }
+    if (admission === 'claimed' || admission.processing) return;
+    admission.processing = true;
+    const record = this.get(sessionId, admission.target.interaction_id);
+    if (record?.status !== 'resolving' || record.extensions.submit_command_id !== admission.commandId) return;
+    const next = this.withAdmission(record, admission);
+    this.records.set(this.key(sessionId, next.interactionId), next);
+    this.emit({ type: 'interaction_updated', interaction: next });
+  }
+
+  private rejectionError(reason: string) {
+    return { code: reason, message: `提交未执行（${reason}），请重试`, retryable: true };
+  }
+
   /** Correlate durable Inbox receipts with later execution rejections. */
   recordCommand(sessionId: string, interactionId: string, commandId: string): void {
     const existing = this.get(sessionId, interactionId);
@@ -213,16 +300,15 @@ export class InteractionStore {
     if (!sessionId || !commandId) return;
     this.rejectedCommands.set(this.key(sessionId, commandId), reason);
     for (const record of this.listAll(sessionId)) {
-      if (record.extensions.submit_command_id !== commandId) continue;
-      this.markFailed(sessionId, record.interactionId, {
-        code: reason, message: `提交未执行（${reason}），请重试`, retryable: true,
-      });
-      const updated = this.get(sessionId, record.interactionId);
-      if (updated?.status === 'failed') {
-        this.records.set(this.key(sessionId, record.interactionId), {
-          ...updated, extensions: { ...updated.extensions, rejected_command_id: commandId },
-        });
-      }
+      if (record.extensions.submit_command_id !== commandId || isTerminalInteraction(record.status)) continue;
+      const admission = this.currentAdmission(record);
+      const next: Interaction = admission ? this.withAdmission(record, admission) : {
+        ...record, status: 'failed', extensions: {
+          ...record.extensions, rejected_command_id: commandId, submit_error: this.rejectionError(reason),
+        },
+      };
+      this.records.set(this.key(sessionId, record.interactionId), next);
+      this.emit({ type: 'interaction_updated', interaction: next });
     }
   }
 
@@ -321,8 +407,10 @@ export class InteractionStore {
       this.remove(sessionId, interaction.interactionId);
     }
     const prefix = `${sessionId}\u0000`;
-    for (const key of this.rejectedCommands.keys()) {
-      if (key.startsWith(prefix)) this.rejectedCommands.delete(key);
+    for (const map of [this.rejectedCommands, this.admissions, this.submittedMessages]) {
+      for (const key of map.keys()) {
+        if (key.startsWith(prefix)) map.delete(key);
+      }
     }
     for (const key of this.terminalRuns) {
       if (key.startsWith(prefix)) this.terminalRuns.delete(key);

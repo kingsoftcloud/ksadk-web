@@ -1,5 +1,8 @@
 import { safeRuntimeToolOutput, safeToolValue } from './safe-tool-value.js';
 import { validateAgentItem } from './agent.js';
+import { type LangGraphOutputRefs, langGraphTerminalRefs, selectedPartIds, selectedParts } from './langgraph-output.js';
+import { planSteps, runtimePlanKind } from './plan.js';
+import { isInputInterrupt } from '../../utils/run-state.js';
 import {
   RuntimeItemReducer,
   type RuntimeItemKind,
@@ -41,6 +44,7 @@ export class RuntimeConversationIngress {
   private readonly parents = new Map<string, string>();
   private readonly descriptorItemIds = new Map<string, string>();
   private readonly descriptors = new Map<string, Record<string, unknown>>();
+  private outputRefs?: LangGraphOutputRefs | null;
   private rootScope = '';
   private runId = '';
   private readonly sessionId: string;
@@ -62,12 +66,29 @@ export class RuntimeConversationIngress {
   }
   snapshot(): ConversationItemReducerState {
     const root = this.conversation.snapshot();
-    if (this.profile !== 'flat-v1') return root;
-    const children = this.flatChildren.snapshot();
-    return {
-      items: [...root.items, ...children.items],
-      appliedSources: [...root.appliedSources, ...children.appliedSources],
-    };
+    if (this.profile === 'flat-v1') {
+      const children = this.flatChildren.snapshot();
+      root.items = root.items.concat(children.items);
+      root.appliedSources = root.appliedSources.concat(children.appliedSources);
+    }
+    // The runtime retains the part boundaries that the flat text payload
+    // cannot express. Reconcile only the copied snapshot, never the event log.
+    if (this.outputRefs?.size) {
+      for (const item of root.items) {
+        if (item.runId !== this.runId || item.kind !== 'assistant_text' || item.parentItemId) continue;
+        const { scopeId, runtimeItemId } = item.nativeRef;
+        if (typeof scopeId !== 'string' || typeof runtimeItemId !== 'string') continue;
+        const ids = selectedPartIds(this.outputRefs, scopeId, runtimeItemId);
+        if (!ids) continue;
+        const runtime = this.runtime.getItem(scopeId, runtimeItemId);
+        const parts = new Map<string, string>();
+        for (const part of runtime?.parts ?? []) {
+          if (part.contentType === 'text') parts.set(part.partId, part.text ?? '');
+        }
+        item.payload.text = selectedParts(ids, parts).join('');
+      }
+    }
+    return root;
   }
   apply(frame: Record<string, unknown>): ConversationItem | null {
     if (frame.schema_version !== 2) return null;
@@ -81,6 +102,8 @@ export class RuntimeConversationIngress {
     if (this.runId && this.runId !== run)
       throw new Error('RuntimeEvent run identity changed');
     if (this.seen.has(event)) return null;
+    // The durable interaction, not the companion interrupt, owns this wait.
+    if (isInputInterrupt(frame)) return null;
     const parent = String(frame.parent_scope_id ?? this.descriptors.get(scope)?.parent_scope_id ?? this.parents.get(scope) ?? '');
     const source = record(frame.source);
     // Native graph/node scopes are not remote AgentBlock scopes. Only the
@@ -134,6 +157,7 @@ export class RuntimeConversationIngress {
       base.visibility = 'hidden';
     if (type.startsWith('run.')) {
       this.rootScope = scope;
+      if (this.outputRefs === undefined) this.outputRefs = langGraphTerminalRefs(frame);
       base.payload = {
         status: ['run.started', 'run.progress'].includes(type)
           ? 'running'
@@ -200,13 +224,9 @@ export class RuntimeConversationIngress {
           !parent
         )
           throw new Error('Invalid scope descriptor locator');
-        const triggerItem = this.runtime
-          .snapshot()
-          .items.find(
-            (item) =>
-              item.scopeId === trigger.scope_id &&
-              item.itemId === trigger.item_id,
-          );
+        const triggerItem = typeof trigger.item_id === 'string'
+          ? this.runtime.getItem(parent, trigger.item_id)
+          : undefined;
         if (
           triggerItem &&
           !triggerItem.parts.some(
@@ -237,9 +257,15 @@ export class RuntimeConversationIngress {
         )
           throw new Error('Scope trigger call mismatch');
       }
-      const existing = this.runtime
-        .snapshot()
-        .items.find((i) => i.scopeId === scope && i.itemId === nativeItem);
+      const existing = this.runtime.getItem(scope, nativeItem);
+      // A late nonterminal frame must not inherit the previous terminal's
+      // status and republish its accumulated text under different visibility.
+      // An authoritative completed revision can still replace that text.
+      if ((!parent || nativeScope) && existing?.itemKind === 'message' && existing.status !== 'open'
+        && ['item.started', 'item.updated', 'item.snapshot_replaced'].includes(type)) {
+        this.seen.add(event);
+        return null;
+      }
       // Native subgraphs reuse tool item identity after a checkpoint interrupt.
       // Remote AgentBlock terminal items remain immutable.
       if (parent && !nativeScope && existing && existing.status !== 'open') {
@@ -270,9 +296,7 @@ export class RuntimeConversationIngress {
           : {}),
       } as RuntimeItemOperation;
       this.runtime.apply(op);
-      const item = this.runtime
-        .snapshot()
-        .items.find((i) => i.scopeId === scope && i.itemId === nativeItem);
+      const item = this.runtime.getItem(scope, nativeItem);
       if (!item) return null;
       if (parent && item.itemKind === 'status' && item.status === 'open' && !item.parts.length) return null;
       const failedCall = item.status === 'failed' ? langGraphToolResultCallId(frame) : undefined;
@@ -283,6 +307,7 @@ export class RuntimeConversationIngress {
         return null;
       }
       const values = item.parts.map((p) => record(p.value));
+      const plan = runtimePlanKind(frame);
       const data = values
         .map((p) => record(p.data))
         .find((p) => p.schema === 'execution.scope/v1');
@@ -346,6 +371,17 @@ export class RuntimeConversationIngress {
                 ? 'unknown'
                 : 'running',
           sourceKind: item.itemKind,
+        };
+      } else if (plan) {
+        const steps = plan === 'steps'
+          ? planSteps(record(values.find(p => p.content_type === 'data')?.data).plan)
+          : undefined;
+        base.kind = 'plan';
+        base.capabilityRef = 'plan';
+        base.payloadSchemaRef = 'conversation.item.plan/v1';
+        base.payload = {
+          text: item.parts.filter(p => p.contentType === 'text').map(p => p.text || '').join(''),
+          ...(steps ? { steps } : {}),
         };
       } else if (item.itemKind === 'data' && source.protocol === 'a2ui') {
         const data = values.find(part => part.content_type === 'data')?.data;

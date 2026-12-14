@@ -181,6 +181,8 @@ async function installReconnectFixture(page, options = {}) {
     const url = new URL(request.url());
     const action = url.pathname.split('/').pop();
 
+    if (action === 'ListSessions' && options.directoryGate) await options.directoryGate;
+
     if (action === 'SubscribeRunEvents') {
       state.subscriptionRequests.push(Object.fromEntries(url.searchParams.entries()));
       if (subscriptionGate) await subscriptionGate;
@@ -301,6 +303,51 @@ async function installReconnectFixture(page, options = {}) {
 
   return state;
 }
+
+test('a slow startup restore keeps the mobile drawer open until the user switches sessions', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  let release;
+  const directoryGate = new Promise(resolve => { release = resolve; });
+  await installReconnectFixture(page, { directoryGate, completedSession: true, initialAssistantText: '自动恢复' });
+  const pending = page.waitForRequest('**/ListSessions');
+  await page.goto('/');
+  await pending;
+  const drawer = page.getByRole('dialog');
+  try {
+    await page.getByRole('button', { name: '打开历史记录' }).click();
+    await expect(drawer).toBeVisible();
+  } finally {
+    release();
+  }
+  await expect(drawer.locator('[aria-current="page"]')).toContainText('正在生成的会话');
+  await drawer.getByText('另一个会话', { exact: true }).click();
+  await expect(drawer).toBeHidden();
+  await expect(page.getByText('另一个会话的历史回复。')).toBeVisible();
+});
+
+test('the right edge of New conversation is separate from the mobile close button', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  await installReconnectFixture(page, { completedSession: true });
+  let creates = 0;
+  await page.route('**/CreateSession', route => {
+    creates++;
+    return route.fulfill({ json: envelope({ Session: { SessionId: 'fresh-session' } }) });
+  });
+  await page.goto('/');
+  const open = page.getByRole('button', { name: '打开历史记录' });
+  const drawer = page.getByRole('dialog');
+  const create = drawer.getByRole('button', { name: /^新对话/ });
+  await open.click();
+  await drawer.getByRole('button', { name: /^(Close|关闭历史记录)$/ }).click();
+  await expect(drawer).toBeHidden();
+  expect(creates).toBe(0);
+  await open.click();
+  await expect(create).toBeVisible();
+  const width = await create.evaluate(button => button.clientWidth);
+  await create.click({ position: { x: width - 9, y: 10 }, timeout: 3000 });
+  await expect(drawer).toBeHidden();
+  expect(creates).toBe(1);
+});
 
 test('continues a LangGraph RuntimeEvent run after reload', async ({ page }) => {
   const fixture = await installReconnectFixture(page, { finalAssistantText: RESTORED_ANSWER });

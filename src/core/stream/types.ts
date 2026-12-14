@@ -14,13 +14,13 @@ export interface A2UISurface {
 
 export type StreamAction =
   | { type: 'canonical_interaction'; interactionId: string; event: import('../../types/session-events.js').SessionEventRecord }
-  | { type: 'text_delta'; text: string }
-  | { type: 'text_replace'; text: string }
-  | { type: 'text_final'; text: string }
+  | { type: 'text_delta'; text: string; itemId?: string | number }
+  | { type: 'text_replace'; text: string; itemId?: string | number }
+  | { type: 'text_final'; text: string; itemId?: string | number }
   | { type: 'reasoning_delta'; text: string; itemId?: string }
   | { type: 'reasoning_snapshot'; text: string; itemId: string }
   | { type: 'tool_upsert'; name: string; callId?: string; args: string; status: 'running' | 'completed' | 'error' | 'paused'; extra?: Record<string, unknown> }
-  | { type: 'tool_result'; name: string; callId?: string; output: string }
+  | { type: 'tool_result'; failed?: boolean; name: string; callId?: string; output: string }
   | {
       type: 'approval_request';
       approvalRequestId: string;
@@ -58,10 +58,10 @@ export type StreamAction =
   | { type: 'compaction'; phase: 'start' | 'done' | 'failed'; trigger?: string; compactedUntilSeqId?: number }
   | { type: 'incomplete' }
   | { type: 'failed'; message: string }
-  | { type: 'terminal'; status: string };
+  | { type: 'terminal'; status: string; awaitingInput?: boolean };
 
 export interface StreamProtocol {
-  createState(): Record<string, unknown>;
+  createState(isApprovalClosed?: (id: string, runId?: string) => boolean): Record<string, unknown>;
   parse(event: import('../transport/types.js').TransportEvent, state: Record<string, unknown>): StreamAction[];
   readonly id: string;
 }

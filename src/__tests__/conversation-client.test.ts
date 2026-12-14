@@ -68,6 +68,13 @@ function stream(body: string, status = 200): Response {
   });
 }
 
+function terminalFrame(id: number, overrides: Record<string, unknown> = {}) {
+  return frame(id, 'run.completed', item('stop-' + id, '', {
+    itemId: 'run-end-' + id, kind: 'progress', operation: 'completed', lifecycle: 'completed',
+    payloadSchemaRef: 'conversation.item.progress/v1', payload: { status: 'completed' }, ...overrides,
+  }));
+}
+
 describe('ConversationInput/v1', () => {
   it('builds and decodes the frozen provider-neutral input fixture', () => {
     const built = buildConversationInput({
@@ -147,6 +154,143 @@ describe('HttpConversationClient', () => {
       surface: SURFACE,
     });
   });
+
+  it('rejects a foreign session in the surface response', async () => {
+    const fetch = vi.fn(async () => Response.json({ buildId: 'b', surface: SURFACE }));
+    const client = new HttpConversationClient({ fetch });
+    await expect(client.getSurface('agent', 'other')).rejects.toMatchObject({
+      code: 'conversation_session_mismatch',
+    });
+  });
+
+  it.each([false, true])('refuses a different session before notifying observers (retry: %s)', async retry => {
+    const foreign = frame(2, 'message.delta', item('foreign', 'private', {
+      itemId: 'unrelated', sessionId: 'other',
+    }));
+    const fetch = vi.fn(async (url: string) => stream(retry && url.includes('conversation:stream')
+      ? frame(1, 'message.delta', item('public', 'original')) : foreign + terminalFrame(3)));
+    const client = new HttpConversationClient({ fetch, sleep: async () => {} });
+    const onItem = vi.fn(), onUpdate = vi.fn();
+    await expect(client.streamTurn({
+      bootstrap: { buildId: 'b', surface: SURFACE }, input: input(), onItem, onUpdate,
+    })).rejects.toMatchObject({ code: 'conversation_session_mismatch', cursor: retry ? 1 : 0 });
+    expect(fetch).toHaveBeenCalledTimes(retry ? 2 : 1);
+    expect(onItem).toHaveBeenCalledTimes(retry ? 1 : 0);
+    expect(onUpdate).toHaveBeenCalledTimes(retry ? 1 : 0);
+  });
+
+  it.each(['session_id', 'sessionId'])('checks %s before projecting a native runtime event', async field => {
+    const runtime = {
+      schema_version: 2, source: { framework: 'langgraph' }, event_type: 'run.completed',
+      run_id: 'r', scope_id: 'scope', event_id: 'end', [field]: 'other',
+    };
+    const fetch = vi.fn(async () => stream('id: 1\ndata: ' + JSON.stringify({ runtimeEvent: runtime }) + '\n\n'));
+    const client = new HttpConversationClient({ fetch, ingressLane: 'runtime', maxReconnects: 0 });
+    const onUpdate = vi.fn();
+    await expect(client.streamTurn({
+      bootstrap: { buildId: 'b', surface: SURFACE }, input: input(), onUpdate,
+    })).rejects.toMatchObject({ code: 'conversation_session_mismatch', cursor: 0 });
+    expect(onUpdate).not.toHaveBeenCalled();
+  });
+
+  it('ignores a private terminal and still fetches the public result', async () => {
+    const fetch = vi.fn(async (url: string) => stream(url.includes('conversation:stream')
+      ? frame(1, 'message.delta', item('a', 'first')) + terminalFrame(2, { visibility: 'internal' })
+      : frame(3, 'message.delta', item('b', ' second')) + terminalFrame(4)));
+    const client = new HttpConversationClient({ fetch, sleep: async () => {} });
+    const result = await client.streamTurn({ bootstrap: { buildId: 'b', surface: SURFACE }, input: input() });
+    expect(fetch.mock.calls[1]?.[0]).toContain('after=2');
+    expect(result.presentation.output).toBe('first second');
+    expect(result.presentation.terminalStatus).toBe('completed');
+  });
+
+  it('holds the first public root outcome against a late reply in the same read', async () => {
+    const fetch = vi.fn(async () => stream(
+      frame(1, 'message.delta', item('s1', 'kept')) + terminalFrame(2)
+      + frame(3, 'message.delta', item('s3', 'late', { itemId: 'after-stop' })),
+    ));
+    const client = new HttpConversationClient({ fetch });
+    const replies: string[] = [];
+    const result = await client.streamTurn({
+      bootstrap: { buildId: 'b', surface: SURFACE }, input: input(),
+      onUpdate: current => replies.push(current.presentation.output),
+    });
+    expect(replies).toEqual(['kept', 'kept']);
+    expect(result.presentation.output).toBe('kept');
+    expect(result.cursor).toBe(2);
+  });
+
+  it('skips the already consumed replay prefix even if its producer reissued a source ID', async () => {
+    const fetch = vi.fn(async (url: string) => stream(url.includes('conversation:stream')
+      ? frame(1, 'message.delta', item('a', 'first'))
+      : frame(1, 'message.delta', item('reissued', 'first'))
+        + frame(2, 'message.delta', item('b', ' second')) + terminalFrame(3)));
+    const client = new HttpConversationClient({ fetch, sleep: async () => {} });
+    const onItem = vi.fn();
+    const result = await client.streamTurn({
+      bootstrap: { buildId: 'b', surface: SURFACE }, input: input(), onItem,
+    });
+    expect(result.presentation.output).toBe('first second');
+    expect(onItem).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['terminal', 'abort'])('releases an open reader on %s without waiting for EOF', async reason => {
+    const cancel = vi.fn();
+    const controller = new AbortController();
+    let release!: () => void;
+    const stream = new ReadableStream<Uint8Array>({
+      start(streamController) {
+        release = () => streamController.close();
+        const body = frame(1, 'message.delta', item('a', 'answer'))
+          + (reason === 'terminal' ? terminalFrame(2) : '');
+        streamController.enqueue(new TextEncoder().encode(body));
+      },
+      cancel,
+    });
+    const fetch = vi.fn(async () => new Response(stream));
+    const client = new HttpConversationClient({ fetch, maxReconnects: 0 });
+    const pending = client.streamTurn({
+      bootstrap: { buildId: 'b', surface: SURFACE }, input: input(), signal: controller.signal,
+      onItem: () => { if (reason === 'abort') controller.abort(); },
+    });
+    const settled = vi.fn();
+    void pending.then(settled, settled);
+    try {
+      await vi.waitFor(() => expect(settled).toHaveBeenCalledOnce(), { timeout: 500 });
+      if (reason === 'abort') await expect(pending).rejects.toMatchObject({ code: 'conversation_aborted' });
+      else expect((await pending).presentation.terminalStatus).toBe('completed');
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      if (!cancel.mock.calls.length) release();
+    }
+  });
+
+  it.each(['\r\n', '\r', '\n'])('uses blank lines for %j streams', async eol => {
+    const body = (frame(1, 'message.delta', item('s1', '🌙')) + terminalFrame(2)).replaceAll('\n', eol);
+    const fetch = vi.fn(async () => stream(body));
+    const client = new HttpConversationClient({ fetch, maxReconnects: 0 });
+    const result = await client.streamTurn({ bootstrap: { buildId: 'b', surface: SURFACE }, input: input() });
+    expect(result.presentation.output).toBe('🌙');
+    expect(result.cursor).toBe(2);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([terminalFrame(2).trimEnd(), terminalFrame(2).slice(0, -11)])(
+    'resumes after the last complete event when EOF cuts a terminal frame',
+    async cut => {
+      const fetch = vi.fn(async (url: string) => url.includes('conversation:stream')
+        ? stream(frame(1, 'message.delta', item('s1', 'before')) + cut)
+        : stream(frame(2, 'message.delta', item('s2', ' after')) + terminalFrame(3)));
+      const client = new HttpConversationClient({ fetch, sleep: async () => {} });
+      const result = await client.streamTurn({ bootstrap: { buildId: 'b', surface: SURFACE }, input: input() });
+      expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+        '/api/v1/builds/b/conversation:stream', '/api/v1/runs/run-1/events?after=1',
+      ]);
+      expect(result.presentation.output).toBe('before after');
+      expect(result.cursor).toBe(3);
+    },
+  );
 
   it('POSTs once, then resumes by cursor and canonical item run id', async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];

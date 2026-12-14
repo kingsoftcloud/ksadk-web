@@ -6,7 +6,7 @@ export function parseSseChunk(chunk: string): TransportEvent[] {
   if (!trimmed) return events;
 
   // SSE comment frames (e.g. ": ping") — keepalive from server
-  const allLines = trimmed.split('\n');
+  const allLines = trimmed.split(/\r\n?|\n/);
   if (allLines.every(l => l.startsWith(':'))) {
     events.push({ eventName: '__ping__', data: null });
     return events;
@@ -43,7 +43,12 @@ export function parseSseChunk(chunk: string): TransportEvent[] {
 }
 
 export function splitSseBuffer(buffer: string): { chunks: string[]; remainder: string } {
-  const parts = buffer.split('\n\n');
+  // A CRLF is one line ending even when the next read starts with LF.
+  // Keep the incomplete suffix verbatim, and never backtrack a single
+  // CRLF into the two line endings required for dispatch.
+  const parts = buffer.includes('\r')
+    ? buffer.split(/(?:\r\n|\r(?!\n)|\n)(?:\r\n?|\n)/)
+    : buffer.split('\n\n');
   const remainder = parts.pop() || '';
   return { chunks: parts, remainder };
 }

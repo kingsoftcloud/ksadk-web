@@ -50,6 +50,7 @@ export type ConnectedComposerProps = {
   /** Pending interactions rendered in the tray above the composer. */
   pendingInteractions?: readonly Interaction[];
   onRespondInteraction?: (input: InteractionTrayRespondInput) => void;
+  onCheckInteraction?: (sessionId: string) => void;
   localCatalog?: unknown;
   mcpAuthorization?: import('../../core/mcp-authorization/types.js').McpAuthorizationRequest;
   className?: string;
@@ -73,6 +74,7 @@ export function ConnectedComposer({
   runtimeCapabilityMatrix,
   pendingInteractions,
   onRespondInteraction,
+  onCheckInteraction,
   localCatalog,
   mcpAuthorization,
   className,
@@ -208,6 +210,7 @@ export function ConnectedComposer({
           activeIndex={trayIndex}
           onSelectIndex={setActiveInteractionIndex}
           onRespond={onRespondInteraction}
+          onCheckStatus={onCheckInteraction}
           localCatalog={localCatalog}
           mcpAuthorization={mcpAuthorization}
         />

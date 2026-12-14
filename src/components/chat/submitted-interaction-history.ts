@@ -1,4 +1,6 @@
 import { validatedApprovalA2ui } from '../../core/interaction/a2ui-validate.js';
+import { batchApproval } from './batch-approval.js';
+import { indexToolReviews, toolBlockBinding } from './approval-status.js';
 import type { Interaction } from '../../core/interaction/types.js';
 import { submittedResponse } from '../../core/interaction/response-snapshot.js';
 import type { Message } from './types.js';
@@ -34,11 +36,42 @@ export function interactionForA2uiActivity(
   return candidates.length === 1 ? candidates[0] : undefined;
 }
 
+/** A native review may finish without ever producing a tool or A2UI message.
+ * Require both the original decision schema and a matching terminal fact. */
+export function hasRecordedDecision(interaction: Interaction): boolean {
+  if (interaction.kind !== 'approval' || interaction.status !== 'resolved'
+    || interaction.presentation?.a2ui || interaction.extensions.mcpAuthorization) return false;
+  const action = interaction.outcome === 'approved' ? 'approve' : interaction.outcome === 'rejected' ? 'reject' : null;
+  const properties = interaction.requestSchema?.properties;
+  if (!action || !properties || typeof properties !== 'object' || !('decision' in properties)) return false;
+  const { decision } = properties;
+  return !!decision && typeof decision === 'object' && 'enum' in decision
+    && Array.isArray(decision.enum) && decision.enum.includes(action);
+}
+
+function ownerPriority(message: Message): number {
+  if (message.eventType === 'optimistic_assistant_placeholder') return 0;
+  if (message.role === 'model') return message.content.trim() ? 4 : 3;
+  if (message.role === 'user') return 2;
+  return message.role === 'a2ui' ? 1 : 0;
+}
+
+function later(message: Message, previous: Message): boolean {
+  const seq = message.historyOrder?.seq;
+  const lastSeq = previous.historyOrder?.seq;
+  if (seq !== undefined && lastSeq !== undefined && seq !== lastSeq) return seq > lastSeq;
+  return message.timestamp >= previous.timestamp;
+}
+
 /** Attach unprojected metadata to its loaded run, independently of virtualization. */
 export function missingSubmittedInputHistory(
   messages: readonly Message[], interactions: readonly Interaction[] = [],
   registry: A2uiCatalogRegistry = defaultA2uiCatalogRegistry,
 ): ReadonlyMap<string, MissingSubmittedInputHistory[]> {
+  const byMessage = new Map<string, MissingSubmittedInputHistory[]>();
+  if (!interactions.length) return byMessage;
+  const owners = new Map<string, { message: Message; priority: number }>();
+  const reviews = indexToolReviews(interactions);
   const anchors = new Set<string>();
   const surfaces = new Set<string>();
   const runSurfaces = new Set<string>();
@@ -51,29 +84,27 @@ export function missingSubmittedInputHistory(
       }
     }
     if (message.agentBlock) continue;
-    const tools = Object.values(message.tools || {});
+    const priority = ownerPriority(message);
+    if (priority) for (const runId of [message.runId, message.invocationId]) {
+      if (!runId) continue;
+      const previous = owners.get(runId);
+      if (!previous || priority > previous.priority
+        || (priority === previous.priority && later(message, previous.message))) {
+        owners.set(runId, { message, priority });
+      }
+    }
     if (message.blocks?.length) {
       for (const block of message.blocks) {
         if (block.type !== 'tool') continue;
-        const extra = block.extra || {};
-        const tool = (typeof extra.callId === 'string' && message.tools?.[extra.callId])
-          || message.tools?.[block.toolName] || tools.find(entry =>
-          (extra.approvalRequestId && entry.approvalRequestId === extra.approvalRequestId)
-          || (extra.callId && entry.callId === extra.callId));
-        const id = extra.approvalRequestId || tool?.approvalRequestId;
-        if (typeof id === 'string' && id) anchors.add(id);
-        else {
-          const callId = String(extra.callId || extra.call_id || '');
-          const record = callId && interactions.find(entry => entry.extensions.call_id === callId);
-          if (record) anchors.add(record.interactionId);
-        }
+        const { record } = toolBlockBinding(message, block, reviews);
+        if (record) anchors.add(record.interactionId);
       }
-    } else for (const tool of tools) if (tool.approvalRequestId) anchors.add(tool.approvalRequestId);
+    } else for (const tool of Object.values(message.tools || {})) if (tool.approvalRequestId) anchors.add(tool.approvalRequestId);
   }
-  const byMessage = new Map<string, MissingSubmittedInputHistory[]>();
   const seen = new Set<string>();
   for (const interaction of interactions) {
-    const approvalHistory = ['resolved', 'expired'].includes(interaction.status) && validatedApprovalA2ui(interaction, registry);
+    const approvalHistory = ['resolved', 'expired'].includes(interaction.status)
+      && (hasRecordedDecision(interaction) || validatedApprovalA2ui(interaction, registry) || batchApproval(interaction));
     if (!interaction.runId || (!submittedResponse(interaction) && !approvalHistory) || seen.has(interaction.interactionId)) continue;
     seen.add(interaction.interactionId);
     const anchor = !anchors.has(interaction.interactionId);
@@ -94,23 +125,12 @@ export function missingSubmittedInputHistory(
       return snapshots.length > 0 && snapshots.every(snapshot => snapshot !== undefined && snapshot !== original);
     });
     if (!anchor && !surfaceIds.length) continue;
-    const candidates = messages.filter(message => (message.runId === interaction.runId
-      || message.invocationId === interaction.runId) && !message.agentBlock
-      && message.eventType !== 'optimistic_assistant_placeholder'
-      && (message.role === 'model' || message.role === 'user' || (approvalHistory && message.role === 'a2ui')));
-    const withText = candidates.filter(message => message.role === 'model' && message.content.trim());
-    const assistants = candidates.filter(message => message.role === 'model');
-    const ordinary = candidates.filter(message => message.role !== 'a2ui');
-    const preferred = withText.length ? withText : assistants.length ? assistants : ordinary.length ? ordinary : candidates;
-    const owner = preferred.reduce<Message | undefined>((latest, message) => {
-      if (!latest) return message;
-      const seq = message.historyOrder?.seq;
-      const lastSeq = latest.historyOrder?.seq;
-      if (seq !== undefined && lastSeq !== undefined && seq !== lastSeq) return seq > lastSeq ? message : latest;
-      return message.timestamp >= latest.timestamp ? message : latest;
-    }, undefined);
-    if (!owner) continue;
-    byMessage.set(owner.id, [...(byMessage.get(owner.id) || []), { interaction, anchor, surfaceIds }]);
+    const owner = owners.get(interaction.runId)?.message;
+    if (!owner || (owner.role === 'a2ui' && !approvalHistory)) continue;
+    const entry = { interaction, anchor, surfaceIds };
+    const entries = byMessage.get(owner.id);
+    if (entries) entries.push(entry);
+    else byMessage.set(owner.id, [entry]);
   }
   return byMessage;
 }

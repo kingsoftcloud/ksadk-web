@@ -129,11 +129,15 @@ export type RuntimeItemProjection = {
 };
 
 function itemKey(scopeId: string, itemId: string): string {
-  return `${scopeId}\u0000${itemId}`;
+  return JSON.stringify([scopeId, itemId]);
 }
 
 function clonePart(part: RuntimeItemPart): RuntimeItemPart {
   return { ...part };
+}
+
+function cloneItem(item: RuntimeItem): RuntimeItem {
+  return { ...item, parts: item.parts.map(clonePart) };
 }
 
 /**
@@ -203,14 +207,17 @@ export class RuntimeItemReducer {
     }
   }
 
+  /** Read one scoped item with the same copy semantics as snapshot(). */
+  getItem(scopeId: string, itemId: string): RuntimeItem | undefined {
+    const item = this.items.get(itemKey(scopeId, itemId));
+    return item && cloneItem(item);
+  }
+
   snapshot(): RuntimeItemSnapshot {
     return {
       runId: this.runId,
       status: this.status,
-      items: Array.from(this.items.values()).map((item) => ({
-        ...item,
-        parts: item.parts.map(clonePart),
-      })),
+      items: Array.from(this.items.values(), cloneItem),
     };
   }
 

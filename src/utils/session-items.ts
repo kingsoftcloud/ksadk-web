@@ -168,7 +168,7 @@ const CHAT_EVENT_TYPES = new Set([
   'tool_call', 'tool_result', 'stage_tool_call', 'stage_tool_result', 'tool.call.begin', 'tool.call.end',
   'approval_request', 'approval_response', 'reasoning.delta', 'reasoning.completed', 'context_checkpoint',
   'a2ui.surface.begin', 'a2ui.surface.update', 'a2ui.surface.end',
-  'run_status', 'run.started', 'run.progress', 'run.completed', 'run.interrupted', 'run.failed', 'run.canceled',
+  'run_status', 'run.started', 'run.progress', 'run.completed', 'run.interrupted', 'run.failed', 'run.canceled', 'run.cancelled',
 ]);
 
 function internalGraphSnapshot(event: SessionEventRecord): boolean {

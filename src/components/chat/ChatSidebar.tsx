@@ -1,4 +1,4 @@
-import { useMemo, useState, type MouseEvent, type UIEvent } from 'react';
+import { useMemo, useState, type MouseEvent, type ReactNode, type UIEvent } from 'react';
 
 import { LoaderCircle, MessageSquarePlus, Pin, PinOff, Search, Trash2 } from 'lucide-react';
 
@@ -14,6 +14,7 @@ type ChatSidebarProps = {
   sessions: Session[];
   currentSessionId: string | null;
   onCreateNewSession: () => void;
+  headerAction?: ReactNode;
   onSelectSession: (sessionId: string) => void;
   onDeleteSession: (sessionId: string, event: MouseEvent<HTMLButtonElement>) => void;
   onTogglePinSession: (sessionId: string, event: MouseEvent<HTMLButtonElement>) => void;
@@ -29,6 +30,7 @@ export function ChatSidebar({
   sessions,
   currentSessionId,
   onCreateNewSession,
+  headerAction,
   onSelectSession,
   onDeleteSession,
   onTogglePinSession,
@@ -60,19 +62,22 @@ export function ChatSidebar({
   return (
     <div className={cn('flex h-full min-h-0 flex-col bg-sidebar', className)}>
       <div className="flex flex-shrink-0 flex-col gap-2 border-b border-black/[0.06] px-3 py-3 dark:border-white/[0.08]">
-        <button
-          type="button"
-          onClick={onCreateNewSession}
-          className="flex h-[34px] w-full items-center justify-between rounded-[10px] px-2.5 text-sm font-medium text-sidebar-text-secondary transition-colors hover:bg-sidebar-hover hover:text-sidebar-text"
-        >
-          <span className="flex items-center gap-1.5">
-            <MessageSquarePlus className="h-4 w-4" />
-            <span>新对话</span>
-          </span>
-          <span className="rounded border border-black/[0.08] px-1.5 py-0.5 text-[11px] text-sidebar-text-muted dark:border-white/[0.1]">
-            ⌘ N
-          </span>
-        </button>
+        <div className="flex items-stretch gap-2">
+          <button
+            type="button"
+            onClick={onCreateNewSession}
+            className="flex min-h-[34px] min-w-0 flex-1 items-center justify-between rounded-[10px] px-2.5 text-sm font-medium text-sidebar-text-secondary transition-colors hover:bg-sidebar-hover hover:text-sidebar-text"
+          >
+            <span className="flex items-center gap-1.5">
+              <MessageSquarePlus className="h-4 w-4" />
+              <span>新对话</span>
+            </span>
+            <span className="rounded border border-black/[0.08] px-1.5 py-0.5 text-[11px] text-sidebar-text-muted dark:border-white/[0.1]">
+              ⌘ N
+            </span>
+          </button>
+          {headerAction}
+        </div>
         <label className="flex h-9 items-center gap-2 rounded-[10px] border border-black/[0.06] bg-background px-2.5 text-xs text-sidebar-text-muted focus-within:border-primary/40 dark:border-white/[0.08]">
           <Search className="h-3.5 w-3.5 flex-shrink-0" />
           <input

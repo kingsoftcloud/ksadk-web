@@ -20,26 +20,73 @@ function parseTimestampMs(event) {
 }
 
 const ACTIVE_RUN_STATUSES = new Set(['in_progress', 'running', 'resuming', 'starting', 'queued', 'pending']);
-const RUNTIME_RUN_STATUS_BY_EVENT_TYPE = {
+export const RUN_TERMINAL_STATUSES = new Set([
+  'completed',
+  'failed',
+  'error',
+  'cancelled',
+  'canceled',
+  'aborted',
+  'interrupted',
+  'resume_failed',
+]);
+
+export const RUNTIME_RUN_STATUS_BY_EVENT_TYPE = {
   'run.started': 'in_progress',
   'run.progress': 'in_progress',
   'run.interrupted': 'interrupted',
   'run.completed': 'completed',
   'run.failed': 'failed',
   'run.canceled': 'cancelled',
+  'run.cancelled': 'cancelled',
 };
 
 function eventType(event) {
   return String(event?.EventType || event?.event_type || '').trim();
 }
 
-function eventRunStatus(event) {
+// ADK can emit the interaction separately and omit its ID on the run frame.
+// A backend timeout or an unqualified interruption is still a real stop.
+export function isInputInterrupt(frame, type = frame?.event_type) {
+  return type === 'run.interrupted' && (Boolean(frame?.interaction_id) || frame?.reason === 'input_required');
+}
+
+// Child and private runtime lifecycle facts cannot settle the public turn
+// or clear its pending interaction. Durable control transitions are separate.
+export function isNonPublicRunFrame(frame) {
+  const metadata = frame?.source?.metadata;
+  const visibility = metadata?.conversation_visibility ?? metadata?.visibility;
+  return Boolean(frame?.parent_scope_id) || visibility === 'hidden' || visibility === 'internal';
+}
+
+// A committed transition ends a run even if its preceding runtime frame
+// described a temporary wait. SSE flattens the payload, history retains it.
+export function terminalControlStatus(frame) {
+  if (frame?.family !== 'control' || frame.event_type !== 'control.run_transition'
+    || frame.parent_scope_id || frame.payload?.parent_scope_id) return '';
+  const state = String(frame.payload?.state ?? frame.state ?? '').toLowerCase();
+  return RUN_TERMINAL_STATUSES.has(state) ? state : '';
+}
+
+export function sessionEventRunStatus(event) {
   const type = eventType(event);
   const content = event?.Content || event?.content || {};
+  if (type === 'control.run_transition') {
+    const transition = content.session_event ?? content.sessionEvent ?? event;
+    if (transition.session_id && event.SessionId && transition.session_id !== event.SessionId) return '';
+    return terminalControlStatus(transition);
+  }
+  if (type !== 'run_status' && !type.startsWith('run.')) return '';
   const payload = content?.payload || event?.payload || {};
+  const frame = content.runtime_event ?? content.runtimeEvent
+    ?? content.session_event?.payload ?? content.sessionEvent?.payload ?? payload;
+  if (isNonPublicRunFrame(frame) || isNonPublicRunFrame(event)) return '';
+  const kind = type === 'run_status' ? frame?.event_type : type;
+  if (isInputInterrupt(frame, kind) || isInputInterrupt(event, kind)) return 'waiting_input';
   return String(
     content?.status
       || payload?.status
+      || (type === 'run_status' && event?.Metadata?.status)
       || RUNTIME_RUN_STATUS_BY_EVENT_TYPE[type]
       || '',
   ).trim().toLowerCase();
@@ -65,8 +112,8 @@ export function findActiveRunIds(events = [], options = {}) {
         Math.max(latestTimestampByInvocation.get(invocationId) || 0, timestamp),
       );
     }
-    const status = eventRunStatus(event);
-    if (!status) {
+    const status = sessionEventRunStatus(event);
+    if (!status || RUN_TERMINAL_STATUSES.has(latestStatusByInvocation.get(invocationId))) {
       continue;
     }
     latestStatusByInvocation.set(invocationId, status);

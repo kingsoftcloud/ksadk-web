@@ -1,3 +1,4 @@
+import { conversationTerminalReason } from './presentation.js';
 import { safeRuntimeToolOutput, safeToolValue } from './safe-tool-value.js';
 /**
  * Hosted UI presentation bridge for an already-reduced canonical snapshot.
@@ -11,6 +12,7 @@ import type { Message } from '../../components/chat/types.js';
 import type { ProcessingBlock } from '../run/blocks.js';
 import type { Interaction } from '../interaction/types.js';
 import { jsonValue } from '../../types/json-value.js';
+import { planSteps } from './plan.js';
 import type {
   ConversationItem,
   ConversationStreamResult,
@@ -317,6 +319,8 @@ export function projectConversationStreamForHostedUi(
   result: ConversationStreamResult,
 ): HostedConversationProjection {
   const presentation = result.presentation;
+  const endedRuns = new Set(presentation.terminalRunIds
+    ?? (presentation.terminalStatus ? [result.runId] : []));
   const textById = new Map(presentation.textItems.map((entry) => [entry.id, entry]));
   const toolIds = new Set(presentation.toolItems.map((entry) => entry.itemId));
   const approvalIds = new Set(presentation.approvalItems.map((entry) => entry.itemId));
@@ -334,6 +338,17 @@ export function projectConversationStreamForHostedUi(
   // raw state here would reintroduce duplicate cards in Hosted UI.
   for (const entry of presentation.timeline) {
     const { item } = entry;
+    if (item.kind === 'plan') {
+      const steps = planSteps(item.payload.steps);
+      const content = steps
+        ? steps.map(entry => entry.step).join('\n')
+        : typeof item.payload.text === 'string' ? item.payload.text : '';
+      if (content.trim()) messages.push({
+        ...messageBase(item), role: 'system', content,
+        plan: { steps, ...(endedRuns.has(item.runId) ? { runEnded: true } : {}) },
+      });
+      continue;
+    }
     if (item.kind === 'agent') {
       if (!entry.children) { messages.push(fallbackMessage(item, 'Remote agent', String(item.payload.status || 'submitted'))); continue; }
       const childResult = {...result, presentation:{...presentation, timeline:entry.children || []}};
@@ -357,8 +372,7 @@ export function projectConversationStreamForHostedUi(
       continue;
     }
     if (toolIds.has(item.itemId)) {
-      messages.push(toolMessage(item, Boolean(presentation.terminalStatus)
-        && item.runId === result.runId));
+      messages.push(toolMessage(item, endedRuns.has(item.runId)));
       continue;
     }
     if (approvalIds.has(item.itemId) || structuredInputIds.has(item.itemId)) {
@@ -427,6 +441,16 @@ export function projectConversationStreamForHostedUi(
           ));
       continue;
     }
+    const reason = conversationTerminalReason(item);
+    if (reason === 'cancelled' || reason === 'interrupted') {
+      messages.push({
+        ...messageBase(item),
+        role: 'system',
+        status: reason === 'cancelled' ? 'cancelled' : 'failed',
+        content: reason === 'cancelled' ? '本次运行已取消' : '本次运行已中断',
+      });
+      continue;
+    }
     const fallback = fallbackById.get(item.itemId);
     if (fallback) {
       const cancelled = item.kind === 'error'
@@ -444,6 +468,23 @@ export function projectConversationStreamForHostedUi(
   return { messages, interactions };
 }
 
+/** A root may omit every subgraph draft, or correct a longer wire prefix.
+ * Progress-only snapshots carry no such authority over an existing answer. */
+export function settlesLangGraphReply(result: ConversationStreamResult): boolean {
+  if (result.presentation.terminalReason !== 'completed') return false;
+  let hasReply = false, hasSelection = false;
+  for (const item of result.state.items) {
+    if (item.runId !== result.runId || item.parentItemId || item.nativeRef.framework !== 'langgraph') continue;
+    if (item.kind === 'assistant_text') {
+      if (item.visibility === 'public') return true;
+      hasReply = true;
+    } else if (item.visibility === 'public' && conversationTerminalReason(item) === 'completed') {
+      hasSelection = Array.isArray(item.payload.outputRefs ?? item.payload.output_refs);
+    }
+  }
+  return hasReply && hasSelection;
+}
+
 /**
  * Replace this run's transcript projection. Once a run has canonical items,
  * the durable legacy read model for the same run is a replay source, not a
@@ -457,9 +498,6 @@ export function mergeConversationRunMessages(
   replacesInvocationId?: string,
 ): Message[] {
   const projected = projectConversationStreamForHostedUi(result).messages;
-  // Hidden progress is not a transcript replacement.
-  if (!projected.length) return previous;
-  const cleanPrevious = previous.filter(message => message.eventType !== 'optimistic_assistant_placeholder');
   const belongsToRun = (message: Message) => (
     message.runId === result.runId
     || message.invocationId === result.runId
@@ -467,6 +505,25 @@ export function mergeConversationRunMessages(
       message.runId === replacesInvocationId || message.invocationId === replacesInvocationId
     ))
   );
+  if (!projected.length) {
+    const settled = settlesLangGraphReply(result);
+    const hidden = new Set(result.state.items.filter(item =>
+      item.runId === result.runId && item.kind === 'assistant_text' && item.visibility !== 'public',
+    ).map(item => item.itemId));
+    if (!settled && !hidden.size) return previous;
+    // A private revision can withdraw its own preview. Only a completed
+    // answer can also supersede a prefix from another transport.
+    return previous.flatMap(message => {
+      const sameItem = message.eventType === EVENT_TYPE && message.itemId && hidden.has(message.itemId);
+      if ((!settled && !sameItem) || !belongsToRun(message) || message.role !== 'model'
+        || !message.content || message.agentBlock) return [message];
+      const blocks = message.blocks?.filter(block => block.type !== 'text');
+      if (blocks?.length || message.reasoning || message.attachments?.length
+        || Object.keys(message.tools ?? {}).length) return [{ ...message, content: '', blocks }];
+      return [];
+    });
+  }
+  const cleanPrevious = previous.filter(message => message.eventType !== 'optimistic_assistant_placeholder');
   const runIndex = cleanPrevious.findIndex(belongsToRun);
   // Use the submitted input identity. A later queued input is not part of this
   // run, even when it is the most recent optimistic message in the timeline.

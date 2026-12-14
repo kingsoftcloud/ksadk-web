@@ -19,6 +19,7 @@ import {
   ChevronDown,
   CircleHelp,
   Copy,
+  ListChecks,
   Paperclip,
   RefreshCcw,
   ShieldCheck,
@@ -44,7 +45,7 @@ import { copyTextToClipboard } from '../../utils/clipboard.js';
 import { formatDate } from '../../utils/session-helpers.js';
 import { calculateVirtualMessageWindow, createVirtualMessageLayout } from '../../utils/message-virtualization.js';
 import { distanceFromBottom, shouldShowScrollToBottom } from '../../utils/chat-scroll.js';
-import { continuesAssistantTurnAt } from '../../utils/chat-message-grouping.js';
+import { continuesAssistantTurnAt, isClearedTextReply } from '../../utils/chat-message-grouping.js';
 
 import type { RunActivity } from '../../stores/streaming.js';
 import type { SessionCheckpoint } from '../../stores/checkpoint.js';
@@ -466,6 +467,46 @@ function MessageAttachments({
 }
 
 function SystemMessage({ message }: { message: Message }) {
+  if (message.plan) {
+    const { steps, runEnded } = message.plan;
+    const completed = steps?.filter(step => step.status === 'completed').length;
+    const historical = runEnded && steps && completed !== steps.length;
+    const title = steps ? '执行计划' : '计划说明';
+    return (
+      <div className="w-full px-0 py-2 sm:px-4">
+        <section aria-label={title} className="mx-auto max-w-3xl rounded-xl border border-neutral-200 px-4 py-3 text-sm dark:border-neutral-800">
+          <div className="flex items-center gap-2 font-medium text-neutral-800 dark:text-neutral-200">
+            <ListChecks aria-hidden="true" className="h-4 w-4" />
+            {title}
+            {steps && <span className="ml-auto text-xs tabular-nums text-neutral-500 dark:text-neutral-400">
+              {completed} / {steps.length} 已完成
+            </span>}
+          </div>
+          {historical && (
+            <p className="mt-2 text-xs text-neutral-500 dark:text-neutral-400">运行结束前的最后进度</p>
+          )}
+          {steps ? (
+            <ol className="mt-3 space-y-2">
+              {steps.map(({ step, status }, index) => (
+                <li key={index} className="flex items-baseline gap-2">
+                  <span className={cn('shrink-0 text-xs font-medium',
+                    status === 'completed' ? 'text-emerald-700 dark:text-emerald-400'
+                      : !historical && status === 'inProgress' ? 'text-blue-700 dark:text-blue-400'
+                        : 'text-neutral-500 dark:text-neutral-400')}>
+                    {status === 'completed' ? '已完成' : historical ? '未确认完成'
+                      : status === 'inProgress' ? '进行中' : '待执行'}
+                  </span>
+                  <span className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{step}</span>
+                </li>
+              ))}
+            </ol>
+          ) : (
+            <p className="mt-2 whitespace-pre-wrap [overflow-wrap:anywhere]">{message.content}</p>
+          )}
+        </section>
+      </div>
+    );
+  }
   return (
     <div className="w-full px-0 py-2 sm:px-4">
       <div className="mx-auto max-w-3xl rounded-xl border border-neutral-200/70 bg-neutral-50/60 px-4 py-3 text-sm text-neutral-600 dark:border-neutral-800 dark:bg-neutral-900/40 dark:text-neutral-300">
@@ -474,6 +515,8 @@ function SystemMessage({ message }: { message: Message }) {
             <RefreshCcw className="h-4 w-4 animate-spin text-neutral-600 dark:text-neutral-300" />
           ) : message.status === 'failed' ? (
             <StopCircle className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+          ) : message.status === 'cancelled' ? (
+            <StopCircle className="h-4 w-4 text-neutral-500 dark:text-neutral-400" />
           ) : (
             <Check className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
           )}
@@ -1036,7 +1079,7 @@ export function ChatMessageList({
   isStreaming,
   activity,
   contextIndicator,
-  messages,
+  messages: sourceMessages,
   showWaitingIndicator = false,
   isLoadingInitialHistory = false,
   onDeleteFeedback,
@@ -1069,6 +1112,10 @@ export function ChatMessageList({
   void contextIndicator;
   void onStopGeneration;
   void onCancelRemote;
+  // Keep grouping, row measurement and reveal indices on the same list.
+  const messages = useMemo(() => renderProcessingBlock ? sourceMessages : sourceMessages.filter((message, index) =>
+    (isStreaming && index === sourceMessages.length - 1) || !isClearedTextReply(message),
+  ), [sourceMessages, isStreaming, renderProcessingBlock]);
   const catalogRegistry = useA2uiCatalogRegistry();
   const progressLabel = useMemo(
     () => runProgressLabel({ isStreaming, activity, messages, interactions: interactionRecords }),

@@ -2,6 +2,9 @@ import { createRef } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { ChatMessageList } from '../components/chat/ChatMessageList.js';
+import { ProcessingBlocksView } from '../components/chat/ProcessingBlocksView.js';
+import { interactionFromAguiInterrupt } from '../core/interaction/adapters/agui.js';
+import { interactionFromSessionEvent } from '../core/interaction/adapters/session-events.js';
 import { A2UIActivityMessage } from '../components/chat/A2UIActivityMessage.js';
 import { interactionForA2uiActivity, missingSubmittedInputHistory } from '../components/chat/submitted-interaction-history.js';
 import { a2uiManifest } from '../core/a2ui/catalog.js';
@@ -22,7 +25,118 @@ const render = (messages: Message[], records = [interaction]) => renderToStaticM
   interactionRecords={records} scrollRef={createRef()} onOpenAttachmentPreview={() => {}}
   onRespondToApproval={() => {}} onSubmitFeedback={() => {}} onDeleteFeedback={() => {}} />);
 
+describe('approval identities on replayed tool blocks', () => {
+  const review = (id: string, runId: string): Interaction => ({
+    ...interaction, interactionId: id, runId, title: id, kind: 'approval', outcome: 'approved',
+    extensions: { call_id: 'call-1' }, requestSchema: { properties: { decision: { enum: ['approve', 'reject'] } } },
+  });
+  const first = review('older-review', 'older');
+  const second = { ...review('newer-review', 'newer'), outcome: 'rejected' as const };
+  const toolRow = (run: string): Message => ({
+    ...row(run, run), blocks: [{ id: 'block', type: 'tool', toolName: 'save',
+      args: '{}', status: 'completed', extra: { callId: 'call-1' } }],
+  });
+
+  it('never borrows a decision from a previous run that reused the provider call ID', () => {
+    const current = toolRow('newer');
+    const html = render([current], [first]);
+    expect(html).not.toContain('older-review');
+    const both = render([toolRow('older'), current], [first, second]);
+    expect(both.match(/data-interaction-id="older-review"/g)).toHaveLength(1);
+    expect(both.match(/data-interaction-id="newer-review"/g)).toHaveLength(1);
+    expect(missingSubmittedInputHistory([current], [first, second]).size).toBe(0);
+  });
+
+  it('uses matching call identities from both AG-UI and session events', () => {
+    const agui = interactionFromAguiInterrupt({
+      sessionId: 'session', runId: 'newer', interruptId: 'agui-review', toolCallId: 'call-1',
+    })!;
+    const native = interactionFromSessionEvent({
+      family: 'interaction', session_id: 'session', run_id: 'newer', event_type: 'interaction.requested',
+      payload: { kind: 'approval', interaction_id: 'native-review', call_id: 'call-1' },
+    })!;
+    for (const record of [agui, native]) {
+      const html = render([toolRow('newer')], [first, record]);
+      expect(html).toContain(`data-interaction-id="${record.interactionId}"`);
+      expect(html).not.toContain('older-review');
+      expect(html).not.toContain('interaction-approve');
+    }
+  });
+
+  it('does not rescan every message and approval for each history row', () => {
+    const count = 400;
+    let messageReads = 0;
+    let recordReads = 0;
+    const records = Array.from({ length: count }, (_, i) => ({
+      ...review('review-' + i, 'run-' + i),
+      extensions: { get call_id() { recordReads++; return i % 2 ? 'call-1' : 'different'; } },
+    }));
+    const messages = records.map((_, i) => ({
+      ...toolRow('row-' + i),
+      get runId() { messageReads++; return 'run-' + i; },
+    }));
+    // Half already have a matching tool. The other half need a fallback row.
+    const result = missingSubmittedInputHistory(messages, records);
+    expect(result.size).toBe(count / 2);
+    expect(result.get('row-0')?.[0].interaction.interactionId).toBe('review-0');
+    expect(result.has('row-1')).toBe(false);
+    expect(messageReads).toBeLessThan(count * 12);
+    expect(recordReads).toBeLessThan(count * 12);
+  });
+
+  it('uses an invocation alias and leaves an ambiguous call unbound without an explicit review ID', () => {
+    const current = { ...toolRow('alias'), invocationId: 'newer' };
+    const blocks = (records: Interaction[]) => renderToStaticMarkup(
+      <ProcessingBlocksView message={current} isStreaming={false} interactionRecords={records} />);
+    expect(blocks([first, second])).toContain('newer-review');
+    const repeated = [second, review('next-review', 'newer')];
+    expect(blocks(repeated)).not.toContain('interaction-history-anchor');
+    expect(missingSubmittedInputHistory([current], repeated).get('alias')).toHaveLength(2);
+    const block = current.blocks![0];
+    if (block.type !== 'tool') throw new Error('missing tool block');
+    block.extra = { callId: 'call-1', approvalRequestId: 'next-review' };
+    expect(blocks(repeated)).toContain('next-review');
+    expect(missingSubmittedInputHistory([current], repeated).get('alias')).toHaveLength(1);
+  });
+});
+
 describe('unprojected submitted node input history', () => {
+  it('keeps each resolved native decision on its own run when the graph returned text directly', () => {
+    const first: Interaction = {
+      ...interaction, kind: 'approval', outcome: 'approved', title: '写入临时核对回执', interactionId: 'first',
+      requestSchema: { type: 'object', properties: { decision: { type: 'string', enum: ['approve', 'reject'] } },
+        required: ['decision'] },
+      message: JSON.stringify({ arguments: { file: 'hidden-argument.csv' } }),
+    };
+    const second = { ...first, title: '生成本次核对摘要', interactionId: 'second', outcome: 'rejected' as const };
+    const records = [first, first, second];
+    const messages = [row('final'), row('foreign', 'other', 20)];
+    const html = render(messages, records);
+    expect(html.match(/data-testid="interaction-history-anchor"/g)).toHaveLength(2);
+    expect(html).toContain('写入临时核对回执');
+    expect(html).toContain('已同意');
+    expect(html).toContain('生成本次核对摘要');
+    expect(html).toContain('已拒绝');
+    expect(html).toContain('执行结果请查看任务记录');
+    expect(html).not.toMatch(/>decision<|hidden-argument|accepted-resource|interaction-approve|interaction-reject/);
+    const anchored = missingSubmittedInputHistory(messages, records);
+    expect([...anchored.keys()]).toEqual(['final']);
+    expect(anchored.get('final')?.map(r => r.interaction.interactionId)).toEqual(['first', 'second']);
+    expect(missingSubmittedInputHistory(messages, [
+      { ...first, status: 'pending', outcome: null }, { ...second, status: 'cancelled', outcome: 'cancelled' },
+      { ...first, requestSchema: null }, { ...first, runId: 'missing' },
+    ]).size).toBe(0);
+  });
+
+  it('does not duplicate a native decision already attached to a tool', () => {
+    const record: Interaction = { ...interaction, kind: 'approval', outcome: 'rejected',
+      requestSchema: { type: 'object', properties: { decision: { enum: ['approve', 'reject'] } } } };
+    const tool = { name: 'save', args: '', status: 'completed' as const, approvalRequestId: 'input' };
+    const message = { ...row('with-tool'), tools: { save: tool } };
+    expect(missingSubmittedInputHistory([message], [record]).size).toBe(0);
+    expect(render([message], [record]).match(/data-testid="interaction-history-anchor"/g)).toHaveLength(1);
+  });
+
   it.each([false, true])('distinguishes pending input from approval in the timeline (%s)', blocks => {
     const tool = { name: 'input', args: '', status: 'paused' as const,
       approvalRequestId: 'input', approvalStatus: 'pending' as const };

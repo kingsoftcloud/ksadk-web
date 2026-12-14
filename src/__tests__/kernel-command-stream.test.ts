@@ -155,3 +155,85 @@ describe('command-bound native hosted streaming', () => {
     expect(phases.indexOf('正在处理')).toBeGreaterThan(phases.indexOf('运行已入队，等待执行'));
   });
 });
+
+describe('terminal ownership in a single kernel read', () => {
+  it('ends an input wait on a durable interruption before a late completion', async () => {
+    const frames = [
+      { seq: 1, family: 'runtime', event_type: 'run.started', run_id: 'root' },
+      { seq: 2, family: 'runtime', event_type: 'run.interrupted', reason: 'input_required', run_id: 'root' },
+      { seq: 3, family: 'control', event_type: 'control.run_transition', state: 'interrupted', run_id: 'root' },
+      { seq: 4, family: 'runtime', event_type: 'run.completed', run_id: 'root' },
+    ];
+    const api = {
+      runAgent: vi.fn(async () => bytes(JSON.stringify({ Data: { ReceiptStatus: 'accepted', CommandId: commandId } }))),
+      subscribeSessionEvents: vi.fn(async () => bytes(new TextDecoder().decode(encode(frames)))),
+    } as unknown as ApiFacade;
+    const engine = createRunEngine(api);
+    const settled = vi.fn();
+    const events: RunEvent[] = [];
+    engine.subscribe(event => events.push(event));
+    engine.updateConfig({ agentId: 'agent', apiFormats: ['responses'], agentFramework: 'langgraph',
+      selectedModel: '', thinkingMode: 'auto', kernelSessionEventsEnabled: true, kernelCommandEventsEnabled: true });
+    engine.start({ text: 'task', sessionId: 'session', attachments: [], onSettled: settled });
+    await vi.waitFor(() => expect(settled).toHaveBeenCalled());
+    expect(settled).toHaveBeenCalledExactlyOnceWith('session', 'unknown');
+    expect(api.subscribeSessionEvents).toHaveBeenCalledTimes(1);
+    expect(events.some(event => event.type === 'activity' && event.status === 'stopped')).toBe(true);
+  });
+
+  it.each([
+    ['run.canceled', 'run.completed', 'cancelled'],
+    ['run.completed', 'run.failed', 'completed'],
+    ['run.cancelled', 'run.completed', 'cancelled'],
+    ['run.interrupted', 'run.completed', 'unknown'],
+  ])('retains the first root outcome %s ahead of %s', async (first, late, outcome) => {
+    const frame = (seq: number, type: string, fields = {}) => ({
+      seq, family: 'runtime', event_type: type, event_id: 'event-' + seq,
+      run_id: 'root', session_id: 'session', scope_id: 'root', schema_version: 2, ...fields,
+    });
+    const frames = [
+      frame(1, 'run.started'),
+      frame(2, 'run.interrupted', { interaction_id: 'wait' }),
+      frame(3, first), frame(4, late), frame(5, 'run.progress'),
+    ];
+    const api = {
+      runAgent: vi.fn(async () => bytes(JSON.stringify({Data: {ReceiptStatus:'accepted', CommandId:commandId}}))),
+      subscribeSessionEvents: vi.fn(async () => bytes(new TextDecoder().decode(encode(frames)))),
+    } as unknown as ApiFacade;
+    const engine = createRunEngine(api);
+    const settled = vi.fn();
+    const events: RunEvent[] = [];
+    engine.subscribe(event => events.push(event));
+    engine.updateConfig({agentId:'agent', apiFormats:['responses'], agentFramework:'langgraph',
+      selectedModel:'', thinkingMode:'auto', kernelSessionEventsEnabled:true, kernelCommandEventsEnabled:true});
+    engine.start({text:'task', sessionId:'session', attachments:[], onSettled:settled});
+    await vi.waitFor(() => expect(settled).toHaveBeenCalled());
+    expect(settled).toHaveBeenCalledExactlyOnceWith('session', outcome);
+    const snapshots = events.filter(event => event.type === 'conversation_snapshot');
+    expect(snapshots.map(event => event.result.cursor)).toEqual([1, 3]);
+    expect(api.subscribeSessionEvents).toHaveBeenCalledTimes(1);
+  });
+
+  it('cannot bind another session or let a child terminal capture the cursor', async () => {
+    const frames = [
+      {seq:99, family:'runtime', event_type:'run.completed', run_id:'alien', session_id:'other'},
+      {seq:1, family:'runtime', event_type:'run.started', run_id:'root', session_id:'session'},
+      {seq:2, family:'runtime', event_type:'run.failed', run_id:'root', parent_scope_id:'root'},
+      {seq:3, family:'runtime', event_type:'run.completed', run_id:'root'},
+    ];
+    const api = {
+      runAgent: vi.fn(async () => bytes(JSON.stringify({Data: {ReceiptStatus:'accepted', CommandId:commandId}}))),
+      subscribeSessionEvents: vi.fn(async () => bytes(new TextDecoder().decode(encode(frames)))),
+    } as unknown as ApiFacade;
+    const engine = createRunEngine(api);
+    const settled = vi.fn();
+    const events: RunEvent[] = [];
+    engine.subscribe(event => events.push(event));
+    engine.updateConfig({agentId:'agent', apiFormats:['responses'], agentFramework:'langgraph',
+      selectedModel:'', thinkingMode:'auto', kernelSessionEventsEnabled:true, kernelCommandEventsEnabled:true});
+    engine.start({text:'task', sessionId:'session', attachments:[], onSettled:settled});
+    await vi.waitFor(() => expect(settled).toHaveBeenCalled());
+    expect(settled).toHaveBeenCalledExactlyOnceWith('session', 'completed');
+    expect(events.filter(e => e.type === 'stream_event').map(e => e.event.InvocationId)).toEqual(['root', 'root']);
+  });
+});

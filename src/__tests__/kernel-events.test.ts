@@ -39,6 +39,29 @@ const AGENT_SNAPSHOT = (text: string) => ({
 });
 
 describe('KernelRunEventTranslator', () => {
+  it.each(['item.completed', 'item.failed'])(
+    'ignores late streaming frames for a %s message only within its run and scope',
+    type => {
+      const t = new KernelRunEventTranslator('sess-1');
+      const id = { item_id: 'same', scope_id: 'main' };
+      const chunk = { ...id, op: 'append', update: { part_id: 'p2', content_type: 'text', text: 'late' } };
+      t.translate(itemFrame(1, type, 'agentMessage', { ...id, ...AGENT_SNAPSHOT('final') }));
+      expect(t.translate(itemFrame(2, 'item.updated', 'agentMessage', chunk))).toBeNull();
+      expect(t.translate(itemFrame(3, 'item.started', 'agentMessage', id))).toBeNull();
+      expect(t.translate(itemFrame(4, 'item.snapshot_replaced', 'agentMessage', {
+        ...id, ...AGENT_SNAPSHOT('draft'),
+      }))).toBeNull();
+      expect(t.translate(itemFrame(5, 'item.completed', 'agentMessage', {
+        ...id, ...AGENT_SNAPSHOT('revised'),
+      }))?.Content).toEqual({ parts: [{ text: 'revised' }] });
+      for (const other of [{ scope_id: 'child' }, { run_id: 'run-2' }]) {
+        expect(t.translate(itemFrame(6, 'item.updated', 'agentMessage', {
+          ...chunk, ...other,
+        }))?.Content).toEqual({ parts: [{ text: 'late' }] });
+      }
+    },
+  );
+
   it('projects userMessage completion to a user_message record', () => {
     const t = new KernelRunEventTranslator('sess-1');
     const record = t.translate(itemFrame(9, 'item.completed', 'userMessage', USER_SNAPSHOT));
@@ -489,4 +512,43 @@ it('preserves execution rejection for correlation with an interaction receipt', 
       SessionId: 'session-1', EventType: 'control.command_rejected',
       Content: { command_id: 'cmd-1', reason: 'runtime_interaction_unavailable' },
     });
+});
+
+it('isolates repeated part and item names by run and graph scope', () => {
+  const translator = new KernelRunEventTranslator('session');
+  const frame = (seq: number, run_id: string, scope_id: string, text: string) => ({
+    family: 'runtime', event_type: 'item.updated', seq, run_id, scope_id,
+    item_id: 'message', item_kind: 'message', op: 'append', event_id: 'e' + seq,
+    update: { content_type: 'text', part_id: 'body', text },
+  });
+  const first = frame(1, 'one', 'root', 'A');
+  const messages = [
+    first, frame(2, 'two', 'root', 'B'), frame(3, 'one', 'child', 'C'),
+    first, frame(4, 'one', 'root', 'D'),
+  ].map(f => translator.translate(f)).filter(Boolean);
+  expect(messages.map(e => e?.Content)).toEqual(['A', 'B', 'C', 'AD'].map(text => ({parts:[{text}]})));
+});
+
+it('keeps the right tool name when runs and child scopes reuse a call ID', () => {
+  const translator = new KernelRunEventTranslator('session');
+  const calls = [
+    { run_id: 'one', scope_id: 'root', name: 'review' },
+    { run_id: 'two', scope_id: 'root', name: 'summarize' },
+    { run_id: 'one', scope_id: 'child', name: 'check' },
+  ];
+  const base = { family: 'runtime', item_id: 'item' };
+  const call_id = 'shared';
+  for (const [i, { name, ...scope }] of calls.entries()) {
+    translator.translate({
+      ...base, ...scope, seq: i + 1, event_type: 'item.started', item_kind: 'tool_call',
+      initial: { parts: [{ content_type: 'tool_call', name, call_id, arguments: {} }] },
+    });
+  }
+  for (const [i, { name, ...scope }] of calls.entries()) {
+    const result = translator.translate({
+      ...base, ...scope, seq: i + 4, event_type: 'item.completed', item_kind: 'tool_result',
+      snapshot: { parts: [{ content_type: 'tool_result', call_id, result: 'ok' }] },
+    });
+    expect(result).toMatchObject({ EventType: 'tool_result', Metadata: { tool_name: name, call_id } });
+  }
 });

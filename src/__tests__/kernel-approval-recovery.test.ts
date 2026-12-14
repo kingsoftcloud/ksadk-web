@@ -74,3 +74,157 @@ describe('native approval/reload recovery',()=>{
   });
 
 });
+
+// Reduced from SubscribeRunEvents on the local LangGraph demo. Keep the real
+// sequence gaps across the two waits, replace native ids and drop private data.
+const localFrames = readFileSync(new URL('./fixtures/local-approval-replay.jsonl', import.meta.url), 'utf8')
+  .trim().split('\n').map(line => JSON.parse(line));
+
+it('replays a local approval from zero before history negotiation and ignores unrelated terminals', async () => {
+  const localCaps = { ...caps, KernelSessionEventsByCommand: false, ConversationSurface: undefined };
+  useBootstrapStore.getState().setAgentId('agent');
+  useBootstrapStore.getState().setCapabilities(localCaps);
+  useSessionStore.getState().setCurrentSessionId('session');
+  useMessageStore.getState().setMessages([{ id: 'wire', invocationId: 'local-run',
+    role: 'model', content: '正在核对 12 行样例数据。', timestamp: 1 }]);
+  useStreamingStore.getState().resetRun();
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const subscribeRunEvents = vi.fn(async () => new ReadableStream<Uint8Array>({ start(c) { controller = c; } }));
+  const actions = lifecycle({ subscribeRunEvents });
+  actions.followAcceptedInteraction({ sessionId: 'session', runId: 'local-run' } as Interaction);
+  try {
+    await vi.waitFor(() => expect(subscribeRunEvents).toHaveBeenCalledOnce());
+    const waiting = localFrames.filter(frame => frame.seq < 50);
+    controller.enqueue(wire(waiting));
+    controller.enqueue(wire(waiting));
+    const rows = () => useMessageStore.getState().messages;
+    await vi.waitFor(() => expect(rows().filter(m => m.tools?.save_review?.status === 'completed')).toHaveLength(1));
+    expect(rows().map(m => m.content).filter(Boolean)).toEqual([
+      '正在核对 12 行样例数据。', '核对完成，等待确认是否生成摘要。',
+    ]);
+    controller.enqueue(new TextEncoder().encode('data: {"SessionId":"other","InvocationId":"local-run","SeqId":90,"EventType":"run.failed"}\n\n'));
+    controller.enqueue(wire(localFrames.filter(frame => frame.seq >= 50)));
+    controller.close();
+    await vi.waitFor(() => expect(rows().filter(m => m.content === '已保留核对回执，未生成摘要。')).toHaveLength(1));
+    expect(rows().filter(m => m.tools?.save_review)).toHaveLength(1);
+  } finally {
+    actions.runSubscriptionAbortRef.current?.abort();
+  }
+});
+
+it.each(['run.canceled', 'run.cancelled'])('shows one root %s receipt on the last page and after prepending the run', async event_type => {
+  const { rebuildPersistedSessionHistory } = await import('../utils/persisted-session-history.js');
+  const terminal = { ...localFrames[0], event_type, event_id: 'stop', seq: 52, status: 'canceled' };
+  const records = [...localFrames.filter(frame => frame.seq < 50), terminal,
+    { ...terminal, event_id: 'stop-copy', seq: 53 }].map(frame => ({
+      SessionId: 'session', InvocationId: frame.run_id, SeqId: frame.seq,
+      EventId: frame.event_id, EventType: frame.event_type, Content: { runtime_event: frame },
+    }));
+  for (const page of [records.slice(-2), records]) {
+    const { messages } = rebuildPersistedSessionHistory([], page, 'session');
+    expect(messages.filter(m => m.role === 'system')).toMatchObject([
+      { status: 'cancelled', content: '本次运行已取消', invocationId: 'local-run' },
+    ]);
+    if (page === records) expect(messages.filter(m => m.tools?.save_review?.status === 'completed')).toHaveLength(1);
+  }
+});
+
+it('waits for a real root terminal and keeps it when a conflicting status arrives late', async () => {
+  const { RuntimeConversationIngress } = await import('../core/conversation/runtime-ingress.js');
+  const { projectConversationItems } = await import('../core/conversation/presentation.js');
+  const ingress = new RuntimeConversationIngress('session');
+  const apply = (event_type: string, fields = {}) => {
+    ingress.apply({ ...localFrames[0], event_type, event_id: event_type, ...fields });
+    return projectConversationItems(ingress.snapshot());
+  };
+  apply('run.started');
+  expect(apply('run.interrupted', { interaction_id: 'next' }).terminalStatus).toBeUndefined();
+  expect(apply('run.interrupted', { event_id: 'adk-wait', reason: 'input_required' }).terminalStatus).toBeUndefined();
+  expect(apply('run.canceled')).toMatchObject({ terminalStatus: 'failed', terminalReason: 'cancelled' });
+  expect(apply('run.completed').terminalReason).toBe('cancelled');
+  expect(apply('run.failed').fallbacks).toHaveLength(0);
+});
+
+it('clears an ADK wait on resolution without losing a parallel interaction', async () => {
+  const { createRunReplay } = await import('../core/run/replay.js');
+  const replay = createRunReplay('session', 'run', 'flat-v1');
+  const record = (EventType: string, frame: Record<string, string>) =>
+    replay.observeWait({ EventType, SessionId: 'session', InvocationId: 'run', Content: { runtime_event: frame } });
+  record('run.interrupted', { reason: 'input_required' });
+  expect(replay.awaitingInput()).toBe(true);
+  record('run.interrupted', { interaction_id: 'approval' });
+  record('interaction.resolved', { interaction_id: 'other' });
+  expect(replay.awaitingInput()).toBe(true);
+  record('interaction.resolved', { interaction_id: 'approval' });
+  expect(replay.awaitingInput()).toBe(false);
+  record('run.interrupted', { reason: 'input_required' });
+  record('run.resumed', {});
+  expect(replay.awaitingInput()).toBe(false);
+});
+
+it('limits control terminals to root transitions for this session', async () => {
+  const { sessionEventRunStatus } = await import('../utils/run-state.js');
+  const status = (fields = {}) => sessionEventRunStatus({
+    EventType: 'control.run_transition', SessionId: 'session', InvocationId: 'run',
+    Content: { session_event: {
+      session_id: 'session', family: 'control', event_type: 'control.run_transition',
+      run_id: 'run', payload: { state: 'interrupted' }, ...fields,
+    } },
+  });
+  expect(status()).toBe('interrupted');
+  expect(status({ session_id: 'other' })).toBe('');
+  expect(status({ parent_scope_id: 'child' })).toBe('');
+  expect(status({ payload: { parent_scope_id: 'child', state: 'cancelled' } })).toBe('');
+  expect(status({ family: 'runtime' })).toBe('');
+  expect(status({ event_type: 'control.command_rejected' })).toBe('');
+});
+
+it('applies the same nested ownership checks to history pages and live recovery', async () => {
+  const { createRunReplay } = await import('../core/run/replay.js');
+  const { rebuildPersistedSessionHistory } = await import('../utils/persisted-session-history.js');
+  const frame = { ...localFrames[0], event_type: 'run.canceled', status: 'canceled' };
+  const record = {
+    SessionId: 'session', InvocationId: 'public-request', SeqId: 52,
+    EventId: frame.event_id, EventType: frame.event_type,
+    Content: { session_event: { session_id: 'session', family: 'runtime', run_id: frame.run_id, payload: frame } },
+  };
+  const replay = createRunReplay('session', 'public-request', 'flat-v1');
+  for (const patch of [{ session_id: 'another-session' }, { run_id: 'another-run' }]) {
+    const bad = { ...record, Content: { session_event: {
+      ...record.Content.session_event, payload: { ...frame, ...patch },
+    } } };
+    expect(replay.accepts(bad)).toBe(false);
+    expect(rebuildPersistedSessionHistory([], [bad], 'session').messages).toEqual([]);
+  }
+  expect(replay.accepts(record)).toBe(true);
+  expect(rebuildPersistedSessionHistory([], [record], 'session').messages)
+    .toMatchObject([{ status: 'cancelled', invocationId: frame.run_id }]);
+});
+
+it('honors a server-bound invocation alias while keeping native identities stable across retries', async () => {
+  const { createRunReplay } = await import('../core/run/replay.js');
+  const { mergeConversationRunMessages } = await import('../core/conversation/hosted.js');
+  const replay = createRunReplay('session', 'public-request', 'flat-v1');
+  const record = (frame: typeof localFrames[number]) => ({
+    EventId: frame.event_id, InvocationId: 'public-request', SessionId: 'session',
+    EventType: frame.event_type, SeqId: frame.seq,
+    Content: { session_event: { session_id: 'session', run_id: frame.run_id, family: 'runtime', payload: frame },
+      runtime_event: frame },
+  });
+  let rows: ReturnType<typeof mergeConversationRunMessages> = [
+    { id: 'wire', role: 'model', content: '正在核对', timestamp: 1, invocationId: 'public-request' },
+  ];
+  for (const frame of localFrames) {
+    expect(replay(record(frame), result => {
+      rows = mergeConversationRunMessages(rows, result, undefined, 'public-request');
+    })).toBe(true);
+    const wrong = record({ ...frame, seq: 900, event_id: 'invalid', run_id: 'another-run' });
+    expect(replay(wrong)).toBe(false);
+    const conflict = record(frame);
+    conflict.Content.runtime_event = { ...frame, run_id: 'unrelated' };
+    expect(replay(conflict)).toBe(false);
+  }
+  expect(rows.every(row => row.runId === 'local-run')).toBe(true);
+  expect(rows.filter(row => row.tools?.save_review)).toHaveLength(1);
+  expect(rows.at(-1)?.content).toBe('已保留核对回执，未生成摘要。');
+});

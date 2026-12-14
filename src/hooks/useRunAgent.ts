@@ -439,9 +439,9 @@ export function useRunAgent(ctx: RunAgentContext) {
       interruptId,
       status,
       payload,
-      onSettled: id => {
-        onRunSettled?.(id, owner.agentId);
-        drainQueue(owner);
+      onSettled: (id, outcome) => {
+        onRunSettled?.(id, owner.agentId, outcome);
+        if (outcome === 'completed') drainQueue(owner);
       },
     });
   }, [currentSessionIdRef, drainQueue, getEngine, getOwner, onRunSettled]);
@@ -466,9 +466,9 @@ export function useRunAgent(ctx: RunAgentContext) {
       status: options.status || 'resolved',
       payload: Object.hasOwn(options, 'payload')
         ? options.payload : { decision: options.approve ? 'approve' : 'reject' },
-      onSettled: id => {
-        onRunSettled?.(id, owner.agentId);
-        drainQueue(owner);
+      onSettled: (id, outcome) => {
+        onRunSettled?.(id, owner.agentId, outcome);
+        if (outcome === 'completed') drainQueue(owner);
       },
     });
     if (!accepted) {

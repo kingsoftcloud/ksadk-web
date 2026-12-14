@@ -40,12 +40,13 @@ import type { ApiFacade } from '../core/api/types.js';
 import { catchUpSessionItems, itemPageRecords, prependItemHistory } from '../utils/session-items.js';
 import type { ListSessionMessagesOptions, ListSessionMessagesResponse } from '../api/messages.js';
 import { dispatchRunEventToStores } from '../core/run/dispatcher.js';
+import { cancelReaderOnAbort } from '../core/transport/abort-reader.js';
 import { parseSseChunk, splitSseBuffer } from '../core/transport/sse-parser.js';
 import {
   createSessionEventCursor,
   readDshRunStatus,
 } from '../utils/session-event-history.js';
-import { ingestLegacyApprovalHistory, ingestSessionEventRecord } from '../core/interaction/index.js';
+import { ingestLegacyApprovalHistory, ingestSessionEventRecord, sharedInteractionStore } from '../core/interaction/index.js';
 import type { Interaction } from '../core/interaction/types.js';
 import { decodeAgentStatusSnapshot } from '../types/agent-control.js';
 
@@ -478,6 +479,9 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       // from that run's boundary so its descriptor precedes remote children;
       // reconnects then keep the last observed cursor and the same reducer.
       let afterSeqId = nativeRecovery || (frames.length > 0 && !includesRunStart) ? 0 : options.afterSeqId;
+      // The first local approval can precede any history read. A subscription
+      // from zero already contains the complete canonical prefix in that case.
+      const replayFromStart = afterSeqId === 0;
       const isCurrentSubscription = () => (
         responsesStreamRef?.current?.(options.sessionId)?.runId !== options.invocationId &&
         runSubscriptionAbortRef.current === controller
@@ -487,8 +491,9 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       // Envelope identity belongs to this subscription, including its session and epoch.
       const sessionCursor = createSessionEventCursor();
       let reconnecting = false;
-      const applyEvent = (event: SessionEventRecord) => {
-        if (event.InvocationId && event.InvocationId !== options.invocationId) return;
+      const applyEvent = (event: SessionEventRecord, batchText = false) => {
+        // A stale wrapped row cannot establish a new public/native alias.
+        if (terminalStatusSeen || (event.SeqId && event.SeqId <= afterSeqId) || !replay.accepts(event)) return;
         const envelopeSeq = (event as { seq?: unknown }).seq;
         if (typeof envelopeSeq === 'number') sessionCursor.accept(event);
         const seq = typeof envelopeSeq === 'number' ? envelopeSeq : Number(event.SeqId || 0);
@@ -497,11 +502,12 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         useStreamingStore.getState().updateActivity({
           sessionId: options.sessionId, status: 'running', phase: '正在处理', countEvent: false,
         });
-        const transcriptOwned = (nativeRecovery || itemsHistory) && replay(event, seq < visibleThrough ? undefined : result => {
+        const transcriptOwned = (replayFromStart || itemsHistory) && replay(event, seq < visibleThrough ? undefined : result => {
           dispatchRunEventToStores({
-            type: 'conversation_snapshot', sessionId: options.sessionId, result,
+            type: 'conversation_snapshot', sessionId: options.sessionId, result, countEvent: false,
+            ...(result.runId !== options.invocationId ? { replacesInvocationId: options.invocationId } : {}),
           });
-        });
+        }, batchText);
         dispatchRunEventToStores({ type: 'stream_event', sessionId: options.sessionId, event, transcriptOwned });
         if (eventHasTerminalRunStatus(event)) {
           terminalStatusSeen = true;
@@ -528,13 +534,17 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         });
 
         while (!terminalStatusSeen && isCurrentSubscription()) {
+          let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+          let detach: (() => void) | undefined;
           try {
+            controller.signal.throwIfAborted();
             const scope = useSessionStore.getState().messageHistory[options.sessionId];
             if (reconnecting && scope?.historyView === 'items-v1' && scope.historyEpoch) {
               afterSeqId = await catchUpSessionItems(api, options.sessionId, afterSeqId,
                 scope.historyEpoch, controller.signal, event => {
-                  if (isCurrentSubscription()) applyEvent(event);
+                  if (isCurrentSubscription() && !controller.signal.aborted) applyEvent(event);
                 });
+              controller.signal.throwIfAborted();
               if (terminalStatusSeen || !isCurrentSubscription()) break;
             }
             reconnecting = true;
@@ -546,21 +556,22 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
               },
               { signal: controller.signal },
             );
+            // An adapter can resolve after cancellation or leave read()
+            // pending. Own its reader before checking for a replacement.
+            reader = stream.getReader();
+            detach = cancelReaderOnAbort(reader, controller.signal);
+            controller.signal.throwIfAborted();
             if (!isCurrentSubscription()) {
               controller.abort();
               return;
             }
-            const reader = stream.getReader();
             const decoder = new TextDecoder();
             let buffer = '';
 
             while (!terminalStatusSeen && isCurrentSubscription()) {
               const { value, done } = await reader.read();
-              if (!isCurrentSubscription()) {
-                void reader.cancel().catch(() => {});
-                break;
-              }
-              if (done) break;
+              controller.signal.throwIfAborted();
+              if (done || !isCurrentSubscription()) break;
               buffer += decoder.decode(value, { stream: true });
               const split = splitSseBuffer(buffer);
               buffer = split.remainder;
@@ -587,14 +598,12 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
                   if (!transportEvent.data || typeof transportEvent.data !== 'object') continue;
                   const event = transportEvent.data as SessionEventRecord;
                   if (!isCurrentSubscription()) break;
-                  applyEvent(event);
+                  applyEvent(event, true);
                   if (terminalStatusSeen) break;
                 }
                 if (terminalStatusSeen) break;
               }
-            }
-            if (terminalStatusSeen) {
-              void reader.cancel().catch(() => {});
+              if (isCurrentSubscription() && !controller.signal.aborted) replay.flush();
             }
           } catch (error) {
             const isAbortError = error instanceof DOMException && error.name === 'AbortError';
@@ -647,6 +656,12 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
               detail: options.invocationId,
               countEvent: false,
             });
+          } finally {
+            detach?.();
+            if (reader) {
+              if (!controller.signal.aborted) void reader.cancel().catch(() => {});
+              reader.releaseLock();
+            }
           }
 
           if (!terminalStatusSeen && isCurrentSubscription()) {
@@ -776,7 +791,11 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       }
       resetCompaction();
       let visibleBaseline = useMessageStore.getState().messages;
-      runSubscriptionAbortRef.current?.abort();
+      // Relinquish ownership before aborting. A refresh supersedes the old
+      // observer and its cancellation callback must not stop the live run.
+      const previousSubscription = runSubscriptionAbortRef.current;
+      runSubscriptionAbortRef.current = null;
+      previousSubscription?.abort();
       const canResume = capabilities.RunLifecycle.Enabled && capabilities.RunLifecycle.Resume;
       const transport = resolveHostedChatTransport(capabilities);
       const dshReplay = isReplayableDshTransport(transport);
@@ -799,10 +818,6 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         store.setSessionStreaming(sessionId, false);
         store.updateActivity({ sessionId, ...terminal, countEvent: false });
       };
-      if (isMobile) {
-        useUIStore.getState().setMobileSidebarOpen(false);
-      }
-
       try {
         const timeline = capabilities.HistoryTimeline === true;
         const messageOptions: ListSessionMessagesOptions = {
@@ -1174,8 +1189,13 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
             const observer = runSubscriptionAbortRef.current;
             if (observer && !observer.signal.aborted) return;
             const status = String(session.ActiveRunStatus || '').toLowerCase();
+            const followingSubmission = (status === 'waiting_input' || status === 'waiting')
+              && sharedInteractionStore.listAll(sessionId).some(record =>
+                record.runId === session.ActiveInvocationId && record.status === 'resolving'
+                && Boolean(record.extensions.submit_command_id));
             const isActive = !!session.ActiveInvocationId && (
               ACTIVE_RUN_STATUSES.has(status)
+              || followingSubmission
               || (status === '' && isRecentlyUpdatedSession(session))
             );
             if (!isActive && refreshAfterKernelAdvance && result.kernelSeq !== undefined
@@ -1284,7 +1304,6 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     },
     [
       api,
-      isMobile,
       loadFeedbackForMessages,
       resetCompaction,
       responsesStreamRef,

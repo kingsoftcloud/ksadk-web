@@ -8,6 +8,17 @@ function isAssistantActivity(message: Message | undefined): boolean {
   return message?.role === 'model' || message?.historyContentKind === 'reasoning';
 }
 
+/** A correction may retract all streamed text while leaving the row identity
+ * available for a later delta. Only suppress rows made entirely of empty text. */
+export function isClearedTextReply(message: Message): boolean {
+  return message.role === 'model' && !message.content && !message.reasoning
+    && !!message.blocks?.length && message.blocks.every(block => block.type === 'text' && !block.content)
+    && !message.attachments?.length && !message.agentBlock && !message.aguiActivities?.length
+    && !message.aguiActivity && !message.contextActivity && !message.historyDetails?.length
+    && !message.readHistoryContent && !Object.keys(message.tools ?? {}).length
+    && message.eventType !== 'optimistic_assistant_placeholder';
+}
+
 /** Whether a row belongs to the preceding assistant turn. */
 export function continuesAssistantTurn(
   previous: Message | undefined,

@@ -1,4 +1,6 @@
 import { InteractionOutcomeLabel } from './InteractionTray';
+import { batchApproval } from './batch-approval.js';
+import { hasRecordedDecision } from './submitted-interaction-history.js';
 import type { Interaction } from '../../core/interaction/types.js';
 import { submittedResponse } from '../../core/interaction/response-snapshot.js';
 import { validatedApprovalA2ui } from '../../core/interaction/a2ui-validate.js';
@@ -46,6 +48,8 @@ export function InteractionHistoryAnchor({ interaction }: { interaction: Interac
   const schemaKeys = requestSchemaKeys(interaction.requestSchema);
   const submitted = submittedResponse(interaction);
   const approvalPreview = validatedApprovalA2ui(interaction, registry);
+  const batch = terminal && batchApproval(interaction);
+  const decisionOnly = schemaKeys.length === 1 && hasRecordedDecision(interaction);
 
   return (
     <div
@@ -55,7 +59,7 @@ export function InteractionHistoryAnchor({ interaction }: { interaction: Interac
       className="mt-2 rounded-lg border border-border bg-muted/55 px-3 py-2 text-xs text-text-secondary"
     >
       <div className="flex flex-wrap items-center gap-2">
-        <span className="font-medium text-text-primary">{interaction.title}</span>
+        <span className="min-w-0 break-all font-medium text-text-primary">{interaction.title}</span>
         <InteractionOutcomeLabel outcome={interaction.outcome || interaction.status} />
       </div>
       {terminal ? (
@@ -81,14 +85,23 @@ export function InteractionHistoryAnchor({ interaction }: { interaction: Interac
               <div>
                 决定时间：{formatTime(interaction.resolvedAt) || '—'}
               </div>
-              <div>
+              {batch ? (
+                <ol aria-label="确认范围" className="list-inside list-decimal break-all">
+                  {batch.actions.map((action, index) => <li key={index}>{action.name}</li>)}
+                </ol>
+              ) : decisionOnly ? (
+                <div className="break-all">
+                  确认范围：{interaction.title}
+                  {interaction.outcome === 'approved' && <p>已同意本次操作，执行结果请查看任务记录。</p>}
+                </div>
+              ) : <div>
                 关键参数：
                 {schemaKeys.length > 0 ? (
                   <span data-testid="interaction-history-schema-keys">{schemaKeys.join('、')}</span>
                 ) : (
                   <span>无结构化参数</span>
                 )}
-              </div>
+              </div>}
               {approvalPreview ? (
                 <div data-testid="interaction-approval-history-preview">
                   <InteractionA2uiSurface a2ui={approvalPreview} disabled onSubmit={() => {}} onCancel={() => {}} />

@@ -22,9 +22,11 @@ function deferred<T>() {
 
 function outputStream() {
   let controller!: ReadableStreamDefaultController<Uint8Array>;
-  const stream = new ReadableStream<Uint8Array>({ start(value) { controller = value; } });
+  const cancel = vi.fn();
+  const stream = new ReadableStream<Uint8Array>({ start(value) { controller = value; }, cancel });
   return {
     stream,
+    cancel,
     delta(text: string) { controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: text })}\n\n`)); },
     close() {
       controller.enqueue(new TextEncoder().encode('data: {"type":"response.completed","response":{"status":"completed"}}\n\ndata: [DONE]\n\n'));
@@ -38,7 +40,7 @@ const config: RunEngineConfig = {
   selectedModel: 'model-a', thinkingMode: 'auto', permissionMode: 'ask',
 };
 
-function probe(api: Partial<ApiFacade>) {
+function probe(api: Partial<ApiFacade>, uiCapabilities = {}) {
   const controller = new ConversationController('fixture-run-owners');
   const conversationIdRef = { current: controller.createDraft('agent-a') as string | undefined };
   const currentSessionIdRef = { current: null as string | null };
@@ -46,7 +48,7 @@ function probe(api: Partial<ApiFacade>) {
   const onSettled = vi.fn();
   let actions!: ReturnType<typeof useRunAgent>;
   function Probe() {
-    actions = useRunAgent({ ...config, api: api as ApiFacade, uiCapabilities: {}, isMobile: false,
+    actions = useRunAgent({ ...config, api: api as ApiFacade, uiCapabilities, isMobile: false,
       currentSessionId: currentSessionIdRef.current, currentSessionIdRef, agentIdRef,
       conversationIdRef, queuedDraftRef: { current: [] }, conversationClient: null,
       outbox: controller.outbox,
@@ -83,6 +85,53 @@ beforeEach(() => {
 });
 
 describe('submitted conversation ownership', () => {
+  it.each(['cancelled', 'success'])('holds queued turns through consecutive AG-UI waits until %s', async last => {
+    const gate = deferred<void>();
+    let turn = 0;
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const { runId, threadId } = JSON.parse(String(init.body));
+      const index = ++turn;
+      if (index === 1) await gate.promise;
+      const outcome = index < 3 ? {
+        type: 'interrupt', interrupts: [{ id: 'wait-' + index, reason: 'approval' }],
+      } : { type: index === 3 ? last : 'success' };
+      return new Response([{ type: 'RUN_STARTED', threadId, runId },
+        { type: 'RUN_FINISHED', threadId, runId, outcome }]
+        .map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join(''), {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const p = probe({ createSession: vi.fn().mockResolvedValue({ SessionId: 'native-a' }) }, {
+        HostedChat: { Enabled: true, PreferredTransport: 'ag-ui', ApiFormats: ['ag-ui'],
+          Transports: [{ Protocol: 'ag-ui', Endpoint: '/agui', Runtime: 'copilotkit', Version: '1.0',
+            Capabilities: { A2UI: true, Interrupt: true, Cancel: true } }] },
+      });
+      const owner = p.conversationIdRef.current as ConversationId;
+      await p.actions.submitDraft('review', []);
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+      await p.actions.submitDraft('next turn', []);
+      gate.resolve();
+      await vi.waitFor(() => expect(p.onSettled).toHaveBeenCalledTimes(1));
+      expect(p.onSettled).toHaveBeenLastCalledWith('native-a', 'agent-a', 'awaiting-input');
+      expect(p.controller.outbox.list(owner).find(item => item.text === 'review')?.status).toBe('completed');
+      expect(p.actions.respondToAguiApproval({ interruptId: 'wait-1', approve: true })).toBe(true);
+      await vi.waitFor(() => expect(p.onSettled).toHaveBeenCalledTimes(2));
+      expect(p.onSettled).toHaveBeenLastCalledWith('native-a', 'agent-a', 'awaiting-input');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(useUIStore.getState().queuedDrafts.map(item => item.text)).toEqual(['next turn']);
+      expect(p.actions.respondToAguiApproval({ interruptId: 'wait-2', approve: true })).toBe(true);
+      await vi.waitFor(() => expect(p.onSettled).toHaveBeenCalledTimes(last === 'success' ? 4 : 3));
+      expect(p.onSettled.mock.calls[2][2]).toBe(last === 'success' ? 'completed' : 'cancelled');
+      expect(fetchMock).toHaveBeenCalledTimes(last === 'success' ? 4 : 3);
+      expect(useUIStore.getState().queuedDrafts).toHaveLength(last === 'success' ? 0 : 1);
+    } finally {
+      gate.resolve();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each([
     { firstExplicit: false, secondExplicit: false },
     { firstExplicit: false, secondExplicit: true },
@@ -238,7 +287,8 @@ describe('submitted conversation ownership', () => {
     expect(p.controller.outbox.list()).toHaveLength(1);
 
     p.actions.disconnectRun();
-    stream.close();
+    expect(stream.cancel).toHaveBeenCalledOnce();
+    expect(p.onSettled).not.toHaveBeenCalled();
   });
 
   it('never executes a fabricated session after creation fails', async () => {
@@ -316,8 +366,11 @@ describe('submitted conversation ownership', () => {
     expect(cancelRun.mock.calls).toEqual([
       ['agent-a', 'native-a', callA.InvocationId], ['agent-b', 'native-b', callB.InvocationId],
     ]);
-    a.close(); b.close();
+    expect(a.cancel).toHaveBeenCalledOnce();
+    expect(b.cancel).toHaveBeenCalledOnce();
     await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(2));
+    expect(done).toHaveBeenCalledWith('native-a', 'cancelled');
+    expect(done).toHaveBeenCalledWith('native-b', 'cancelled');
   });
 
   it('resumes kernel subscriptions from each engine’s own cursor', async () => {
