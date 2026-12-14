@@ -95,6 +95,8 @@ test('Python plan snapshots update in place across a reconnect and stay separate
   await expect(page.getByText('拟定执行方案', { exact: true })).toHaveCount(1);
   await expect(page.getByText('已生成摘要', { exact: true })).toHaveCount(1);
   await page.setViewportSize({ width: 390, height: 844 });
+  // The plan stays mounted while the desktop sidebar yields to the mobile header.
+  await expect(page.getByRole('button', { name: '打开会话操作', exact: true })).toBeVisible();
   await expect(plan).toBeVisible();
   expect(await plan.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath('plan-mobile.png') });
