@@ -118,7 +118,7 @@ export class A2uiCatalogRegistry {
 
   /** Schema-only processor; it never loads or executes React implementations. */
   validateMessages(messages: Operation[]): MessageProcessor<ComponentApi> {
-    if (!messages.length || messages.length > 4096 || new TextEncoder().encode(JSON.stringify(messages)).length > 1_048_576) {
+    if (!messages.length || !withinA2uiBudget(messages)) {
       throw new Error('A2UI 消息无效或超过展示预算。');
     }
     const processor = new MessageProcessor<ComponentApi>([...this.processorSchemas.values()].map(schema => {
@@ -181,3 +181,21 @@ export function createA2uiCatalogRegistry(entries: readonly A2uiCatalogRegistrat
 }
 
 export const defaultA2uiCatalogRegistry = createA2uiCatalogRegistry();
+
+
+/** Bound nested model data before cloning, validating or rendering any operation. */
+export function withinA2uiBudget(messages: Operation[]): boolean {
+  if (messages.length > 4096) return false;
+  let remaining = 100_000;
+  function fits(value: unknown, depth: number): boolean {
+    if (depth > 64 || --remaining < 0) return false;
+    if (typeof value === 'string') return value.length <= 1_048_576;
+    if (!value || typeof value !== 'object') return true;
+    if (Array.isArray(value) && value.length > 8192) return false;
+    for (const key in value) {
+      if (Object.hasOwn(value, key) && !fits((value as Record<string, unknown>)[key], depth + 1)) return false;
+    }
+    return true;
+  }
+  return fits(messages, 0) && new TextEncoder().encode(JSON.stringify(messages)).length <= 1_048_576;
+}

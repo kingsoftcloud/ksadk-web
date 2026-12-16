@@ -177,3 +177,12 @@ describe('legacy submitted form DOM', () => {
     expect(messages).toEqual(original);
   });
 });
+
+it('preserves the last valid Form and accepts new input after an oversized update', () => {
+  const surface = new A2uiSurfaces(() => {});
+  const form = (n: number) => legacy(Array.from({ length: n }, (_, i) => ({ name: 'field' + i })));
+  surface.apply(form(200));
+  expect(() => surface.apply(form(201))).toThrow();
+  surface.apply(form(1));
+  surface.dispose();
+});

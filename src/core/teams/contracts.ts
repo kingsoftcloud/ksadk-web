@@ -28,6 +28,7 @@ export const groupEventSchema = z.object({ apiVersion: z.literal(TEAMS_API_VERSI
 export const executionNodeSchema = z.object({ nodeId: id, kind: z.enum(['task', 'run', 'child_invocation']), title: z.string(), status: id, taskId: id.optional(), memberId: id.nullable().optional(), attemptId: id.optional(), source: memberStreamRefSchema.nullable().optional(), parentNodeId: id.optional(), reason: z.string().nullable().optional() }).passthrough();
 export const executionSnapshotSchema = z.object({ groupId: id, teamRunId: id, watermark: revision, nodes: z.array(executionNodeSchema), edges: z.array(z.object({ source: id, target: id, kind: z.enum(['dependency', 'invocation']) }).passthrough()) }).passthrough();
 export function decodeExecutionSnapshot(raw: unknown): ExecutionSnapshot {
+  checkTeamsInput(raw);
   const parsed = executionSnapshotSchema.safeParse(raw);
   if (!parsed.success) throw new TeamsError('contract_mismatch', '执行视图格式不兼容，请刷新或更新客户端。');
   const result = parsed.data;
@@ -48,6 +49,7 @@ export class TeamsError extends Error {
 }
 
 export function decodeGroupSnapshot(raw: unknown): GroupSnapshot {
+  checkTeamsInput(raw);
   const parsed = groupSnapshotSchema.safeParse(raw);
   if (!parsed.success) throw new TeamsError('contract_mismatch', '群快照格式不兼容，请刷新或更新客户端。');
   const snapshot = parsed.data as GroupSnapshot;
@@ -66,6 +68,7 @@ export function decodeGroupSnapshot(raw: unknown): GroupSnapshot {
 }
 
 export function decodeGroupEvent(raw: unknown): GroupEvent {
+  checkTeamsInput(raw);
   const parsed = groupEventSchema.safeParse(raw);
   if (!parsed.success) throw new TeamsError('contract_mismatch', '群事件格式不兼容。');
   return parsed.data as GroupEvent;
@@ -76,4 +79,14 @@ export function validateGroupCreate(input: { name: string; members: Array<{ memb
   if (!input.members.length || input.members.length > 8) throw new TeamsError('invalid_members', '请选择 1–8 位成员。');
   if (new Set(input.members.map(row => row.memberId)).size !== input.members.length) throw new TeamsError('duplicate_member', '成员不能重复。');
   if (!input.members.some(row => row.memberId === input.leaderMemberId)) throw new TeamsError('invalid_leader', 'Leader 必须是已选成员。');
+}
+
+/** Bound work before schema validation, including direct non-HTTP callers. */
+export function checkTeamsInput(raw: unknown, depth = 0, budget = { nodes: 100_000 }): void {
+  if (--budget.nodes < 0 || depth > 48) throw new TeamsError('contract_mismatch', '群数据结构超过限制。');
+  if (raw === null || typeof raw !== 'object') return;
+  if (Array.isArray(raw) && raw.length > 8192) throw new TeamsError('contract_mismatch', '群数据条目超过限制。');
+  for (const key in raw) {
+    if (Object.hasOwn(raw, key)) checkTeamsInput((raw as Record<string, unknown>)[key], depth + 1, budget);
+  }
 }

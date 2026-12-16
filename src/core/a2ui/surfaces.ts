@@ -2,7 +2,7 @@ import { Catalog, MessageProcessor, type ProcessableMessage, type SurfaceModel }
 import { basicCatalog } from '@a2ui/web_core/v0_9/basic_catalog';
 import type { ReactCatalogComponent } from '@a2ui/react';
 import { legacyA2uiCatalog, type A2UIClientEventMessage } from './catalog.js';
-import { defaultA2uiCatalogRegistry, type A2uiCatalogRegistry } from './registry.js';
+import { defaultA2uiCatalogRegistry, withinA2uiBudget, type A2uiCatalogRegistry } from './registry.js';
 
 type Operation = Record<string, unknown>;
 
@@ -42,7 +42,7 @@ export class A2uiSurfaces {
 
   apply(messages: Operation[]): void {
     if (this.disposed) throw new Error('A2UI surface is closed');
-    if (messages.length > 4096 || JSON.stringify(messages).length > 1_048_576) {
+    if (!withinA2uiBudget(messages)) {
       throw new Error('A2UI 消息超过展示预算。');
     }
     const serialized = messages.map(message => JSON.stringify(message));
