@@ -74,7 +74,7 @@ function bootstrap() {
 }
 
 async function installFixture(page, settings = bootstrap()) {
-  const state = { approved: false, created: false, started: false, aguiBodies: [] };
+  const state = { approved: false, uploaded: 0, runAgent: 0, created: false, started: false, aguiBodies: [] };
 
   // AG-UI is the intended transport in this fixture. Explicitly advertise
   // canonical ConversationSurface absence so production fallback semantics
@@ -144,6 +144,13 @@ async function installFixture(page, settings = bootstrap()) {
   await page.route('**/agentengine/api/v1/**', async (route) => {
     const action = new URL(route.request().url()).pathname.split('/').pop();
     if (action === 'CreateSession') state.created = true;
+    if (action === 'RunAgent') state.runAgent++;
+    if (action === 'UploadFile') {
+      state.uploaded++;
+      return route.fulfill({ json: envelope({ FileData: {
+        fileUri: 'ae-upload://' + String(state.uploaded).repeat(32),
+      } }) });
+    }
     const history = state.approved
       ? [
           {
@@ -288,3 +295,63 @@ for (const preferred of ['ag-ui', 'responses']) {
     expect(fixture.created).toBe(false);
   });
 }
+
+
+for (const references of [false, true]) {
+  test(`AG-UI ordered mixed input and approval without retransmission (references=${references})`, async ({ page }) => {
+    const settings = bootstrap();
+    settings.Capabilities.Attachments = true;
+    Object.assign(settings.HostedChat.Transports[0].Capabilities, {
+      InputImage: true, InputDocument: true, InputFileReference: references,
+    });
+    const fixture = await installFixture(page, settings);
+    await page.goto('/');
+    await expect(page.getByText('AG-UI Fixture', { exact: true })).toBeVisible();
+    await page.locator('input[type=file]').setInputFiles([
+      { name: 'sample.png', mimeType: 'image/png', buffer: Buffer.from('picture') },
+      { name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('notes') },
+    ]);
+    await expect(page.getByRole('button', { name: '移除附件 notes.txt' })).toBeVisible();
+    await expect(page.getByRole('status').filter({ hasText: 'RunAgent' })).toHaveCount(0);
+    const composer = page.locator('textarea[placeholder^="发送消息"]');
+    await composer.fill('阅读两个文件再提取金额');
+    await composer.press('Enter');
+    await expect(page.getByText('E2E 状态卡')).toBeVisible();
+    expect(fixture.aguiBodies).toHaveLength(1);
+    const content = fixture.aguiBodies[0].messages.at(-1).content;
+    expect(content.map(part => part.type)).toEqual(['text', 'image', 'document']);
+    expect(content[1].source.type).toBe(references ? 'file' : 'data');
+    await page.getByRole('button', { name: '批准并继续' }).click();
+    await expect(page.getByText('审批已完成。')).toBeVisible();
+    expect(fixture.aguiBodies).toHaveLength(2);
+    expect(fixture.aguiBodies[1].resume).toHaveLength(1);
+    expect(JSON.stringify(fixture.aguiBodies[1])).not.toContain(content[1].source.value);
+    expect(fixture.uploaded).toBe(references ? 2 : 0);
+    expect(fixture.runAgent).toBe(0);
+  });
+}
+
+
+test('keeps the failed attachment draft editable and does not submit a partial turn', async ({ page }) => {
+  const settings = bootstrap();
+  settings.Capabilities.Attachments = true;
+  Object.assign(settings.HostedChat.Transports[0].Capabilities, {
+    InputDocument: true, InputFileReference: true,
+  });
+  const fixture = await installFixture(page, settings);
+  await page.route('**/agentengine/api/v1/UploadFile', route => route.fulfill({ json: envelope({}) }));
+  await page.goto('/');
+  const composer = page.locator('textarea[placeholder^="发送消息"]');
+  await expect(composer).toBeVisible();
+  await page.locator('input[type=file]').setInputFiles({
+    name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('notes'),
+  });
+  await composer.fill('请提取文件摘要');
+  const attempted = page.waitForResponse(response => response.url().endsWith('/UploadFile'));
+  await composer.press('Enter');
+  await attempted;
+  await expect(composer).toHaveValue('请提取文件摘要');
+  await expect(page.getByRole('button', { name: '移除附件 notes.txt' })).toBeVisible();
+  expect(fixture.aguiBodies).toHaveLength(0);
+  expect(fixture.runAgent).toBe(0);
+});

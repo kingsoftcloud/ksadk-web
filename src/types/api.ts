@@ -10,6 +10,9 @@ export type HostedChatTransport = {
   Capabilities: {
     /** The server-owned run survives its HTTP reader and has canonical replay. */
     SessionEventReplay?: boolean;
+    InputImage?: boolean;
+    InputDocument?: boolean;
+    InputFileReference?: boolean;
     A2UI: boolean;
     Interrupt: boolean;
     Cancel: boolean;

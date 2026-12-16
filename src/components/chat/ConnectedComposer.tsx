@@ -1,3 +1,4 @@
+import { useAguiForTurn } from '../../core/run/attachment-route.js';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useCallback, useState } from 'react';
 import { useBootstrapStore } from '../../stores/bootstrap.js';
 import { resolveHostedChatTransport } from '../../utils/capabilities.js';
@@ -153,10 +154,11 @@ export function ConnectedComposer({
   const capabilities = useBootstrapStore(s => s.capabilities);
   const reason = attachments.length > 0 ? '本条消息含附件'
     : executionMode === 'plan' ? '已选择计划模式' : executionMode === 'goal' ? '已设定目标' : '';
-  const showTransportNotice = reason
-    && resolveHostedChatTransport(capabilities, {
-      requireResumableRun: Boolean(capabilities.RunLifecycle?.Enabled && capabilities.RunLifecycle.Resume),
-    }).Protocol === 'ag-ui';
+  const transport = resolveHostedChatTransport(capabilities, {
+    requireResumableRun: Boolean(capabilities.RunLifecycle?.Enabled && capabilities.RunLifecycle.Resume),
+  });
+  const showTransportNotice = reason && transport.Protocol === 'ag-ui'
+    && !useAguiForTurn(transport, attachments, executionMode);
 
   const authorizationPending = Boolean(pendingInteractions?.some(item => item.extensions.mcpAuthorization));
   const handleSubmit = useCallback((draftText: string, draftAttachments: File[]) => {

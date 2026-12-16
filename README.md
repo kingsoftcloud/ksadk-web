@@ -10,6 +10,14 @@ the KSADK embedded static UI.
   and keeps private deployment shell files such as Docker, nginx, Helm, image
   tags, and runtime environment injection outside this repository.
 
+## AG-UI attachment negotiation in development
+
+A LangGraph chat uses the selected AG-UI transport when every new attachment has the matching boolean capability, `InputImage` or `InputDocument`. Hosted deployments can also advertise `InputFileReference` to receive scoped handles from UploadFile. Local deployments receive ordered, inline image and document parts. Each AG-UI turn allows up to 16 files and 20,000,000 decoded bytes in total.
+
+An older transport keeps the visible RunAgent compatibility notice. Plan and goal modes retain their existing route. A failed upload stops the turn and keeps the draft editable. Approval and form submissions resume the original wait without re-uploading files. Never retry an accepted request through another protocol.
+
+Run `npm run test:e2e:agui` for the browser contract. Set `KSADK_TEST_SDK_DIR` to a local Python checkout with the AG-UI extra and run `npm run build:ksadk` followed by `npm run test:e2e:a2ui-runtime` to exercise the real local runtime.
+
 ## Upgrade to 0.3.26
 
 Install with `npm install --save-exact @kingsoftcloud/ksadk-web@0.3.26`.

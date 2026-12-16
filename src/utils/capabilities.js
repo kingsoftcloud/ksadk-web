@@ -153,6 +153,9 @@ function normalizeHostedChatTransports(value) {
         A2UI: Boolean(capabilities.A2UI),
         Interrupt: Boolean(capabilities.Interrupt),
         Cancel: Boolean(capabilities.Cancel),
+        ...(capabilities.InputImage === true ? { InputImage: true } : {}),
+        ...(capabilities.InputDocument === true ? { InputDocument: true } : {}),
+        ...(capabilities.InputFileReference === true ? { InputFileReference: true } : {}),
         ...(capabilities.SessionEventReplay === true ? { SessionEventReplay: true } : {}),
       },
     }];

@@ -310,11 +310,12 @@ export function useRunAgent(ctx: RunAgentContext) {
       if (owner.engine.stage !== 'idle') return false;
       owner.engine.updateConfig(config);
       if (outboxEntry && ledger) ledger.markSending(outboxEntry.requestId);
+      let placeholderId: string | undefined;
       if (owner.isVisible()) {
         useUIStore.getState().setMobileActionsOpen(false);
         // Queued turns already have user echoes, but their assistant row must
         // be created only when that turn starts and next to its own input.
-        appendOptimisticAssistant(draft.optimisticMessageId);
+        placeholderId = appendOptimisticAssistant(draft.optimisticMessageId);
       }
       useStreamingStore.getState().setSessionStreaming(owner.sessionId || owner.conversationId, true);
       const accepted = owner.engine.start({
@@ -342,6 +343,16 @@ export function useRunAgent(ctx: RunAgentContext) {
         },
         onSessionUpsert: () => {},
         onDispatchResult: confirmDispatch,
+        onAttachmentFailure: () => {
+          // Preserve a newer draft and never leak files into a different session.
+          if (!owner.isVisible()) return;
+          useMessageStore.getState().patchMessages(rows => rows.filter(row =>
+            row.id !== draft.optimisticMessageId && row.id !== placeholderId));
+          const ui = useUIStore.getState();
+          if (!ui.input && !ui.attachments.length) {
+            useUIStore.setState({ input: draft.text, attachments: draft.attachments });
+          }
+        },
         onRecovered: (sessionId, invocationId) => {
           if (owner.isVisible() && owner.sessionId === sessionId) onRunRecovered?.(sessionId, invocationId);
         },

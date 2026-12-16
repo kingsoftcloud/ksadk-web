@@ -3054,3 +3054,41 @@ describe('RunEngineImpl agent control receipts', () => {
     expect(state.receipt).toBeNull();
   });
 });
+
+it.each(['inline', 'reference', 'failure'])('makes one attachment decision before dispatch (%s)', async mode => {
+  const api = createApiFacade([]);
+  const upload = vi.fn(async () => ({ FileData: { fileUri: 'ae-upload://' + 'a'.repeat(32),
+    displayName: 'notes.txt', mimeType: 'text/plain' } }));
+  if (mode === 'failure') upload.mockResolvedValueOnce(await upload()).mockRejectedValueOnce(new Error('failure'));
+  upload.mockClear();
+  api.uploadFile = upload;
+  const fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+    const { runId, threadId } = JSON.parse(String(init?.body));
+    return new Response(['RUN_STARTED', 'RUN_FINISHED'].map(type =>
+      'data: ' + JSON.stringify({ type, runId, threadId }) + '\n\n').join(''),
+      { headers: { 'content-type': 'text/event-stream' } });
+  });
+  vi.stubGlobal('fetch', fetch);
+  const engine = createRunEngine(api);
+  engine.updateConfig({ agentId: 'agent', apiFormats: ['responses'], agentFramework: 'langgraph',
+    selectedModel: '', thinkingMode: 'auto',
+    hostedChatTransport: { Protocol: 'ag-ui', Runtime: 'copilotkit', Endpoint: '/agui', Version: '1.0',
+      Capabilities: { A2UI: true, Interrupt: true, Cancel: true, InputImage: true, InputDocument: true,
+        InputFileReference: mode !== 'inline' } } });
+  const onSettled = vi.fn();
+  const onAttachmentFailure = vi.fn();
+  engine.start({ sessionId: 'session', text: 'compare', onSettled, onAttachmentFailure,
+    attachments: [new File(['data'], 'test.png', { type: 'image/png' }),
+      new File(['notes'], 'notes.txt', { type: 'text/plain' })] });
+  await vi.waitFor(() => expect(onSettled).toHaveBeenCalled());
+  expect(upload).toHaveBeenCalledTimes(mode === 'inline' ? 0 : 2);
+  if (mode === 'failure') {
+    expect(onAttachmentFailure).toHaveBeenCalledOnce();
+    expect(fetch).not.toHaveBeenCalled();
+    return;
+  }
+  expect(fetch).toHaveBeenCalledOnce();
+  const body = JSON.parse(String(fetch.mock.calls[0][1]?.body));
+  expect(body.messages[0].content).toMatchObject([{ type: 'text', text: 'compare' },
+    { type: 'image' }, { type: 'document', source: { type: mode === 'inline' ? 'data' : 'file' } }]);
+});
