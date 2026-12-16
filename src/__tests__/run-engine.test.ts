@@ -3055,6 +3055,31 @@ describe('RunEngineImpl agent control receipts', () => {
   });
 });
 
+it.each(['sub/file', 'sub\\file', 'a\0b', 'a\nb', 'a\x1fb', 'a\x7fb'])(
+  'rejects invalid names before uploading even the first file (%j)', async name => {
+    const api = createApiFacade([]);
+    const upload = vi.fn();
+    api.uploadFile = upload;
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const engine = createRunEngine(api);
+    engine.updateConfig({
+      agentId: 'agent', apiFormats: ['responses'], agentFramework: 'langgraph',
+      selectedModel: '', thinkingMode: 'auto',
+      hostedChatTransport: { Protocol: 'ag-ui', Runtime: 'copilotkit', Endpoint: '/agui', Version: '1.0',
+        Capabilities: { A2UI: true, Interrupt: true, Cancel: true, InputDocument: true, InputFileReference: true } },
+    });
+    const onAttachmentFailure = vi.fn();
+    const onSettled = vi.fn();
+    engine.start({ sessionId: 'session', text: 'compare', onSettled, onAttachmentFailure,
+      attachments: ['中文 明细.txt', name].map(n => new File(['data'], n, { type: 'text/plain' })) });
+    await vi.waitFor(() => expect(onSettled).toHaveBeenCalled());
+    expect(onAttachmentFailure).toHaveBeenCalledOnce();
+    expect(upload).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
+
 it.each(['inline', 'reference', 'failure'])('makes one attachment decision before dispatch (%s)', async mode => {
   const api = createApiFacade([]);
   const upload = vi.fn(async () => ({ FileData: { fileUri: 'ae-upload://' + 'a'.repeat(32),

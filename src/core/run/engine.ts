@@ -1,4 +1,4 @@
-import { useAguiForTurn } from './attachment-route.js';
+import { shouldUseAguiForTurn } from './attachment-route.js';
 import type { InputContent } from '@ag-ui/core';
 import type {
   RunControlState,
@@ -495,7 +495,7 @@ export class RunEngineImpl implements RunEngine {
         }
 
         const hostedTransport = this.config.hostedChatTransport;
-        const useAgui = useAguiForTurn(hostedTransport, draft.attachments, draft.executionMode, isResponsesResume);
+        const useAgui = shouldUseAguiForTurn(hostedTransport, draft.attachments, draft.executionMode, isResponsesResume);
         const { fileParts, aguiParts } = await this.prepareFiles(
           isResponsesResume ? [] : draft.attachments, useAgui,
           hostedTransport?.Capabilities.InputFileReference === true, signal,
@@ -1450,7 +1450,11 @@ export class RunEngineImpl implements RunEngine {
       throw new Error('本轮最多支持 16 个附件，合计不超过 20 MB。请调整后再发送。');
     }
     for (const file of files) {
-      if (!file.size || file.size > 100 * 1024 * 1024 || /[/\\\x00-\x1f\x7f]/.test(file.name)) {
+      const invalidName = /[/\\]/.test(file.name) || Array.from(file.name).some(char => {
+        const code = char.charCodeAt(0);
+        return code < 32 || code === 127;
+      });
+      if (!file.size || file.size > 100 * 1024 * 1024 || invalidName) {
         throw new Error(`附件 ${file.name} 为空、名称无效或超过 100 MB，本轮未发送。`);
       }
     }

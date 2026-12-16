@@ -1,4 +1,4 @@
-import { useAguiForTurn } from '../../core/run/attachment-route.js';
+import { shouldUseAguiForTurn } from '../../core/run/attachment-route.js';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useCallback, useState } from 'react';
 import { useBootstrapStore } from '../../stores/bootstrap.js';
 import { resolveHostedChatTransport } from '../../utils/capabilities.js';
@@ -158,7 +158,7 @@ export function ConnectedComposer({
     requireResumableRun: Boolean(capabilities.RunLifecycle?.Enabled && capabilities.RunLifecycle.Resume),
   });
   const showTransportNotice = reason && transport.Protocol === 'ag-ui'
-    && !useAguiForTurn(transport, attachments, executionMode);
+    && !shouldUseAguiForTurn(transport, attachments, executionMode);
 
   const authorizationPending = Boolean(pendingInteractions?.some(item => item.extensions.mcpAuthorization));
   const handleSubmit = useCallback((draftText: string, draftAttachments: File[]) => {
