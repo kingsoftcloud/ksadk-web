@@ -74,7 +74,7 @@ function bootstrap() {
 }
 
 async function installFixture(page, settings = bootstrap()) {
-  const state = { approved: false, uploaded: 0, runAgent: 0, created: false, started: false, aguiBodies: [] };
+  const state = { approved: false, uploaded: 0, runAgent: 0, created: false, started: false, aguiBodies: [], title: 'AG-UI fixture', titleSource: 'ai', renames: [] };
 
   // AG-UI is the intended transport in this fixture. Explicitly advertise
   // canonical ConversationSurface absence so production fallback semantics
@@ -151,6 +151,13 @@ async function installFixture(page, settings = bootstrap()) {
         fileUri: 'ae-upload://' + String(state.uploaded).repeat(32),
       } }) });
     }
+    if (action === 'UpdateSession') {
+      const body = route.request().postDataJSON();
+      state.renames.push(body);
+      state.title = body.Title;
+      state.titleSource = 'manual';
+    }
+    const session = { SessionId: SESSION_ID, AgentId: 'fixture-agent', Title: state.title, TitleSource: state.titleSource };
     const history = state.approved
       ? [
           {
@@ -182,7 +189,7 @@ async function installFixture(page, settings = bootstrap()) {
       GetAgentUiBootstrap: settings,
       ListSessions: {
         Sessions: state.created
-          ? [{ SessionId: SESSION_ID, AgentId: 'fixture-agent', Title: 'AG-UI fixture' }]
+          ? [session]
           : [],
         Total: state.created ? 1 : 0,
         Page: 1,
@@ -190,7 +197,8 @@ async function installFixture(page, settings = bootstrap()) {
       },
       ListAgentModels: { Models: [{ id: 'fixture-model', display_name: 'Fixture Model' }] },
       CreateSession: { Session: { SessionId: SESSION_ID, AgentId: 'fixture-agent' } },
-      GetSession: { Session: { SessionId: SESSION_ID, AgentId: 'fixture-agent' } },
+      GetSession: { Session: session },
+      UpdateSession: { Session: session },
       ListSessionMessages: { Messages: history, LatestSeqId: history.length, HasMore: false, NextCursor: null },
       ListSessionCheckpoints: { Checkpoints: [] },
       ListToolReceipts: { ToolReceipts: [] },
@@ -200,6 +208,47 @@ async function installFixture(page, settings = bootstrap()) {
   });
   return state;
 }
+
+test('renames a session and restores its title after reload', async ({ page }) => {
+  // Hosted UI loads the scoped npm stylesheet instead of the standalone CSS.
+  await page.route('**/src/index.css', async (route) => {
+    const css = await route.fetch({ url: new URL('/src/embed.css', route.request().url()).href });
+    await route.fulfill({ response: css });
+  });
+  const settings = bootstrap();
+  settings.Capabilities.SessionRename = true;
+  const fixture = await installFixture(page, settings);
+  fixture.created = true;
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: 'AG-UI fixture' })).toBeVisible();
+
+  await page.getByRole('button', { name: 'AG-UI fixture' }).hover();
+  await page.getByRole('button', { name: '重命名会话' }).click();
+  const dialog = page.getByRole('dialog', { name: '重命名会话' });
+  const nameInput = dialog.getByRole('textbox', { name: '会话名称' });
+  await expect(dialog).toHaveCSS('position', 'fixed');
+  await expect(nameInput).toBeInViewport();
+  await expect(nameInput).toBeFocused();
+  await nameInput.click();
+  await nameInput.fill('  手动修改后的会话  ');
+  await dialog.getByRole('button', { name: '保存' }).click();
+  await expect(page.getByRole('button', { name: '手动修改后的会话' })).toBeVisible();
+  expect(fixture.renames).toEqual([{
+    AgentId: 'fixture-agent', SessionId: SESSION_ID, Title: '手动修改后的会话',
+  }]);
+
+  await page.reload();
+  await expect(page.getByRole('button', { name: '手动修改后的会话' })).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole('button', { name: '打开历史记录' }).click();
+  await expect(page.getByRole('dialog', { name: '历史记录' })).toHaveCSS('position', 'fixed');
+  await page.getByRole('button', { name: '重命名会话' }).click();
+  await expect(dialog).toHaveCSS('position', 'fixed');
+  await expect(nameInput).toBeInViewport();
+  await expect(nameInput).toHaveValue('手动修改后的会话');
+  await dialog.getByRole('button', { name: '取消' }).click();
+  expect(fixture.renames).toHaveLength(1);
+});
 
 test('projects AG-UI activity, resumes approval, and replays terminal state', async ({ page }) => {
   const fixture = await installFixture(page);

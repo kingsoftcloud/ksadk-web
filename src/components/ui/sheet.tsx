@@ -52,6 +52,7 @@ const sheetVariants = cva(
 interface SheetContentProps
   extends React.ComponentPropsWithoutRef<typeof SheetPrimitive.Content>,
     VariantProps<typeof sheetVariants> {
+  portalContainer?: HTMLElement | null
   showOverlay?: boolean
   showCloseButton?: boolean
 }
@@ -59,8 +60,8 @@ interface SheetContentProps
 const SheetContent = React.forwardRef<
   React.ElementRef<typeof SheetPrimitive.Content>,
   SheetContentProps
->(({ side = "right", className, children, showOverlay = true, showCloseButton = true, ...props }, ref) => (
-  <SheetPortal>
+>(({ side = "right", className, children, portalContainer, showOverlay = true, showCloseButton = true, ...props }, ref) => (
+  <SheetPortal container={portalContainer}>
     {showOverlay ? <SheetOverlay /> : null}
     <SheetPrimitive.Content
       ref={ref}

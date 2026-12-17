@@ -219,6 +219,7 @@ export function normalizeCapabilities(bootstrap) {
     RuntimeCapabilityMatrix: runtimeCapabilityMatrix,
     InteractionV1: interactionV1,
     ContextCompaction: rawCapabilities.ContextCompaction === true,
+    SessionRename: rawCapabilities.SessionRename === true,
     HostedChat: {
       Enabled: hostedChatEnabled,
       ApiFormats: normalizeApiFormats(hostedChat.ApiFormats || apiFormats),

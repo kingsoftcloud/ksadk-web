@@ -1,8 +1,11 @@
 import { useMemo, useState, type MouseEvent, type ReactNode, type UIEvent } from 'react';
 
-import { LoaderCircle, MessageSquarePlus, Pin, PinOff, Search, Trash2 } from 'lucide-react';
+import { LoaderCircle, MessageSquarePlus, Pencil, Pin, PinOff, Search, Trash2 } from 'lucide-react';
 
 import { cn } from '@/lib/utils';
+import { Button } from '../ui/button';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../ui/dialog';
+import { Input } from '../ui/input';
 import {
   normalizeSidebarSessions,
   resolveCompactSessionMeta,
@@ -12,10 +15,12 @@ import type { Session } from './types';
 
 type ChatSidebarProps = {
   sessions: Session[];
+  overlayContainer?: HTMLElement | null;
   currentSessionId: string | null;
   onCreateNewSession: () => void;
   headerAction?: ReactNode;
   onSelectSession: (sessionId: string) => void;
+  onRenameSession?: (sessionId: string, title: string) => Promise<void>;
   onDeleteSession: (sessionId: string, event: MouseEvent<HTMLButtonElement>) => void;
   onTogglePinSession: (sessionId: string, event: MouseEvent<HTMLButtonElement>) => void;
   onLoadMoreSessions?: () => void;
@@ -28,10 +33,12 @@ type ChatSidebarProps = {
 
 export function ChatSidebar({
   sessions,
+  overlayContainer,
   currentSessionId,
   onCreateNewSession,
   headerAction,
   onSelectSession,
+  onRenameSession,
   onDeleteSession,
   onTogglePinSession,
   onLoadMoreSessions,
@@ -42,11 +49,30 @@ export function ChatSidebar({
   className,
 }: ChatSidebarProps) {
   const [query, setQuery] = useState('');
+  const [renameTarget, setRenameTarget] = useState<string | null>(null);
+  const [renameTitle, setRenameTitle] = useState('');
+  const [renameError, setRenameError] = useState('');
+  const [renaming, setRenaming] = useState(false);
   const visibleSessions = useMemo(
     () => normalizeSidebarSessions(sessions, query, { pinnedSessionIds }),
     [sessions, pinnedSessionIds, query],
   );
   const pinnedSet = useMemo(() => new Set(pinnedSessionIds), [pinnedSessionIds]);
+
+  async function saveTitle() {
+    const title = renameTitle.trim();
+    if (!onRenameSession || !renameTarget || !title || renaming) return;
+    setRenaming(true);
+    setRenameError('');
+    try {
+      await onRenameSession(renameTarget, title);
+      setRenameTarget(null);
+    } catch {
+      setRenameError('保存会话名称失败，请重试。');
+    } finally {
+      setRenaming(false);
+    }
+  }
 
   const handleScroll = (event: UIEvent<HTMLDivElement>) => {
     if (!onLoadMoreSessions || isLoadingSessions || !hasMoreSessions || query.trim()) {
@@ -117,7 +143,10 @@ export function ChatSidebar({
                   <button
                     type="button"
                     aria-current={selected ? 'page' : undefined}
-                    className="flex min-w-0 flex-1 items-center gap-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+                    className={cn(
+                      'flex min-w-0 flex-1 items-center gap-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-primary/60',
+                      onRenameSession && '[@media(pointer:coarse)]:pr-[74px]',
+                    )}
                     onClick={() => onSelectSession(session.SessionId)}
                   >
                     <span className="min-w-0 flex-1 truncate text-[13px]">
@@ -140,7 +169,10 @@ export function ChatSidebar({
                       </span>
                     ) : null}
                   </button>
-                  <div className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center justify-end gap-0.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
+                  <div className={cn(
+                    'absolute right-1 top-1/2 flex -translate-y-1/2 items-center justify-end gap-0.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100',
+                    onRenameSession && '[@media(pointer:coarse)]:opacity-100',
+                  )}>
                     <button
                       type="button"
                       onClick={(event) => onTogglePinSession(session.SessionId, event)}
@@ -153,6 +185,21 @@ export function ChatSidebar({
                     >
                       {pinned ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
                     </button>
+                    {onRenameSession && (
+                      <button
+                        type="button"
+                        aria-label="重命名会话"
+                        title="重命名会话"
+                        className="flex h-6 w-6 items-center justify-center rounded-md text-sidebar-text-muted hover:bg-sidebar-active hover:text-sidebar-text"
+                        onClick={() => {
+                          setRenameTitle(session.Title || '');
+                          setRenameError('');
+                          setRenameTarget(session.SessionId);
+                        }}
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={(event) => onDeleteSession(session.SessionId, event)}
@@ -178,6 +225,41 @@ export function ChatSidebar({
           ) : null}
         </div>
       </div>
+
+      <Dialog open={renameTarget !== null} onOpenChange={(open) => {
+        if (!open && !renaming) setRenameTarget(null);
+      }}>
+        <DialogContent portalContainer={overlayContainer} className="w-[calc(100%-2rem)] max-w-md rounded-lg">
+          <DialogHeader>
+            <DialogTitle>重命名会话</DialogTitle>
+            <DialogDescription className="sr-only">修改历史记录中显示的名称。</DialogDescription>
+          </DialogHeader>
+          <form className="space-y-4" onSubmit={(event) => {
+            event.preventDefault();
+            void saveTitle();
+          }}>
+            <label className="block space-y-1.5">
+              <span className="text-sm font-medium">会话名称</span>
+              <Input
+                value={renameTitle}
+                placeholder="输入新名称"
+                maxLength={200}
+                disabled={renaming}
+                onChange={(event) => setRenameTitle(event.target.value)}
+              />
+            </label>
+            {renameError && <p role="alert" className="text-sm text-destructive">{renameError}</p>}
+            <DialogFooter>
+              <Button type="button" variant="outline" disabled={renaming} onClick={() => setRenameTarget(null)}>
+                取消
+              </Button>
+              <Button type="submit" disabled={renaming || !renameTitle.trim()}>
+                {renaming ? '保存中' : '保存'}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
 
       <div className="border-t border-black/[0.06] px-4 py-3 text-center dark:border-white/[0.08]">
         <div className="text-[10px] font-medium tracking-[0.14em] text-sidebar-text-muted">
