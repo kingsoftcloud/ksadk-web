@@ -152,6 +152,7 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
     adoptCreatedSession,
     waitForPendingSessionCreation,
     deleteSession,
+    renameSession,
     currentSessionIdRef,
     agentIdRef,
     runSubscriptionAbortRef,
@@ -455,6 +456,7 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
         uiCapabilities={uiCapabilities}
         createNewSession={createNewSession}
         deleteSession={deleteSession}
+        renameSession={uiCapabilities.SessionRename ? renameSession : undefined}
         loadSession={loadSession}
         loadMoreSessions={loadMoreSessions}
       />

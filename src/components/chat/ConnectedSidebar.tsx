@@ -14,6 +14,7 @@ type ConnectedSidebarProps = {
   uiCapabilities: UiCapabilities;
   createNewSession: () => void;
   deleteSession: (sessionId: string) => void;
+  renameSession?: (sessionId: string, title: string) => Promise<void>;
   loadSession: (sessionId: string) => void;
   loadMoreSessions?: () => void;
 };
@@ -22,6 +23,7 @@ export function ConnectedSidebar({
   uiCapabilities,
   createNewSession,
   deleteSession,
+  renameSession,
   loadSession,
   loadMoreSessions,
 }: ConnectedSidebarProps) {
@@ -57,6 +59,7 @@ export function ConnectedSidebar({
           currentSessionId={currentSessionId}
           onCreateNewSession={createNewSession}
           onSelectSession={loadSession}
+          onRenameSession={renameSession}
           onDeleteSession={(sessionId, event) => {
             event.stopPropagation();
             deleteSession(sessionId);
@@ -102,6 +105,7 @@ export function ConnectedSidebar({
             useUIStore.getState().setMobileSidebarOpen(false);
             loadSession(sessionId);
           }}
+          onRenameSession={renameSession}
           onDeleteSession={(sessionId, event) => {
             event.stopPropagation();
             deleteSession(sessionId);

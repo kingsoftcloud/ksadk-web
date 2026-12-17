@@ -20,6 +20,11 @@ export interface ApiFacade {
     Deleted?: boolean;
     RuntimeSync?: string;
   }>;
+  renameSession?(agentId: string, sessionId: string, title: string): Promise<{
+    SessionId: string;
+    Title: string;
+    TitleSource: 'manual';
+  }>;
   getSession(sessionId: string, opts?: { signal?: AbortSignal }): Promise<{
     SessionId: string;
     AgentId?: string;
