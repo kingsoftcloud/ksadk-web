@@ -2054,16 +2054,16 @@ export class RunEngineImpl implements RunEngine {
         this.emit({ type: 'compaction', phase: action.phase, trigger: action.trigger, compactedUntilSeqId: action.compactedUntilSeqId });
         break;
       case 'a2ui_surface_begin':
-        this.emit({ type: 'a2ui_surface_begin', surfaceId: action.surfaceId, surface: action.surface });
+        this.emit({ type: 'a2ui_surface_begin', runId: this.invocationId || messageId, surfaceId: action.surfaceId, surface: action.surface });
         break;
       case 'a2ui_surface_update':
-        this.emit({ type: 'a2ui_surface_update', surfaceId: action.surfaceId, surface: action.surface });
+        this.emit({ type: 'a2ui_surface_update', runId: this.invocationId || messageId, surfaceId: action.surfaceId, surface: action.surface });
         break;
       case 'a2ui_surface_end':
-        this.emit({ type: 'a2ui_surface_end', surfaceId: action.surfaceId });
+        this.emit({ type: 'a2ui_surface_end', runId: this.invocationId || messageId, surfaceId: action.surfaceId });
         break;
       case 'a2ui_interaction':
-        this.emit({ type: 'a2ui_interaction', surfaceId: action.surfaceId, interactionId: action.interactionId, kind: action.kind, inputSchema: action.inputSchema });
+        this.emit({ type: 'a2ui_interaction', runId: this.invocationId || messageId, surfaceId: action.surfaceId, interactionId: action.interactionId, kind: action.kind, inputSchema: action.inputSchema });
         break;
     }
   }

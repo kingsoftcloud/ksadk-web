@@ -1,6 +1,7 @@
 import { restoreResponsesRow } from '../../utils/transcript-order.js';
 import type { RunEvent } from './types.js';
 import { mergeA2uiActivity } from '../a2ui/history.js';
+import { surfaceOperations } from '../a2ui/legacy-surface.js';
 import { findA2uiActivityOwner } from '../a2ui/transcript.js';
 import {
   appendThinkingBlock,
@@ -765,70 +766,32 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
       break;
     }
 
-    case 'a2ui_surface_begin': {
-      const msgId = `a2ui-${event.surfaceId}`;
-      useMessageStore.getState().patchMessages((prev) => {
-        const without = prev.filter((m) => m.id !== msgId);
-        return [
-          ...without,
-          {
-            id: msgId,
-            role: 'a2ui' as const,
-            content: '',
-            timestamp: Date.now(),
-            a2ui: {
-              surfaceId: event.surfaceId,
-              surface: event.surface,
-            },
-          },
-        ];
-      });
-      break;
-    }
-
-    case 'a2ui_surface_update': {
-      const msgId = `a2ui-${event.surfaceId}`;
-      useMessageStore.getState().patchMessages((prev) =>
-        prev.map((m) =>
-          m.id === msgId && m.a2ui
-            ? { ...m, a2ui: { ...m.a2ui, surface: event.surface } }
-            : m,
-        ),
-      );
-      break;
-    }
-
-    case 'a2ui_surface_end': {
-      const msgId = `a2ui-${event.surfaceId}`;
-      useMessageStore.getState().patchMessages((prev) =>
-        prev.map((m) =>
-          m.id === msgId && m.a2ui
-            ? { ...m, a2ui: { ...m.a2ui, ended: true } }
-            : m,
-        ),
-      );
-      break;
-    }
-
+    case 'a2ui_surface_begin':
+    case 'a2ui_surface_update':
+    case 'a2ui_surface_end':
     case 'a2ui_interaction': {
-      const msgId = `a2ui-${event.surfaceId}`;
-      useMessageStore.getState().patchMessages((prev) =>
-        prev.map((m) =>
-          m.id === msgId && m.a2ui
-            ? {
-                ...m,
-                a2ui: {
-                  ...m.a2ui,
-                  pendingInteraction: {
-                    interactionId: event.interactionId,
-                    kind: event.kind,
-                    inputSchema: event.inputSchema,
-                  },
-                },
-              }
-            : m,
-        ),
-      );
+      if (!event.surfaceId) break;
+      const { runId, surfaceId } = event;
+      const id = runId ? `a2ui-${JSON.stringify([runId, surfaceId])}` : `a2ui-${surfaceId}`;
+      useMessageStore.getState().patchMessages(prev => {
+        const old = prev.find(row => row.id === id);
+        if (event.type === 'a2ui_interaction') {
+          if (!old?.a2ui) return prev;
+          const pendingInteraction = { interactionId: event.interactionId, kind: event.kind, inputSchema: event.inputSchema };
+          return prev.map(row => row === old ? { ...row, a2ui: { ...old.a2ui!, pendingInteraction } } : row);
+        }
+        if (event.type === 'a2ui_surface_end') return prev.filter(row => row !== old);
+        const begin = event.type === 'a2ui_surface_begin';
+        if (!begin && !old) return prev;
+        const messages = surfaceOperations(begin ? 'begin' : 'update', surfaceId, event.surface);
+        const next: Message = {
+          ...old, id, role: 'a2ui', content: '', timestamp: old?.timestamp ?? Date.now(),
+          ...(runId ? { invocationId: runId } : {}),
+          a2ui: { ...old?.a2ui, surfaceId, surface: event.surface },
+          aguiActivity: mergeA2uiActivity(begin ? undefined : old?.aguiActivity, { surfaceId, runId, messages }),
+        };
+        return old ? prev.map(row => row === old ? next : row) : [...prev, next];
+      });
       break;
     }
 

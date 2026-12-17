@@ -570,7 +570,7 @@ export function normalizeResponsesStreamEvent({ eventName, data, state }) {
     'response.a2ui.createSurface', 'a2ui.createSurface', 'createSurface',
   ]);
   if (surfaceBeginTypes.has(eventType)) {
-    const surface = data?.surface && typeof data.surface === 'object' ? data.surface : {};
+    const surface = data?.surface && typeof data.surface === 'object' ? data.surface : data || {};
     return [{
       type: 'a2ui_surface_begin',
       surfaceId: String(data?.surface_id || data?.surfaceId || surface.surface_id || surface.surfaceId || ''),
@@ -583,7 +583,7 @@ export function normalizeResponsesStreamEvent({ eventName, data, state }) {
     'response.a2ui.updateComponents', 'a2ui.updateComponents', 'updateComponents',
   ]);
   if (surfaceUpdateTypes.has(eventType)) {
-    const surface = data?.surface && typeof data.surface === 'object' ? data.surface : {};
+    const surface = data?.surface && typeof data.surface === 'object' ? data.surface : data || {};
     return [{
       type: 'a2ui_surface_update',
       surfaceId: String(data?.surface_id || data?.surfaceId || surface.surface_id || surface.surfaceId || ''),

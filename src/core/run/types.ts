@@ -91,10 +91,10 @@ export type RunEvent =
   | { type: 'terminal'; status: string; sessionId?: string | null }
   | { type: 'stream_event'; transcriptOwned?: boolean; event: import('../../types/session-events.js').SessionEventRecord; sessionId?: string | null }
   | { type: 'conversation_snapshot'; result: ConversationStreamResult; sessionId?: string | null; optimisticMessageId?: string; replacesInvocationId?: string; countEvent?: boolean }
-  | { type: 'a2ui_surface_begin'; surfaceId: string; surface: import('../stream/types.js').A2UISurface; sessionId?: string | null }
-  | { type: 'a2ui_surface_update'; surfaceId: string; surface: import('../stream/types.js').A2UISurface; sessionId?: string | null }
-  | { type: 'a2ui_surface_end'; surfaceId: string; sessionId?: string | null }
-  | { type: 'a2ui_interaction'; surfaceId: string; interactionId: string; kind: string; inputSchema: Record<string, unknown>; sessionId?: string | null }
+  | { type: 'a2ui_surface_begin'; surfaceId: string; surface: import('../stream/types.js').A2UISurface; runId?: string; sessionId?: string | null }
+  | { type: 'a2ui_surface_update'; surfaceId: string; surface: import('../stream/types.js').A2UISurface; runId?: string; sessionId?: string | null }
+  | { type: 'a2ui_surface_end'; surfaceId: string; runId?: string; sessionId?: string | null }
+  | { type: 'a2ui_interaction'; surfaceId: string; interactionId: string; kind: string; inputSchema: Record<string, unknown>; runId?: string; sessionId?: string | null }
   | {
       type: 'agui_activity';
       /** Original logical run, distinct from a resume request's wire run id. */

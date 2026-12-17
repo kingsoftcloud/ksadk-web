@@ -6,7 +6,7 @@ import type { ApiFacade } from '../core/api/types.js';
 import { mapBackendMessage, mapBackendMessages } from './messages.js';
 import { buildMessagesFromSessionEvents } from './session-events.js';
 import { persistedRuntimeFrame, rebuildPersistedSessionHistory } from './persisted-session-history.js';
-import manifest from '../core/a2ui/assets/manifest.json';
+import { surfaceOperations } from '../core/a2ui/legacy-surface.js';
 import { KernelRunEventTranslator } from '../core/stream/kernel-events.js';
 import { coalesceHistoryToolCalls } from './history-tool-facts.js';
 import { orderTranscript } from './transcript-order.js';
@@ -112,22 +112,6 @@ function legacyApprovalRows(events: SessionEventRecord[]): Message[] {
   });
 }
 
-function componentList(raw: unknown): Record<string, unknown>[] {
-  const entries: Record<string, unknown>[] = [];
-  function append(rawComponent: unknown): string {
-    const node = object(rawComponent);
-    const id = String(node.id || node.component_id || '');
-    const component = String(node.component || node.type || '');
-    if (!id || !component) return '';
-    const props = object(node.props);
-    const children = Array.isArray(node.children) ? node.children.map(append).filter(Boolean) : [];
-    entries.push({ id, component, ...props, ...(children.length && !props.children && !props.child ? { children } : {}) });
-    return id;
-  }
-  if (Array.isArray(raw)) raw.forEach(append);
-  return entries;
-}
-
 function legacyActivityRows(events: SessionEventRecord[]): Message[] {
   const messages = events.flatMap(event => {
     if (!event.EventType?.startsWith('a2ui.surface.')) return [];
@@ -135,18 +119,9 @@ function legacyActivityRows(events: SessionEventRecord[]): Message[] {
     const payload = Object.keys(object(content.payload)).length ? object(content.payload) : content;
     const surfaceId = String(payload.surfaceId || payload.surface_id || '');
     if (!surfaceId) return [];
-    const explicit = payload.operations || payload.a2ui_operations;
-    const surface = payload.surface ? object(payload.surface) : payload;
-    const components = componentList(surface.components);
-    const data = surface.data_model ?? surface.dataModel;
-    const ops = Array.isArray(explicit) ? explicit : event.EventType === 'a2ui.surface.end'
-      ? [{ version: 'v0.9', deleteSurface: { surfaceId } }]
-      : [
-          ...(event.EventType === 'a2ui.surface.begin' ? [{ version: 'v0.9', createSurface: { surfaceId,
-            catalogId: surface.catalog_id || surface.catalogId || manifest.catalog_id } }] : []),
-          ...(components.length ? [{ version: 'v0.9', updateComponents: { surfaceId, components } }] : []),
-          ...(data === undefined ? [] : [{ version: 'v0.9', updateDataModel: { surfaceId, path: '/', value: data } }]),
-        ];
+    const phase = event.EventType === 'a2ui.surface.begin' ? 'begin'
+      : event.EventType === 'a2ui.surface.end' ? 'end' : 'update';
+    const ops = surfaceOperations(phase, surfaceId, payload);
     if (!ops.length) return [];
     return [{ MessageId: event.EventId, Role: 'assistant', SeqId: event.SeqId, Timestamp: event.Timestamp,
       InvocationId: event.InvocationId, Activities: [{ SurfaceId: surfaceId,

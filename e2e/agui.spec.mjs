@@ -522,3 +522,62 @@ for (const action of ['reload', 'stop']) {
     expect(fixture.runAgent).toBe(0);
   });
 }
+
+for (const protocol of ['ag-ui', 'responses']) {
+  test(`keeps the last valid form and recovers after an oversized live card on ${protocol}`, async ({ page }) => {
+    const settings = bootstrap();
+    settings.HostedChat.PreferredTransport = protocol;
+    settings.HostedChat.Transports = settings.HostedChat.Transports.filter(t => t.Protocol === protocol);
+    settings.HostedChat.Transports[0].Capabilities.A2UI = true;
+    await installFixture(page, settings);
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.name));
+    const agui = protocol === 'ag-ui';
+    const sizes = [200, 201, 1];
+    let sent = 0;
+    await page.route(agui ? '**/agentengine/agui' : '**/agentengine/api/v1/RunAgent', async route => {
+      const n = sizes[sent++];
+      const { runId } = route.request().postDataJSON();
+      const surfaceId = 's' + n;
+      const messageId = 'm' + n;
+      const text = '完成核对 ' + n;
+      const catalogId = 'a2ui.org/catalogs/basic/v1.0';
+      const components = [{ id: 'root', component: 'Form', title: '核对单',
+        fields: Array.from({ length: n }, (_, i) => ({ name: 'f' + i, label: '字段' + i })) }];
+      const events = agui ? [
+        { type: 'RUN_STARTED', threadId: SESSION_ID, runId },
+        { type: 'TEXT_MESSAGE_START', messageId, role: 'assistant' },
+        { type: 'TEXT_MESSAGE_CONTENT', messageId, delta: text },
+        { type: 'ACTIVITY_SNAPSHOT', messageId: 'card' + n, activityType: 'a2ui-surface',
+          content: { surfaceId, a2ui_operations: [
+            { version: 'v0.9', createSurface: { surfaceId, catalogId } },
+            { version: 'v0.9', updateComponents: { surfaceId, components } },
+          ] } },
+        { type: 'TEXT_MESSAGE_END', messageId },
+        { type: 'RUN_FINISHED', threadId: SESSION_ID, runId, outcome: { type: 'success' } },
+      ] : [
+        { type: 'response.created', response: { id: messageId } },
+        { type: 'response.output_text.done', output_index: 0, item_id: messageId, text },
+        { type: 'a2ui.surface.begin', surface_id: surfaceId, surface: {
+          surface_id: surfaceId, catalog_id: catalogId, components, data_model: {},
+        } },
+        { type: 'response.completed', response: { id: messageId, status: 'completed', output_text: text } },
+      ];
+      await route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse(events) });
+    });
+    await page.goto('/');
+    const editor = page.locator('[data-slot=composer-form] textarea').first();
+    const box = page.locator('[data-slot=message-list]').first();
+    for (const n of sizes) {
+      await editor.fill('核对 ' + n);
+      await editor.press('Enter');
+      await expect(box).toContainText('完成核对 ' + n);
+      if (n === 201) await expect(box).toContainText('未通过兼容目录校验');
+      const fields = box.locator('form input, form textarea');
+      await expect(fields).toHaveCount(n === 1 ? 201 : 200);
+      if (!agui) await expect(fields.first()).toBeDisabled();
+    }
+    expect(sent).toBe(3);
+    expect(errors).toHaveLength(0);
+  });
+}

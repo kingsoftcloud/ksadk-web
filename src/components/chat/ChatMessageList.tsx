@@ -822,9 +822,9 @@ const ChatMessage = memo(function ChatMessage({
       <A2UIActivityMessage
         surfaceId={message.aguiActivity.surfaceId}
         messages={message.aguiActivity.messages}
-        disabled={Boolean(message.aguiActivity.interactionId || bound)}
+        disabled={Boolean(message.a2ui || message.aguiActivity.interactionId || bound)}
         boundInteraction={bound}
-        onAction={onSubmitAguiAction}
+        onAction={message.a2ui ? undefined : onSubmitAguiAction}
       />
     );
   }
