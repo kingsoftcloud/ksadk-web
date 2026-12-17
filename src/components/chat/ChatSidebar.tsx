@@ -15,6 +15,7 @@ import type { Session } from './types';
 
 type ChatSidebarProps = {
   sessions: Session[];
+  overlayContainer?: HTMLElement | null;
   currentSessionId: string | null;
   onCreateNewSession: () => void;
   headerAction?: ReactNode;
@@ -32,6 +33,7 @@ type ChatSidebarProps = {
 
 export function ChatSidebar({
   sessions,
+  overlayContainer,
   currentSessionId,
   onCreateNewSession,
   headerAction,
@@ -227,23 +229,25 @@ export function ChatSidebar({
       <Dialog open={renameTarget !== null} onOpenChange={(open) => {
         if (!open && !renaming) setRenameTarget(null);
       }}>
-        <DialogContent>
+        <DialogContent portalContainer={overlayContainer} className="w-[calc(100%-2rem)] max-w-md rounded-lg">
           <DialogHeader>
             <DialogTitle>重命名会话</DialogTitle>
-            <DialogDescription>输入新的会话名称。</DialogDescription>
+            <DialogDescription className="sr-only">修改历史记录中显示的名称。</DialogDescription>
           </DialogHeader>
           <form className="space-y-4" onSubmit={(event) => {
             event.preventDefault();
             void saveTitle();
           }}>
-            <Input
-              aria-label="会话名称"
-              value={renameTitle}
-              placeholder="会话名称"
-              maxLength={200}
-              disabled={renaming}
-              onChange={(event) => setRenameTitle(event.target.value)}
-            />
+            <label className="block space-y-1.5">
+              <span className="text-sm font-medium">会话名称</span>
+              <Input
+                value={renameTitle}
+                placeholder="输入新名称"
+                maxLength={200}
+                disabled={renaming}
+                onChange={(event) => setRenameTitle(event.target.value)}
+              />
+            </label>
             {renameError && <p role="alert" className="text-sm text-destructive">{renameError}</p>}
             <DialogFooter>
               <Button type="button" variant="outline" disabled={renaming} onClick={() => setRenameTarget(null)}>
