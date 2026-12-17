@@ -888,12 +888,14 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
               }
               if (!status || statusController.signal.aborted || !isStillCurrentSession()) return { session: {} };
               const state = status.active_run_state;
-              const active = state === 'running' || state === 'pending';
+              // A submitted approval can still be waiting when the user switches back.
+              // Preserve its run ID so followingSubmission can match the durable receipt.
+              const active = state === 'running' || state === 'pending' || state === 'waiting';
               const seq = status.extensions.session_event_seq;
               return {
                 session: active && status.active_run_id ? {
                   ActiveInvocationId: status.active_run_id,
-                  ActiveRunStatus: state === 'pending' ? 'starting' : 'running',
+                  ActiveRunStatus: state === 'pending' ? 'starting' : state,
                 } : {},
                 kernelSeq: typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 ? seq : undefined,
               };
