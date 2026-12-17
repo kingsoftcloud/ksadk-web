@@ -127,6 +127,7 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
   const apiFormats = useBootstrapStore((s: BootstrapStore) => s.apiFormats) as RuntimeApiFormat[];
   const uiCapabilities = useBootstrapStore((s: BootstrapStore) => s.capabilities) as UiCapabilities;
   const artifactVisible = useArtifactStore((s: ArtifactStore) => s.visible && Boolean(s.content));
+  const [sidebarOverlayContainer, setSidebarOverlayContainer] = useState<HTMLDivElement | null>(null);
   const queuedDraftRef = useRef<Array<{
     text: string;
     attachments: File[];
@@ -152,6 +153,7 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
     adoptCreatedSession,
     waitForPendingSessionCreation,
     deleteSession,
+    renameSession,
     currentSessionIdRef,
     agentIdRef,
     runSubscriptionAbortRef,
@@ -453,8 +455,10 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
       <div className="fixed inset-0 flex h-[var(--app-height)] min-h-[var(--app-height)] overflow-hidden bg-white font-sans text-slate-800 dark:bg-slate-900 dark:text-slate-200">
       <ConnectedSidebar
         uiCapabilities={uiCapabilities}
+        overlayContainer={sidebarOverlayContainer}
         createNewSession={createNewSession}
         deleteSession={deleteSession}
+        renameSession={uiCapabilities.SessionRename ? renameSession : undefined}
         loadSession={loadSession}
         loadMoreSessions={loadMoreSessions}
       />
@@ -590,6 +594,8 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
         </Suspense>
       ) : null}
       </div>
+      {/* Keep portalled sidebar controls inside the embedded stylesheet scope. */}
+      <div ref={setSidebarOverlayContainer} />
     </div>
   );
 

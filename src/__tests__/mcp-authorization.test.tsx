@@ -18,6 +18,20 @@ const snapshot = { schema: 'mcp.authorization/v1' as const, capability_digest: c
   deadline: 100, scopes: ['mcp:read'], allowed_actions: ['open', 'cancel', 'query'], requires_resume: true };
 const frame = { family: 'control', session_id: 'session', run_id: 'run', seq: 10, event_type: 'mcp.authorization.requested', payload: snapshot };
 describe('MCP authorization extension', () => {
+  it('keeps the selected wait in place when polling or retrying one of two cards', () => {
+    const store = new InteractionStore();
+    const update = (id: string, revision: number, status: string, time: string) => {
+      const item = authorizationInteraction({ ...snapshot, wait_id: id, revision, status }, 'session')!;
+      store.upsert({ ...item, createdAt: time });
+    };
+    update('a', 1, 'awaiting_authorization', '01');
+    update('b', 1, 'awaiting_authorization', '02');
+    for (const [index, status] of ['authorization_failed', 'authorization_failed', 'awaiting_authorization'].entries()) {
+      update('a', index === 2 ? 3 : 2, status, '0' + (index + 3));
+      expect(store.listPending('session').map(item => item.interactionId)).toEqual(['a', 'b']);
+      expect(store.get('session', 'a')?.extensions.mcpAuthorization).toMatchObject({ status });
+    }
+  });
   it('keeps credential reuse facts without creating a user task, live or replayed', () => {
     const store = new InteractionStore();
     for (const [index, status] of ['credential_ready', 'connecting', 'resumed'].entries()) {

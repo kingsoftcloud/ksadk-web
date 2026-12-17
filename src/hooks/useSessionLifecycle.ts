@@ -1577,6 +1577,18 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     return currentSessionIdRef.current;
   }, []);
 
+  const renameSession = useCallback(async (sessionId: string, title: string) => {
+    if (!api.renameSession) throw new Error('当前连接不支持修改会话名称');
+    const renamed = await api.renameSession(agentId, sessionId, title);
+    if (useBootstrapStore.getState().agentId !== agentId) return;
+    const store = useSessionStore.getState();
+    const current = store.sessions.find(session => session.SessionId === sessionId);
+    if (current) {
+      // Only replace title fields. The response may contain older run state.
+      store.upsertSessions([{ ...current, Title: renamed.Title, TitleSource: renamed.TitleSource }]);
+    }
+  }, [agentId, api]);
+
   const deleteSession = useCallback(
     async (sessionId: string) => {
       try {
@@ -1991,6 +2003,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     adoptCreatedSession,
     waitForPendingSessionCreation,
     deleteSession,
+    renameSession,
     currentSessionIdRef,
     agentIdRef,
     runSubscriptionAbortRef,

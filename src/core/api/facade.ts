@@ -75,6 +75,16 @@ export class ApiFacadeImpl implements ApiFacade {
     );
   }
 
+  async renameSession(agentId: string, sessionId: string, title: string) {
+    const { Session } = await this.client.postJsonAction<{
+      Session?: Awaited<ReturnType<NonNullable<ApiFacade['renameSession']>>>;
+    }>('UpdateSession', { AgentId: agentId, SessionId: sessionId, Title: title });
+    if (Session?.SessionId !== sessionId || Session.Title !== title || Session.TitleSource !== 'manual') {
+      throw new Error('服务端未确认会话名称已保存');
+    }
+    return Session;
+  }
+
   async getSession(sessionId: string, opts?: { signal?: AbortSignal }) {
     const data = await this.client.postJsonAction<{ Session: Awaited<ReturnType<ApiFacade['getSession']>> }>(
       'GetSession',

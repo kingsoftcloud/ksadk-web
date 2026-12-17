@@ -51,6 +51,7 @@ export type UiCapabilities = {
   ResumeRun?: boolean;
   MCP?: boolean;
   HostedRuntime?: boolean;
+  SessionRename?: boolean;
   HostedChat: {
     Enabled: boolean;
     ApiFormats: RuntimeApiFormat[];

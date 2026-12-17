@@ -19,7 +19,7 @@ const reasons: Record<string, string> = {
   OAUTH_DISCOVERY_FAILED: '暂时无法获取 MCP 授权信息，请稍后重试。',
   OAUTH_ISSUER_MISMATCH: '授权服务信息不一致，平台未接受此次授权。',
   OAUTH_UNEXPECTED_SCOPE: '授权范围与 Agent 声明不一致，请开发者检查配置。',
-  INSUFFICIENT_SCOPE: '授权范围不足，请开发者检查申请的权限。',
+  INSUFFICIENT_SCOPE: '授权范围不足，请重新授权并勾选所需权限。',
   BUSINESS_PERMISSION_DENIED: '当前账号没有执行该业务操作的权限。',
   ACCOUNT_AUTHORIZATION_DENIED: 'IAM 拒绝了当前账号的授权，请检查账号权限。',
   AUTHORIZATION_DENIED: '你已拒绝授权，可以重新授权或取消任务。',

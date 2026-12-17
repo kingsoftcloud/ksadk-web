@@ -12,16 +12,20 @@ import { sessionTitle } from '../../utils/session-helpers.js';
 
 type ConnectedSidebarProps = {
   uiCapabilities: UiCapabilities;
+  overlayContainer: HTMLElement | null;
   createNewSession: () => void;
   deleteSession: (sessionId: string) => void;
+  renameSession?: (sessionId: string, title: string) => Promise<void>;
   loadSession: (sessionId: string) => void;
   loadMoreSessions?: () => void;
 };
 
 export function ConnectedSidebar({
   uiCapabilities,
+  overlayContainer,
   createNewSession,
   deleteSession,
+  renameSession,
   loadSession,
   loadMoreSessions,
 }: ConnectedSidebarProps) {
@@ -54,9 +58,11 @@ export function ConnectedSidebar({
       >
         <ChatSidebar
           sessions={sessions}
+          overlayContainer={overlayContainer}
           currentSessionId={currentSessionId}
           onCreateNewSession={createNewSession}
           onSelectSession={loadSession}
+          onRenameSession={renameSession}
           onDeleteSession={(sessionId, event) => {
             event.stopPropagation();
             deleteSession(sessionId);
@@ -79,6 +85,7 @@ export function ConnectedSidebar({
     <Sheet open={mobileSidebarOpen} onOpenChange={(v) => useUIStore.getState().setMobileSidebarOpen(v)}>
       <SheetContent
         side="left"
+        portalContainer={overlayContainer}
         showCloseButton={false}
         className="w-[88vw] max-w-sm border-slate-200 bg-slate-50 p-0 dark:border-slate-800 dark:bg-slate-950"
       >
@@ -94,6 +101,7 @@ export function ConnectedSidebar({
             </SheetClose>
           )}
           sessions={sessions}
+          overlayContainer={overlayContainer}
           currentSessionId={currentSessionId}
           onCreateNewSession={createNewSession}
           onSelectSession={(sessionId) => {
@@ -102,6 +110,7 @@ export function ConnectedSidebar({
             useUIStore.getState().setMobileSidebarOpen(false);
             loadSession(sessionId);
           }}
+          onRenameSession={renameSession}
           onDeleteSession={(sessionId, event) => {
             event.stopPropagation();
             deleteSession(sessionId);

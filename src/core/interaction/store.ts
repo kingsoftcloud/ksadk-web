@@ -163,7 +163,12 @@ export class InteractionStore {
       };
       event = { type: 'interaction_resolved', interaction: next };
     } else {
+      // Polling must not reorder OAuth cards. Changing the active card remounts
+      // it and immediately starts another status request.
       next = { ...existing, ...interaction };
+      if (existing.extensions.mcpAuthorization && interaction.extensions.mcpAuthorization) {
+        next.createdAt = existing.createdAt;
+      }
       event = { type: 'interaction_updated', interaction: next };
     }
 
