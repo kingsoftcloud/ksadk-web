@@ -115,8 +115,29 @@ export function updateTextItem(
   operation: 'text_delta' | 'text_replace' | 'text_final',
 ): { blocks: ProcessingBlock[]; content: string } {
   const blocks = finalizeOpenThinkingBlocks(current ?? []);
-  let index = blocks.findIndex(block => block.type === 'text' && block.itemId === itemId);
+  const matches = (block: ProcessingBlock): block is TextBlock =>
+    block.type === 'text' && block.itemId === itemId;
   const last = blocks.at(-1);
+  let index = blocks.findLastIndex(matches);
+  if (operation === 'text_delta' && index >= 0 && index < blocks.length - 1
+    && blocks.slice(index + 1).some(block => block.type !== 'text')) {
+    // The bridge can keep a single message ID across multiple tool calls.
+    // A new delta belongs after the intervening tool or reasoning block.
+    index = -1;
+  }
+  if (operation !== 'text_delta' && index >= 0 && blocks.findIndex(matches) !== index) {
+    // Reconcile the snapshot against this item's fragments only. Do not
+    // move their text across tools or edit messages with a different ID.
+    const fragments = replaceTextBlocks(blocks.filter(matches), text).filter(matches);
+    let offset = 0;
+    const next = blocks.map(block => {
+      if (!matches(block)) return block;
+      const fragment = fragments[offset++];
+      return { ...block, content: fragment.content,
+        status: operation === 'text_final' ? 'done' as const : 'streaming' as const };
+    });
+    return { blocks: next, content: next.filter(b => b.type === 'text').map(b => b.content).join('') };
+  }
   // Some bridges omit identity on a partial delta, then seal the item by ID.
   if (index < 0 && operation !== 'text_delta' && last?.type === 'text'
     && last.itemId == null && last.status === 'streaming' && text.startsWith(last.content)) {
