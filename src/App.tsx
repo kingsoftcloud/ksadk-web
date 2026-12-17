@@ -1,3 +1,4 @@
+import { HostedDrafts, hostedDraftKey } from './core/conversation/hosted-drafts.js';
 import React, { Suspense, useCallback, useEffect, useRef, useState, useMemo } from 'react';
 import { AgentAuthorizationBoundary, AgentAuthorizationLoading } from './components/AgentAuthorizationBoundary.js';
 import { createScopedAgentBlockActions } from './core/conversation/scoped-cancel.js';
@@ -105,6 +106,9 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
   const api = apiAdapter || apiFacade;
   const agentId = useBootstrapStore((s: BootstrapStore) => s.agentId);
   const currentSessionId = useSessionStore((s: SessionStore) => s.currentSessionId);
+  const [hostedDrafts] = useState(() => new HostedDrafts());
+  const draftKey = hostedDraftKey(agentId, currentSessionId);
+  const hasDraftFiles = useUIStore(s => s.attachments.length > 0);
   const isStreaming = useStreamingStore((s: StreamingStore) => s.isStreaming);
   const sidebarOpen = useUIStore((s: UIStore) => s.sidebarOpen);
   const mobileSidebarOpen = useUIStore((s: UIStore) => s.mobileSidebarOpen);
@@ -158,6 +162,7 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
     agentIdRef,
     runSubscriptionAbortRef,
   } = useSessionLifecycle({
+    hostedDrafts,
     agentId,
     currentSessionId,
     isMobile,
@@ -197,6 +202,7 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
     submitAguiAction,
     respondToAguiApproval,
   } = useRunAgent({
+    hostedDrafts,
     agentId,
     currentSessionId,
     agentFramework,
@@ -533,6 +539,13 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
               interactionRecords={interactionRecords}
             />
         <ConnectedComposer
+          draftKey={draftKey}
+          draftStore={hostedDrafts}
+          headerSlot={!hasDraftFiles && hostedDrafts.needsFiles(draftKey) ? (
+            <p role="status" className="text-xs leading-5 text-text-muted">
+              本机文件无法恢复。请先核对发送记录，如需继续，请重新选择附件。
+            </p>
+          ) : undefined}
           onCompactContext={uiCapabilities.ContextCompaction && api.compactSession ? async () => {
             if (!currentSessionId || !api.compactSession) return;
             const result = await api.compactSession(agentId, currentSessionId);

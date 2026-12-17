@@ -1,3 +1,4 @@
+import type { HostedDrafts } from '../core/conversation/hosted-drafts.js';
 import { bindSubmittedInput, localSubmittedTurns, mergeHistoryWithLive, orderTranscript, preserveRecoveredUserInput, restoreEarlierTurns, restoreResponsesTranscript } from '../utils/transcript-order.js';
 import { isHistoryPreparing, readPreparedHistory } from '../utils/history-preparation.js';
 import { bootstrapPresentationProfile } from '../core/conversation/agent.js';
@@ -310,6 +311,7 @@ function terminalActivityForRunEvent(event: SessionEventRecord): {
 }
 
 type SessionLifecycleContext = {
+  hostedDrafts?: HostedDrafts;
   agentId: string;
   currentSessionId: string | null;
   isMobile: boolean;
@@ -323,6 +325,7 @@ type SessionLifecycleContext = {
 
 export function useSessionLifecycle(ctx: SessionLifecycleContext) {
   const {
+    hostedDrafts,
     agentId,
     api,
     isMobile,
@@ -1473,6 +1476,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
   }, [fetchSessions]);
 
   const adoptCreatedSession = useCallback((newId: string, preserveMessages = false) => {
+    if (!currentSessionIdRef.current) hostedDrafts?.bind(agentIdRef.current, newId);
     localDraftAgentRef.current = null;
     // Responses can announce the existing session on every turn. That is an
     // acknowledgement, not navigation: keep its fixed snapshot and in-flight
@@ -1504,7 +1508,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       useUIStore.getState().setMobileSidebarOpen(false);
       useUIStore.getState().setMobileActionsOpen(false);
     }
-  }, [isMobile]);
+  }, [hostedDrafts, isMobile]);
 
   const startNewConversation = useCallback(() => {
     if (initialDirectoryRef.current) initialDirectoryRef.current.cancelled = true;

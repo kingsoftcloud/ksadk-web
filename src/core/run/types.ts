@@ -147,6 +147,7 @@ export interface RunEngine {
     onCommandAdmitted?: (commandId: string) => void;
     onSessionUpsert?: (sessionId: string) => void;
     /** Legacy Responses HTTP admission, before the output stream finishes. */
+    onAttachmentsPrepared?: () => void;
     onAttachmentFailure?: () => void;
     onDispatchResult?: (accepted: boolean) => void;
     onRecovered?: (sessionId: string, invocationId: string) => void;

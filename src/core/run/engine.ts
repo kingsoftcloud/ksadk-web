@@ -384,6 +384,7 @@ export class RunEngineImpl implements RunEngine {
     onCommandAdmitted?: (commandId: string) => void;
     onSessionUpsert?: (sessionId: string) => void;
     /** Legacy Responses HTTP admission, before the output stream finishes. */
+    onAttachmentsPrepared?: () => void;
     onAttachmentFailure?: () => void;
     onDispatchResult?: (accepted: boolean) => void;
     onRecovered?: (sessionId: string, invocationId: string) => void;
@@ -441,6 +442,7 @@ export class RunEngineImpl implements RunEngine {
             draft,
           );
           signal.throwIfAborted();
+          if (filesPending) draft.onAttachmentsPrepared?.();
           filesPending = false;
           this.setStage('connecting');
           this.emit({
@@ -524,6 +526,7 @@ export class RunEngineImpl implements RunEngine {
         signal.throwIfAborted();
 
         if (useAgui && !hostedTransport?.Endpoint) throw new Error('当前 AG-UI 地址不可用，消息未发送。');
+        if (filesPending) draft.onAttachmentsPrepared?.();
         filesPending = false;
         this.setStage('connecting');
         this.emit({ type: 'activity', phase: '连接运行时', status: 'connecting', countEvent: false });

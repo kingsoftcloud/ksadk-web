@@ -220,12 +220,13 @@ export class DraftStore {
   private readonly drafts = new Map<ConversationId, DraftSession>();
   private readonly conflicts = new Map<ConversationId, DraftConflict>();
   private readonly listeners = new Set<() => void>();
-  private readonly storageKey: string;
+  private readonly storageKey: string | null;
   private readonly maxEntries: number;
   private readonly storageListener?: (event: StorageEvent) => void;
-  constructor(storageKey = 'ksadk.conversation-drafts', maxEntries = 128) {
+  constructor(storageKey: string | null = 'ksadk.conversation-drafts', maxEntries = 128) {
     this.storageKey = storageKey;
     this.maxEntries = Math.max(1, maxEntries);
+    if (storageKey === null) return;
     this.restore();
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       this.storageListener = event => {
@@ -311,6 +312,7 @@ export class DraftStore {
   }
 
   private restore(): void {
+    if (this.storageKey === null) return;
     try {
       const raw = globalThis.localStorage?.getItem(this.storageKey);
       if (!raw) return;
@@ -347,6 +349,7 @@ export class DraftStore {
   }
 
   private persist(): void {
+    if (this.storageKey === null) return;
     try {
       if (!globalThis.localStorage) return;
       const serializable: Record<string, Pick<DraftSession, 'text' | 'revision' | 'updatedAt'>> = {};

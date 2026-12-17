@@ -1,3 +1,4 @@
+import { hostedDraftKey, type HostedDrafts } from '../core/conversation/hosted-drafts.js';
 import { bootstrapPresentationProfile } from '../core/conversation/agent.js';
 import { agentBlockRendererCatalog } from '../core/conversation/renderer-registry.js';
 import { useRef, useCallback, useEffect, useMemo } from 'react';
@@ -54,6 +55,7 @@ type RunAgentContext = {
   waitForPendingSessionCreation?: () => Promise<string | null>;
   /** `null` keeps an embedded host on the legacy action transport. */
   conversationClient?: ConversationClient | null;
+  hostedDrafts?: HostedDrafts;
   outbox?: OutboxStore;
 };
 
@@ -119,6 +121,7 @@ export function useRunAgent(ctx: RunAgentContext) {
     onSessionCreated,
     waitForPendingSessionCreation,
     uiCapabilities,
+    hostedDrafts,
     outbox,
   } = ctx;
 
@@ -318,6 +321,8 @@ export function useRunAgent(ctx: RunAgentContext) {
         placeholderId = appendOptimisticAssistant(draft.optimisticMessageId);
       }
       useStreamingStore.getState().setSessionStreaming(owner.sessionId || owner.conversationId, true);
+      const fileOwner = () => hostedDraftKey(owner.agentId, owner.sessionId);
+      if (draft.attachments.length && responsesInput === undefined) hostedDrafts?.startUpload(fileOwner());
       const accepted = owner.engine.start({
         ...draft,
         sessionId: owner.sessionId,
@@ -343,7 +348,9 @@ export function useRunAgent(ctx: RunAgentContext) {
         },
         onSessionUpsert: () => {},
         onDispatchResult: confirmDispatch,
+        onAttachmentsPrepared: () => hostedDrafts?.finishUpload(fileOwner()),
         onAttachmentFailure: () => {
+          hostedDrafts?.finishUpload(fileOwner(), draft);
           // Preserve a newer draft and never leak files into a different session.
           if (!owner.isVisible()) return;
           useMessageStore.getState().patchMessages(rows => rows.filter(row =>
@@ -384,7 +391,7 @@ export function useRunAgent(ctx: RunAgentContext) {
       return dispatch;
     }
     return started;
-  }, [appendOptimisticAssistant, appendOptimisticMessage, config, ctx.agentIdRef, currentSessionIdRef, drainQueue, getOwner, onRunRecovered, onRunSettled, onSessionCreated, onUserInputBound, outbox, publishQueue, waitForPendingSessionCreation]);
+  }, [appendOptimisticAssistant, appendOptimisticMessage, config, ctx.agentIdRef, currentSessionIdRef, drainQueue, getOwner, hostedDrafts, onRunRecovered, onRunSettled, onSessionCreated, onUserInputBound, outbox, publishQueue, waitForPendingSessionCreation]);
 
   const stopGeneration = useCallback(() => {
     const engine = getEngine(currentSessionIdRef.current);

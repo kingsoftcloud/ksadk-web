@@ -440,3 +440,85 @@ test('retries a partial upload without resending the first same-name file', asyn
     .toEqual(['ae-upload://' + '1'.repeat(32), 'ae-upload://' + '2'.repeat(32)]);
   expect(fixture.runAgent).toBe(0);
 });
+
+test('keeps drafts and failed uploads with their originating session across navigation', async ({ page }) => {
+  const settings = bootstrap();
+  settings.Capabilities.Attachments = true;
+  Object.assign(settings.HostedChat.Transports[0].Capabilities, { InputDocument: true, InputFileReference: true });
+  const fixture = await installFixture(page, settings);
+  const sessions = [SESSION_ID, 'second'].map((SessionId, i) => ({
+    SessionId, AgentId: 'fixture-agent', Title: i ? '验收乙' : '验收甲', TitleSource: 'manual',
+  }));
+  await page.route('**/agentengine/api/v1/ListSessions', route => route.fulfill({
+    json: envelope({ Sessions: sessions, Total: 2, Page: 1, PageSize: 30 }),
+  }));
+  await page.route('**/agentengine/api/v1/GetSession', route => route.fulfill({
+    json: envelope({ Session: sessions.find(s => s.SessionId === route.request().postDataJSON().SessionId) }),
+  }));
+  const upload = new Promise(resolve => page.route('**/agentengine/api/v1/UploadFile', route => resolve(route)));
+  await page.goto('/');
+  const editor = page.locator('textarea[placeholder^="发送消息"]');
+  const file = page.getByRole('button', { name: '移除附件 notes.txt' });
+  const select = title => page.getByRole('complementary').getByText(title, { exact: true }).first().click();
+  await select('验收甲');
+  await editor.fill('未发送的草稿');
+  await page.locator('input[type=file]').setInputFiles({
+    name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('notes'),
+  });
+  await expect(file).toBeVisible();
+  await select('验收乙');
+  await expect(file).toHaveCount(0);
+  await expect(editor).toHaveValue('');
+  await editor.fill('乙的草稿');
+  await select('验收甲');
+  await expect(editor).toHaveValue('未发送的草稿');
+  await expect(file).toBeVisible();
+  await editor.press('Enter');
+  const route = await upload;
+  await select('验收乙');
+  await route.fulfill({ json: envelope({}) });
+  await expect(editor).toHaveValue('乙的草稿');
+  await expect(file).toHaveCount(0);
+  await select('验收甲');
+  await expect(editor).toHaveValue('未发送的草稿');
+  await expect(file).toBeVisible();
+  const storage = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]));
+  expect(storage).not.toMatch(/notes\.txt|未发送的草稿|乙的草稿/);
+  await page.reload();
+  await expect(page.getByText(/请重新选择附件/)).toBeVisible();
+  await expect(file).toHaveCount(0);
+  await select('验收乙');
+  await expect(page.getByText(/请重新选择附件/)).toHaveCount(0);
+  expect(fixture.aguiBodies).toHaveLength(0);
+  expect(fixture.runAgent).toBe(0);
+});
+
+for (const action of ['reload', 'stop']) {
+  test(`never sends a partial message on ${action} during upload`, async ({ page }) => {
+    const settings = bootstrap();
+    settings.Capabilities.Attachments = true;
+    Object.assign(settings.HostedChat.Transports[0].Capabilities, { InputDocument: true, InputFileReference: true });
+    const fixture = await installFixture(page, settings);
+    const upload = new Promise(resolve => page.route('**/agentengine/api/v1/UploadFile', route => resolve(route)));
+    await page.goto('/');
+    const editor = page.locator('textarea[placeholder^="发送消息"]');
+    await editor.fill('处理上传中断');
+    await page.locator('input[type=file]').setInputFiles({
+      name: 'input.txt', mimeType: 'text/plain', buffer: Buffer.from('input'),
+    });
+    await editor.press('Enter');
+    const route = await upload;
+    if (action === 'reload') {
+      await page.reload();
+      await expect(page.getByText(/请重新选择附件/)).toBeVisible();
+      await expect(page.getByRole('button', { name: '移除附件 input.txt' })).toHaveCount(0);
+    } else {
+      await page.locator('button[title="停止生成"],button[title="保留恢复点并结束本次执行"]').first().click();
+      await route.fulfill({ json: envelope({}) });
+      await expect(editor).toHaveValue('处理上传中断');
+      await expect(page.getByRole('button', { name: '移除附件 input.txt' })).toBeVisible();
+    }
+    expect(fixture.aguiBodies).toHaveLength(0);
+    expect(fixture.runAgent).toBe(0);
+  });
+}
