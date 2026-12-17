@@ -3117,3 +3117,50 @@ it.each(['inline', 'reference', 'failure'])('makes one attachment decision befor
   expect(body.messages[0].content).toMatchObject([{ type: 'text', text: 'compare' },
     { type: 'image' }, { type: 'document', source: { type: mode === 'inline' ? 'data' : 'file' } }]);
 });
+
+it.each(['retry', 'remove', 'session', 'agent', 'replaced', 'expired', 'disconnect', 'legacy'])(
+  'limits partial attachment reuse to the failed draft (%s)', async mode => {
+    const calls: Record<string, unknown>[] = [];
+    const api = createApiFacade(calls);
+    const first = new File(['a'], '明细.txt', { type: 'text/plain', lastModified: 123 });
+    const other = new File(['b'], first.name, { type: first.type, lastModified: 123 });
+    const result = (id: string) => ({
+      FileData: { fileUri: 'ae-upload://' + id.repeat(32), displayName: first.name, mimeType: first.type },
+    });
+    const upload = vi.fn(async () => result('b'))
+      .mockResolvedValueOnce(mode === 'legacy'
+        ? { FileData: { ...result('a').FileData, fileUri: 'ksadk-upload://legacy' } }
+        : result('a'))
+      .mockRejectedValueOnce(new Error('upload interrupted'));
+    api.uploadFile = upload;
+    const engine = createRunEngine(api);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000000);
+    async function send(sessionId: string, attachments: File[]) {
+      const onSettled = vi.fn();
+      expect(engine.start({ sessionId, attachments, text: 'compare', onSettled })).toBe(true);
+      await vi.waitFor(() => expect(onSettled).toHaveBeenCalledOnce());
+    }
+    try {
+      await send('session', [first, other]);
+      expect(calls).toHaveLength(0);
+      if (mode === 'expired') now.mockReturnValue(2000000);
+      if (mode === 'agent') engine.updateConfig({ agentId: 'other', apiFormats: ['responses'],
+        agentFramework: '', selectedModel: '', thinkingMode: 'auto' });
+      if (mode === 'disconnect') engine.disconnect();
+      const files = mode === 'remove' ? [first] : mode === 'replaced' ? [other] : [first, other];
+      await send(mode === 'session' ? 'another' : 'session', files);
+      const reused = mode === 'retry' || mode === 'remove';
+      expect(upload).toHaveBeenCalledTimes(2 + files.length - Number(reused));
+      expect(calls).toHaveLength(1);
+      expect(JSON.stringify(calls[0]).includes(result('a').FileData.fileUri)).toBe(reused);
+      if (reused) {
+        await send('session', [first]);
+        expect(upload).toHaveBeenCalledTimes(2 + files.length);
+        expect(JSON.stringify(calls[1])).not.toContain(result('a').FileData.fileUri);
+      }
+    } finally {
+      now.mockRestore();
+      engine.disconnect();
+    }
+  },
+);

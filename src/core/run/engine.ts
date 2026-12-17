@@ -154,7 +154,24 @@ const VALID_TRANSITIONS: Record<RunStage, RunStage[]> = {
   cancelled: ['idle'],
 };
 
+const HOSTED_UPLOAD = /^ae-upload:\/\/[a-f0-9]{32}(?:\.[\p{L}\p{N}_-]{1,32})?$/u;
+const UPLOAD_RETRY_WINDOW_MS = 60_000;
+
+type PartialUpload = {
+  fileUri: string;
+  displayName: string;
+  uploadedAt: number;
+};
+
 export class RunEngineImpl implements RunEngine {
+  // Only the next attempt after a partial failure can reuse a hosted upload.
+  // Never persist references, retain File objects, or match files by metadata.
+  private retryUploads?: {
+    agentId: string;
+    sessionId: string;
+    agui: boolean;
+    entries: WeakMap<File, PartialUpload>;
+  };
   private _stage: RunStage = 'idle';
   private listeners = new Set<(event: RunEvent) => void>();
   private abortController: AbortController | null = null;
@@ -374,6 +391,8 @@ export class RunEngineImpl implements RunEngine {
   }): boolean {
     if (this._stage !== 'idle') return false;
 
+    const previousUploads = this.retryUploads;
+    this.retryUploads = undefined;
     const operationEpoch = ++this.operationEpoch;
     this.abortController = new AbortController();
     const signal = this.abortController.signal;
@@ -498,7 +517,9 @@ export class RunEngineImpl implements RunEngine {
         const useAgui = shouldUseAguiForTurn(hostedTransport, draft.attachments, draft.executionMode, isResponsesResume);
         const { fileParts, aguiParts } = await this.prepareFiles(
           isResponsesResume ? [] : draft.attachments, useAgui,
-          hostedTransport?.Capabilities.InputFileReference === true, signal,
+          hostedTransport?.Capabilities.InputFileReference === true, signal, sessionId,
+          previousUploads?.sessionId === sessionId && previousUploads.agentId === this.config.agentId
+            && previousUploads.agui === useAgui ? previousUploads.entries : undefined,
         );
         signal.throwIfAborted();
 
@@ -832,6 +853,7 @@ export class RunEngineImpl implements RunEngine {
   }
 
   disconnect(): void {
+    this.retryUploads = undefined;
     if (this._stage === 'idle') return;
     this.operationEpoch += 1;
     this.activeResponsesStream = undefined;
@@ -1441,7 +1463,11 @@ export class RunEngineImpl implements RunEngine {
     return parts;
   }
 
-  private async prepareFiles(files: File[], agui: boolean, references: boolean, signal: AbortSignal) {
+  private async prepareFiles(
+    files: File[], agui: boolean, references: boolean, signal: AbortSignal,
+    sessionId: string, previousUploads?: WeakMap<File, PartialUpload>,
+  ) {
+    const entries = new WeakMap<File, PartialUpload>();
     const fileParts: Array<Record<string, unknown>> = [];
     const aguiParts: InputContent[] = [];
     if (!files.length) return { fileParts, aguiParts };
@@ -1474,19 +1500,27 @@ export class RunEngineImpl implements RunEngine {
           } else fileParts.push({ type: 'input_image', image_url: url });
           continue;
         }
-        const data = new FormData();
-        data.append('file', file);
-        data.append('AgentId', this.config.agentId);
-        const uploaded = (await this.api.uploadFile(data, { signal }))?.FileData;
-        signal.throwIfAborted();
-        const uri = uploaded?.fileUri;
-        if (!uri || (agui && !/^ae-upload:\/\/[a-f0-9]{32}(?:\.[\p{L}\p{N}_-]{1,32})?$/u.test(uri))) {
-          throw new Error('上传服务未返回有效引用。');
+        const prior = previousUploads?.get(file);
+        const age = prior ? Date.now() - prior.uploadedAt : 0;
+        let uploaded = prior && age >= 0 && age < UPLOAD_RETRY_WINDOW_MS ? prior : undefined;
+        if (!uploaded) {
+          const data = new FormData();
+          data.append('file', file);
+          data.append('AgentId', this.config.agentId);
+          const result = (await this.api.uploadFile(data, { signal }))?.FileData;
+          signal.throwIfAborted();
+          if (!result?.fileUri || (agui && !HOSTED_UPLOAD.test(result.fileUri))) {
+            throw new Error('上传服务未返回有效引用。');
+          }
+          uploaded = { fileUri: result.fileUri, displayName: result.displayName, uploadedAt: Date.now() };
         }
+        const uri = uploaded.fileUri;
+        if (HOSTED_UPLOAD.test(uri)) entries.set(file, uploaded);
         if (agui) aguiParts.push({ type, metadata, source: { type: 'file', value: uri } });
         else fileParts.push({ type: 'input_file', filename: uploaded.displayName || file.name, file_url: uri });
       } catch {
         signal.throwIfAborted();
+        this.retryUploads = { agentId: this.config.agentId, sessionId, agui, entries };
         throw new Error(`附件 ${file.name} 读取或上传失败，本轮未发送。请重试或移除该附件。`);
       }
     }

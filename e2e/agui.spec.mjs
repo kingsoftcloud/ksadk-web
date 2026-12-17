@@ -404,3 +404,39 @@ test('keeps the failed attachment draft editable and does not submit a partial t
   expect(fixture.aguiBodies).toHaveLength(0);
   expect(fixture.runAgent).toBe(0);
 });
+
+test('retries a partial upload without resending the first same-name file', async ({ page }) => {
+  const settings = bootstrap();
+  settings.Capabilities.Attachments = true;
+  Object.assign(settings.HostedChat.Transports[0].Capabilities, {
+    InputImage: true, InputDocument: true, InputFileReference: true,
+  });
+  const fixture = await installFixture(page, settings);
+  let attempts = 0;
+  await page.route('**/agentengine/api/v1/UploadFile', route => {
+    attempts++;
+    if (attempts === 2) return route.fulfill({ json: envelope({}) });
+    return route.fallback();
+  });
+  await page.goto('/');
+  const composer = page.locator('textarea[placeholder^="发送消息"]');
+  await expect(composer).toBeVisible();
+  await page.locator('input[type=file]').setInputFiles(['north', 'south'].map(text => ({
+    name: '单据 #1.txt', mimeType: 'text/plain', buffer: Buffer.from(text),
+  })));
+  const files = page.getByRole('button', { name: '移除附件 单据 #1.txt' });
+  await expect(files).toHaveCount(2);
+  await composer.fill('按顺序读出两笔单据');
+  await composer.press('Enter');
+  await expect.poll(() => attempts).toBe(2);
+  await expect(composer).toHaveValue('按顺序读出两笔单据');
+  await expect(files).toHaveCount(2);
+  expect(fixture.aguiBodies).toHaveLength(0);
+  await composer.press('Enter');
+  await expect.poll(() => fixture.aguiBodies.length).toBe(1);
+  expect(attempts).toBe(3);
+  expect(fixture.uploaded).toBe(2);
+  expect(fixture.aguiBodies[0].messages.at(-1).content.slice(1).map(p => p.source.value))
+    .toEqual(['ae-upload://' + '1'.repeat(32), 'ae-upload://' + '2'.repeat(32)]);
+  expect(fixture.runAgent).toBe(0);
+});
