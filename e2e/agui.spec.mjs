@@ -346,8 +346,8 @@ for (const preferred of ['ag-ui', 'responses']) {
 }
 
 
-for (const references of [false, true]) {
-  test(`AG-UI ordered mixed input and approval without retransmission (references=${references})`, async ({ page }) => {
+for (const [references, reload] of [[false, false], [true, false], [false, true], [true, true]]) {
+  test(`AG-UI ordered mixed input and approval without retransmission (references=${references}, reload=${reload})`, async ({ page }) => {
     const settings = bootstrap();
     settings.Capabilities.Attachments = true;
     Object.assign(settings.HostedChat.Transports[0].Capabilities, {
@@ -370,11 +370,18 @@ for (const references of [false, true]) {
     const content = fixture.aguiBodies[0].messages.at(-1).content;
     expect(content.map(part => part.type)).toEqual(['text', 'image', 'document']);
     expect(content[1].source.type).toBe(references ? 'file' : 'data');
+    if (reload) {
+      await page.reload();
+      await expect(page.getByTestId('interaction-tray')).toHaveCount(1);
+      expect(fixture.aguiBodies).toHaveLength(1);
+      expect(fixture.uploaded).toBe(references ? 2 : 0);
+    }
     await page.getByRole('button', { name: '批准并继续' }).click();
     await expect(page.getByText('审批已完成。')).toBeVisible();
     expect(fixture.aguiBodies).toHaveLength(2);
     expect(fixture.aguiBodies[1].resume).toHaveLength(1);
     expect(JSON.stringify(fixture.aguiBodies[1])).not.toContain(content[1].source.value);
+    expect(JSON.stringify(fixture.aguiBodies[1])).not.toContain(content[2].source.value);
     expect(fixture.uploaded).toBe(references ? 2 : 0);
     expect(fixture.runAgent).toBe(0);
   });
