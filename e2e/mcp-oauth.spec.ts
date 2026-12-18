@@ -95,7 +95,11 @@ test('real Server + Kernel + LangGraph: popup consent resumes the original brows
   await consent.getByRole('button', { name: '允许只读访问' }).click();
   await expect.poll(async () => (await state()).events.some((e: any) => e.event_type === 'run.completed'), { timeout: 30000 }).toBe(true);
   await expect(page.getByText(/alice/).first()).toBeVisible({ timeout: 20000 });
-  await expect(page.getByText('读取我的只读资料', { exact: true })).toBeVisible();
+  // The sidebar also uses the first prompt as the session title.
+  const original = page.getByRole('main').locator('[data-slot="user-message"]');
+  await expect(original).toHaveCount(1);
+  await expect(original).toHaveText('读取我的只读资料');
+  await expect(original).toBeVisible();
   const after = await state();
   expect(businessRequests).toBe(1); expect(after.steps).toBe(1);
   expect(after.waits[0].wait_id).toBe(waitId);
