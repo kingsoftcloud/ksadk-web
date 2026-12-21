@@ -3164,3 +3164,38 @@ it.each(['retry', 'remove', 'session', 'agent', 'replaced', 'expired', 'disconne
     }
   },
 );
+
+it('keeps unsubmitted file errors out of history and clears only the retrying session banner', async () => {
+  const calls: Record<string, unknown>[] = [];
+  const api = createApiFacade(calls);
+  api.uploadFile = vi.fn().mockRejectedValue(new Error('interrupted'));
+  const engine = createRunEngine(api);
+  const prior = [{ id: 'old', role: 'model' as const, content: 'previous reply', timestamp: 1 }];
+  useMessageStore.getState().setMessages(prior);
+  const unsubscribe = engine.subscribe(event =>
+    dispatchRunEventToStores(event, { visible: true }));
+  try {
+    const onSettled = vi.fn();
+    const attachments = [new File(['test'], '记录.txt', { type: 'text/plain' })];
+    expect(engine.start({ sessionId: 'files', text: 'compare', attachments, onSettled })).toBe(true);
+    await vi.waitFor(() => expect(onSettled).toHaveBeenCalledOnce());
+    expect(calls).toHaveLength(0);
+    expect(useMessageStore.getState().messages).toEqual(prior);
+    const banner = useStreamingStore.getState().banner;
+    expect(banner?.message).toContain('记录.txt');
+    const connect = (sessionId: string) => dispatchRunEventToStores(
+      { type: 'stage_changed', stage: 'connecting', sessionId }, { visible: true });
+    connect('other');
+    expect(useStreamingStore.getState().banner).toEqual(banner);
+    connect('files');
+    expect(useStreamingStore.getState().banner).toBeNull();
+    dispatchRunEventToStores(
+      { type: 'error', sessionId: 'files', error: new Error('runtime failure') }, { visible: true });
+    expect(useMessageStore.getState().messages.at(-1)?.content).toContain('运行失败');
+  } finally {
+    unsubscribe();
+    useMessageStore.getState().setMessages([]);
+    useStreamingStore.getState().setBanner(null);
+    useStreamingStore.getState().setSessionStreaming('other', false);
+  }
+});

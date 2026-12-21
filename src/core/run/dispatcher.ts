@@ -552,7 +552,12 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
 
     case 'stage_changed':
       if (event.stage === 'streaming' || event.stage === 'connecting') {
-        useStreamingStore.getState().setSessionStreaming(event.sessionId, true);
+        const streaming = useStreamingStore.getState();
+        if (!sessionIsOffscreen && streaming.banner?.unsentAttachments
+          && streaming.banner.sessionId === event.sessionId) {
+          streaming.setBanner(null);
+        }
+        streaming.setSessionStreaming(event.sessionId, true);
       } else if (event.stage === 'completing' || event.stage === 'error' || event.stage === 'cancelled') {
         useStreamingStore.getState().setSessionStreaming(event.sessionId, false);
       }
@@ -614,7 +619,9 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
           kind: 'error',
           message: errorMessage,
           sessionId: event.sessionId,
+          ...(event.unsentAttachments && { unsentAttachments: true }),
         });
+        if (event.unsentAttachments) break;
         ms.patchMessages((prev) => [
           ...removeOptimisticAssistantMessages(prev),
           {

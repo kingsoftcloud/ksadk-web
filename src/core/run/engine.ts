@@ -761,6 +761,14 @@ export class RunEngineImpl implements RunEngine {
         const isAbort = this.abortController?.signal.aborted || error instanceof CancelledError
           || (error instanceof DOMException && error.name === 'AbortError')
           || (error instanceof ConversationClientError && error.code === 'conversation_aborted');
+        if (!isAbort && filesPending && this.stage === 'uploading-files') {
+          // No model request exists yet. Retain the draft for an explicit retry.
+          settlement = 'failed';
+          this.setStage('error');
+          this.emit({ type: 'error', unsentAttachments: true,
+            error: error instanceof Error ? error : new Error(String(error)) });
+          return;
+        }
         if (!isAbort) {
           const isNetwork = error instanceof TypeError;
           settlement = isNetwork ? 'unknown' : 'failed';
