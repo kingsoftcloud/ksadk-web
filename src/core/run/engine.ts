@@ -1606,8 +1606,8 @@ export class RunEngineImpl implements RunEngine {
     };
 
     if (!isResponsesResume) {
-      const parts: Array<Record<string, unknown>> = [{ type: 'input_text', text: draft.text.trim() }];
-      parts.push(...fileParts);
+      const text = draft.text.trim();
+      const parts = text || !fileParts.length ? [{ type: 'input_text', text }, ...fileParts] : fileParts;
       if (apiFormat === 'responses') {
         body.ResponsesInput = [{ role: 'user', content: parts }];
       }

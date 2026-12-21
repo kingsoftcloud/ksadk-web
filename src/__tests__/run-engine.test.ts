@@ -1944,6 +1944,29 @@ describe('RunEngineImpl', () => {
     expect(uploadCalls[0]?.get('AgentId')).toBe('agent-live');
   });
 
+  it.each(['', '   '])('keeps file-only input ordered without an empty text prefix (%j)', async text => {
+    const calls: Record<string, unknown>[] = [];
+    const engine = createRunEngine(createApiFacade(calls));
+    engine.updateConfig({
+      agentId: 'agent-live',
+      apiFormats: ['responses'],
+      agentFramework: 'langgraph',
+      selectedModel: '',
+      thinkingMode: 'auto',
+    });
+    const image = new File(['png'], 'image.png', { type: 'image/png' });
+    const file = new File(['notes'], 'file.txt', { type: 'text/plain' });
+    engine.start({ text, attachments: [image, file], sessionId: 'session-live' });
+    await waitForCalls(calls);
+
+    const expected = [{ role: 'user', content: [
+      { type: 'input_image', image_url: 'data:image/png;base64,cG5n' },
+      { type: 'input_file', filename: 'file.txt', file_url: 'file-1' },
+    ] }];
+    expect(calls[0].Messages).toEqual(expected);
+    expect(calls[0].ResponsesInput).toEqual(expected);
+  });
+
   it('sends image attachments as Responses input_image data URLs', async () => {
     const calls: Record<string, unknown>[] = [];
     const engine = createRunEngine(createApiFacade(calls));
