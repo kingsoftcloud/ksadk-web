@@ -125,7 +125,19 @@ export function orderTranscript(messages: Message[], unsequencedLiveIds?: Readon
     || (a.side === 0 ? a.part - b.part : 0) || a.index - b.index).map(row => row.message);
 }
 
-function contentChanged(message: Message, previous?: Message): boolean {
+// Replaying a partial runtime page recreates text/tool block IDs and tool
+// records. Only compare plain presentation data, never readers or live handles.
+// Unknown or deeper shapes conservatively count as changes.
+function sameFields(a: unknown, b: unknown, depth: number, ignoreBlockId = false): boolean {
+  if (a === b) return true;
+  if (!depth || !a || !b || typeof a !== 'object' || typeof b !== 'object'
+    || Object.getPrototypeOf(a) !== Object.prototype || Object.getPrototypeOf(b) !== Object.prototype) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key)
+    && ((ignoreBlockId && key === 'id') || sameFields(Reflect.get(a, key), Reflect.get(b, key), depth - 1)));
+}
+
+function contentChanged(message: Message, previous: Message | undefined, paging: boolean): boolean {
   if (!previous) return true;
   const changed = (key: keyof Message) => {
     if (key === 'feedback') return false;
@@ -134,7 +146,16 @@ function contentChanged(message: Message, previous?: Message): boolean {
         || message.historyOrder?.index !== previous.historyOrder?.index
         || message.historyOrder?.group !== previous.historyOrder?.group;
     }
-    return message[key] !== previous[key];
+    if (message[key] === previous[key]) return false;
+    if (paging && message.historyOrder && previous.historyOrder && message.itemId
+      && message.id.startsWith('runtime:') && message.role === 'model') {
+      if (key === 'tools') return !sameFields(message.tools, previous.tools, 2);
+      if (key === 'blocks' && message.blocks && previous.blocks) {
+        return message.blocks.length !== previous.blocks.length
+          || message.blocks.some((block, i) => !sameFields(block, previous.blocks![i], 2, true));
+      }
+    }
+    return true;
   };
   return (Object.keys(message) as (keyof Message)[]).some(changed)
     || (Object.keys(previous) as (keyof Message)[]).some(changed);
@@ -195,7 +216,7 @@ export function mergeHistoryWithLive(
     return message.responseId && feedbackByResponse.has(key)
       ? { ...message, feedback: feedbackByResponse.get(key) } : message;
   });
-  const changed = current.filter(message => contentChanged(message, before.get(message.id)));
+  const changed = current.filter(message => contentChanged(message, before.get(message.id), preserveOlderItems));
   if (!changed.length) return coalesceA2uiActivities(coalesceHistoryToolCalls(withFeedback(history)));
   const changedRuns = new Set(changed.map(runOf).filter(Boolean));
   const changedIds = new Set(changed.map(message => message.id));
