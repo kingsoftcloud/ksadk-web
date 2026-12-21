@@ -1257,7 +1257,7 @@ describe('RunEngineImpl', () => {
   });
 
   it.each([
-    ['disconnect', 'completed'], ['early EOF', 'completed'],
+    ['empty', 'completed'], ['disconnect', 'completed'], ['early EOF', 'completed'],
     ['disconnect', 'awaiting-input'], ['early EOF', 'awaiting-input'], ['early EOF', 'cancelled'],
   ] as const)('replays the admitted AG-UI command after %s to %s', async (failure, outcome) => {
     const warn = vi.spyOn(console, 'warn');
@@ -1311,11 +1311,14 @@ describe('RunEngineImpl', () => {
     engine.start({ sessionId, text: 'Keep the original run', attachments: [], onCommandAdmitted,
       onRecovered, onSettled, onInvocationCreated });
     await vi.waitFor(() => expect(onCommandAdmitted).toHaveBeenCalledWith(commandId));
-    stream!.enqueue(encode({ type: 'RUN_STARTED', threadId: sessionId,
-      runId: onInvocationCreated.mock.calls[0][0] }));
+    if (failure !== 'empty') {
+      stream!.enqueue(encode({ type: 'RUN_STARTED', threadId: sessionId,
+        runId: onInvocationCreated.mock.calls[0][0] }));
+    }
     if (failure === 'disconnect') stream!.error(new TypeError('network lost'));
     else stream!.close();
     await waitForEngineIdle(engine);
+    expect(events.filter(e => e.type === 'stream_ended' && e.notice)).toEqual([]);
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(api.subscribeSessionEvents).toHaveBeenCalledExactlyOnceWith(
       sessionId, 0, { commandId, signal: expect.any(AbortSignal) },
@@ -2629,6 +2632,40 @@ describe('RunEngineImpl', () => {
     expect(events.some(event => event.type === 'activity' && event.phase === '后台长任务状态待确认')).toBe(true);
     expect(events.some(event => event.type === 'stream_ended')).toBe(false);
     expect(useStreamingStore.getState().getSessionActivity('session-unknown')?.status).toBe('waiting');
+  });
+
+  it.each([true, false])('reports an unconfirmed empty AG-UI response only to its owner (visible=%s)', async visible => {
+    const sessionId = 'empty-agui';
+    const fetchMock = vi.fn(async () => new Response('', { headers: { 'content-type': 'text/event-stream' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const calls: Record<string, unknown>[] = [];
+    const engine = createRunEngine(createApiFacade(calls));
+    engine.updateConfig({
+      agentId: 'agent-live', apiFormats: ['responses'], agentFramework: 'langgraph',
+      selectedModel: '', thinkingMode: 'auto', kernelCommandEventsEnabled: true,
+      hostedChatTransport: {
+        Protocol: 'ag-ui', Runtime: 'copilotkit', Endpoint: '/agentengine/agui', Version: '1.0',
+        Capabilities: { A2UI: true, Interrupt: true, Cancel: true },
+      },
+    });
+    const before = useSessionStore.getState().currentSessionId;
+    useStreamingStore.getState().setBanner(null);
+    useSessionStore.setState({ currentSessionId: visible ? sessionId : 'elsewhere' });
+    try {
+      const onSettled = vi.fn();
+      engine.subscribe(event => dispatchRunEventToStores(event));
+      engine.start({ sessionId, text: 'No response', attachments: [], onSettled });
+      await waitForEngineIdle(engine);
+      expect(onSettled).toHaveBeenCalledExactlyOnceWith(sessionId, 'unknown');
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(calls).toEqual([]);
+      const banner = useStreamingStore.getState().banner;
+      if (visible) expect(banner).toMatchObject({ sessionId, message: expect.stringContaining('未收到响应') });
+      else expect(banner).toBeNull();
+    } finally {
+      useStreamingStore.getState().setBanner(null);
+      useSessionStore.setState({ currentSessionId: before });
+    }
   });
 
   it('does not replace an existing session when the runtime returns an empty stream', async () => {

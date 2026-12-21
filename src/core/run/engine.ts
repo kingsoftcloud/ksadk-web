@@ -569,6 +569,7 @@ export class RunEngineImpl implements RunEngine {
           });
           let status: string | undefined;
           let pendingInterrupt = false;
+          let emptyStream = false;
           try {
             const content: string | InputContent[] = aguiParts.length
               ? [...(draft.text ? [{ type: 'text' as const, text: draft.text }] : []), ...aguiParts]
@@ -581,6 +582,7 @@ export class RunEngineImpl implements RunEngine {
             });
             status = observer.signal.aborted ? 'incomplete' : result.status;
             pendingInterrupt = result.pendingInterruptIds.some(id => Boolean(id));
+            emptyStream = result.emptyStream === true;
           } catch (error) {
             if (!commandId || signal?.aborted || !this.config.kernelCommandEventsEnabled) throw error;
             status = 'incomplete';
@@ -619,7 +621,11 @@ export class RunEngineImpl implements RunEngine {
             }
           }
           if (status === 'interrupted' || status === 'incomplete') {
-            settlement = this.endObservation(status === 'interrupted' && pendingInterrupt);
+            // An empty 2xx cannot prove rejection. Never retry or replace a replayable admission.
+            const notice = status === 'incomplete' && emptyStream && !commandId && !pendingInterrupt
+              ? 'AG-UI 未收到响应，暂时无法确认请求是否已受理。请先刷新会话核对结果，避免重复提交。'
+              : undefined;
+            settlement = this.endObservation(status === 'interrupted' && pendingInterrupt, notice);
             return;
           }
           if (status === 'cancelled' || status === 'canceled') {
@@ -1224,11 +1230,11 @@ export class RunEngineImpl implements RunEngine {
   }
 
   /** Close this reader without emitting a terminal fact for the logical run. */
-  private endObservation(awaitingInput: boolean): RunSettlement {
+  private endObservation(awaitingInput: boolean, notice?: string): RunSettlement {
     this.setStage('completing');
     this.emit({ type: 'activity', phase: awaitingInput ? '等待人工确认' : '运行状态待确认',
       status: 'waiting', countEvent: false });
-    this.emit({ type: 'stream_ended' });
+    this.emit({ type: 'stream_ended', ...(notice && { notice }) });
     return awaitingInput ? 'awaiting-input' : 'unknown';
   }
 

@@ -17,6 +17,7 @@ type AguiRunResult = {
   status: AguiRunStatus;
   result: RunAgentResult;
   pendingInterruptIds: string[];
+  emptyStream?: boolean;
 };
 
 type AguiRunClientOptions = {
@@ -230,9 +231,11 @@ export class AguiRunClient {
     };
     let status = 'completed' as AguiRunStatus;
     let finished = false;
+    let receivedEvent = false;
     const subscriber: AgentSubscriber = {
       onEvent: ({ event, messages }) => {
         if (parameters.abortController?.signal.aborted || epoch !== this.executionEpoch) return;
+        receivedEvent = true;
         // The SDK scopes these facts to the admitted command. Its durable run
         // differs from the AG-UI request ID. Bind before publishing the wait so
         // approval recovery replaces this prefix instead of painting it twice.
@@ -365,6 +368,7 @@ export class AguiRunClient {
       status: finished || status === 'failed' ? status : 'incomplete',
       result,
       pendingInterruptIds: pending.map(item => item.id),
+      ...(!receivedEvent && { emptyStream: true }),
     };
   }
 

@@ -565,6 +565,9 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
 
     case 'stream_ended':
       useStreamingStore.getState().setSessionStreaming(event.sessionId, false);
+      if (event.notice && !sessionIsOffscreen) {
+        useStreamingStore.getState().setBanner({ kind: 'error', sessionId: event.sessionId, message: event.notice });
+      }
       // 流式结束:把该 session 所有 assistant 消息里仍 streaming 的
       // thinking/text 块置 done。否则纯思考结束(后面无工具/正文打断)时
       // thinking 块一直卡在 streaming,显示"思考中"不完成,要刷新才好。
