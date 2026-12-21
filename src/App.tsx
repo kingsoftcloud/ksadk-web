@@ -30,6 +30,7 @@ import { useResponsiveViewport } from './hooks/useResponsiveViewport';
 import { useBootstrap } from './hooks/useBootstrap';
 import { useRunAgent } from './hooks/useRunAgent';
 import { useFeedback } from './hooks/useFeedback';
+import { sharedInteractionStore } from './core/interaction/index.js';
 import { useInteractions } from './hooks/useInteractions.js';
 import { useSessionLifecycle } from './hooks/useSessionLifecycle';
 import { ConnectedSidebar } from './components/chat/ConnectedSidebar';
@@ -230,14 +231,6 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
     disconnectRunRef.current = disconnectRun;
   }, [disconnectRun, getActiveResponsesStream]);
 
-  const handleStopGeneration = useCallback(() => {
-    const sessionId = currentSessionIdRef.current;
-    runSubscriptionAbortRef.current?.abort();
-    useStreamingStore.getState().stopActivity();
-    useStreamingStore.getState().stopSessionActivity(sessionId);
-    stopGeneration();
-  }, [currentSessionIdRef, runSubscriptionAbortRef, stopGeneration]);
-
   const agentBlockActions = useMemo(() => createScopedAgentBlockActions({
     api, agentId,
     getContext: () => ({
@@ -247,10 +240,10 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
     }),
   }), [api, agentId]);
 
-  const handleCancelRemote = useCallback(async () => {
+  const handleCancelRemote = useCallback(async (submittedRunId?: string) => {
     const sessionId = currentSessionIdRef.current;
     const streamingState = useStreamingStore.getState();
-    const invocationId = streamingState.getSessionActivity(sessionId)?.runId || streamingState.currentRunId || '';
+    const invocationId = (typeof submittedRunId === 'string' && submittedRunId) || streamingState.getSessionActivity(sessionId)?.runId || streamingState.currentRunId || '';
     if (sessionId && invocationId) {
       try {
         await api.cancelRun(agentId, sessionId, invocationId);
@@ -271,6 +264,22 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
     }
     refreshSettledRun(sessionId);
   }, [api, agentId, currentSessionIdRef, refreshSettledRun]);
+
+
+  const handleStopGeneration = useCallback(() => {
+    const sessionId = currentSessionIdRef.current;
+    if (sessionId && uiCapabilities.CancelSubmittedInteraction === true) {
+      const runId = sharedInteractionStore.submittedRunId(sessionId);
+      if (runId) {
+        void handleCancelRemote(runId);
+        return;
+      }
+    }
+    runSubscriptionAbortRef.current?.abort();
+    useStreamingStore.getState().stopActivity();
+    useStreamingStore.getState().stopSessionActivity(sessionId);
+    stopGeneration();
+  }, [currentSessionIdRef, runSubscriptionAbortRef, stopGeneration, uiCapabilities.CancelSubmittedInteraction, handleCancelRemote]);
 
   const { submitResponseFeedback, deleteResponseFeedback, respondToApproval } = useFeedback({
     agentId,

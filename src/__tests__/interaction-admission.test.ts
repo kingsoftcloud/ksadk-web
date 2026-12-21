@@ -43,6 +43,20 @@ afterEach(() => {
 });
 
 describe('replay of a durable submission', () => {
+  it('only selects a single admitted submission from the visible session for cancellation', () => {
+    ingest(request, session);
+    expect(store.submittedRunId(session)).toBeNull();
+    ingest(admission(), session);
+    expect(store.submittedRunId(session)).toBe('run');
+    expect(store.submittedRunId('other')).toBeNull();
+    ingest(event('interaction.requested', {
+      interaction_id: 'next', run_id: 'run', revision: 1, kind: 'approval', title: 'Next',
+    }, 3), session);
+    expect(store.submittedRunId(session)).toBeNull();
+    ingest(done, session);
+    expect(store.submittedRunId(session)).toBeNull();
+  });
+
   it.each([false, true])('blocks resubmission across page boundaries (newer first %s)', async newerFirst => {
     for (const row of newerFirst ? [admission(), request] : [request, admission()]) ingest(row, session);
     expect(get()).toMatchObject({ status: 'resolving', extensions: { submit_command_id: 'cmd-2' } });
