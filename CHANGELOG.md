@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+## 0.3.27 - 2026-12-22
+
+- Send ordered text, images and documents through AG-UI when the selected transport supports every attachment. Show the RunAgent fallback before sending to older runtimes. Keep failed drafts in their original conversations.
+- Preserve live text, tools and cards when loading older pages. Follow accepted form and approval decisions without resubmitting them or uploading the same attachments again.
+- Restore editable A2UI forms when a card action is unreachable. Keep field bindings and approval actions working in standalone npm installations without consumer overrides.
+- Render Markdown emphasis next to Chinese, Japanese and Korean punctuation in plain and math messages. Limit oversized card and Teams inputs before rendering.
+- Support renaming conversations from the sidebar and keep authorization cards stable during status checks.
+
 ## 0.3.26 - 2026-12-14
 
 - Restore submitted approvals without making them actionable again while a later decision is being prepared. Display bounded multi-action previews and retain reviewed decisions.
@@ -16,8 +26,6 @@
 - Keep approval recovery on the original assistant turn when AG-UI request IDs differ from durable runtime IDs.
 - Replace the pre-approval transcript atomically during replay, preserving tool calls, cards and other conversation turns.
 - Follow the existing live stream after approval and retain recovery after refresh or a disconnected stream.
-
-## Unreleased
 
 ## 0.3.24 - 2026-12-11
 

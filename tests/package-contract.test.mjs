@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { RELEASE_COMMANDS } from '../scripts/release-preflight.mjs';
 
 const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 const publishWorkflow = await readFile(new URL('../.github/workflows/publish-npm.yml', import.meta.url), 'utf8');
@@ -52,6 +53,13 @@ test('package metadata exposes release artifacts and public entrypoints', () => 
   assert.ok(packageJson.files.includes('LICENSE'));
   assert.ok(packageJson.files.includes('RELEASE_PROVENANCE.json'));
   assert.ok(packageJson.files.includes('schemas'));
+});
+
+test('release checks build the library before testing SSR and exercise AG-UI', () => {
+  const scripts = RELEASE_COMMANDS.map(([, args]) => args.join(' '));
+  const build = scripts.indexOf('run build:all');
+  assert.ok(build >= 0 && build < scripts.indexOf('run test:node'));
+  assert.ok(scripts.includes('run test:e2e:agui'));
 });
 
 test('react is a peer dependency for hosted-ui consumers', () => {
