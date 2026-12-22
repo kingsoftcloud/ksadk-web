@@ -699,6 +699,12 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     [api, responsesStreamRef],
   );
 
+  const releasePendingFollow = useRef<(() => void) | null>(null);
+  useEffect(() => () => {
+    releasePendingFollow.current?.();
+    releasePendingFollow.current = null;
+  }, [agentId, api, ctx.currentSessionId]);
+
   const followAcceptedInteraction = useCallback((interaction: Interaction) => {
     // The inbox receipt does not mean the run has finished resuming. Follow
     // its durable identity even while GetSession still projects waiting_input.
@@ -726,7 +732,32 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     // After reload/disconnect there is no live owner and recovery still follows.
     if (ownsLiveStream && (Boolean(interaction.extensions?.mcpAuthorization)
       || (uiCapabilitiesRef.current.KernelSessionEventsByCommand === true
-        && activity.runId === interaction.runId))) return;
+        && activity.runId === interaction.runId))) {
+      // An approval receipt can beat the final interrupt frame. Let the live
+      // owner finish first, then follow only an unresolved admitted command.
+      const { sessionId, interactionId, runId, revision } = interaction;
+      const pending = () => {
+        const current = sharedInteractionStore.get(sessionId, interactionId);
+        return current?.status === 'resolving' && current.runId === runId
+          && current.revision === revision && current.extensions.submit_command_id;
+      };
+      const command = pending();
+      if (!command) return;
+      releasePendingFollow.current?.();
+      const release = useStreamingStore.subscribe(state => {
+        if (state.isSessionStreaming(sessionId)) return;
+        release();
+        queueMicrotask(() => {
+          if (releasePendingFollow.current !== release) return;
+          releasePendingFollow.current = null;
+          if (useSessionStore.getState().currentSessionId === sessionId && pending() === command) {
+            followAcceptedInteraction(interaction);
+          }
+        });
+      });
+      releasePendingFollow.current = release;
+      return;
+    }
     void subscribeRunEvents({
       sessionId: interaction.sessionId,
       invocationId: interaction.runId,
