@@ -4,7 +4,7 @@ import {
   type AgentSubscriber,
   type RunAgentResult,
 } from '@ag-ui/client';
-import type { BaseEvent, Interrupt } from '@ag-ui/core';
+import type { BaseEvent, Interrupt, UserMessage } from '@ag-ui/core';
 import type { RunEvent } from './types.js';
 import { a2uiAgentContext, normalizeA2uiOperations } from './a2ui.js';
 import { defaultA2uiCatalogRegistry, type A2uiCatalogRegistry } from '../a2ui/registry.js';
@@ -17,6 +17,7 @@ type AguiRunResult = {
   status: AguiRunStatus;
   result: RunAgentResult;
   pendingInterruptIds: string[];
+  emptyStream?: boolean;
 };
 
 type AguiRunClientOptions = {
@@ -135,7 +136,7 @@ export class AguiRunClient {
     }
   }
 
-  async run(text: string, runId: string, signal?: AbortSignal, onAdmission?: (commandId: string) => void): Promise<AguiRunResult> {
+  async run(text: UserMessage['content'], runId: string, signal?: AbortSignal, onAdmission?: (commandId: string) => void): Promise<AguiRunResult> {
     this.activeRunId = runId;
     this.logicalRunId = runId;
     this.runtimeReplay = undefined;
@@ -149,6 +150,14 @@ export class AguiRunClient {
     try {
       return await this.execute({ runId, abortController: this.controllerFor(signal) });
     } finally {
+      // HttpAgent serializes its complete message cache on run and resume.
+      // Preserve the message ID, text and interaction state, release only file bodies.
+      if (Array.isArray(text)) {
+        this.agent.setMessages(this.agent.messages.map(message =>
+          message.role === 'user' && message.id === `${runId}:user`
+            ? { ...message, content: text.map(part => part.type === 'text' ? part.text : '').join('') }
+            : message));
+      }
       if (this.onAdmission === onAdmission) this.onAdmission = undefined;
     }
   }
@@ -222,9 +231,11 @@ export class AguiRunClient {
     };
     let status = 'completed' as AguiRunStatus;
     let finished = false;
+    let receivedEvent = false;
     const subscriber: AgentSubscriber = {
       onEvent: ({ event, messages }) => {
         if (parameters.abortController?.signal.aborted || epoch !== this.executionEpoch) return;
+        receivedEvent = true;
         // The SDK scopes these facts to the admitted command. Its durable run
         // differs from the AG-UI request ID. Bind before publishing the wait so
         // approval recovery replaces this prefix instead of painting it twice.
@@ -357,6 +368,7 @@ export class AguiRunClient {
       status: finished || status === 'failed' ? status : 'incomplete',
       result,
       pendingInterruptIds: pending.map(item => item.id),
+      ...(!receivedEvent && { emptyStream: true }),
     };
   }
 

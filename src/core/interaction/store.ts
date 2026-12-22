@@ -61,6 +61,14 @@ export class InteractionStore {
     );
   }
 
+  /** A restored form has no live RunEngine. Only its own admitted run can be stopped. */
+  submittedRunId(sessionId: string): string | null {
+    const active = this.listAll(sessionId).filter(row => !isTerminalInteraction(row.status));
+    if (active.length !== 1) return null;
+    const [row] = active;
+    return row.status === 'resolving' && row.extensions.submit_command_id ? row.runId : null;
+  }
+
   listAll(sessionId: string): readonly Interaction[] {
     return this.all().filter(
       (interaction) => interaction.sessionId === sessionId,

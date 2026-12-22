@@ -1,3 +1,4 @@
+import { HostedDrafts, hostedDraftKey } from './core/conversation/hosted-drafts.js';
 import React, { Suspense, useCallback, useEffect, useRef, useState, useMemo } from 'react';
 import { AgentAuthorizationBoundary, AgentAuthorizationLoading } from './components/AgentAuthorizationBoundary.js';
 import { createScopedAgentBlockActions } from './core/conversation/scoped-cancel.js';
@@ -29,6 +30,7 @@ import { useResponsiveViewport } from './hooks/useResponsiveViewport';
 import { useBootstrap } from './hooks/useBootstrap';
 import { useRunAgent } from './hooks/useRunAgent';
 import { useFeedback } from './hooks/useFeedback';
+import { sharedInteractionStore } from './core/interaction/index.js';
 import { useInteractions } from './hooks/useInteractions.js';
 import { useSessionLifecycle } from './hooks/useSessionLifecycle';
 import { ConnectedSidebar } from './components/chat/ConnectedSidebar';
@@ -105,6 +107,9 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
   const api = apiAdapter || apiFacade;
   const agentId = useBootstrapStore((s: BootstrapStore) => s.agentId);
   const currentSessionId = useSessionStore((s: SessionStore) => s.currentSessionId);
+  const [hostedDrafts] = useState(() => new HostedDrafts());
+  const draftKey = hostedDraftKey(agentId, currentSessionId);
+  const hasDraftFiles = useUIStore(s => s.attachments.length > 0);
   const isStreaming = useStreamingStore((s: StreamingStore) => s.isStreaming);
   const sidebarOpen = useUIStore((s: UIStore) => s.sidebarOpen);
   const mobileSidebarOpen = useUIStore((s: UIStore) => s.mobileSidebarOpen);
@@ -158,6 +163,7 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
     agentIdRef,
     runSubscriptionAbortRef,
   } = useSessionLifecycle({
+    hostedDrafts,
     agentId,
     currentSessionId,
     isMobile,
@@ -197,6 +203,7 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
     submitAguiAction,
     respondToAguiApproval,
   } = useRunAgent({
+    hostedDrafts,
     agentId,
     currentSessionId,
     agentFramework,
@@ -224,14 +231,6 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
     disconnectRunRef.current = disconnectRun;
   }, [disconnectRun, getActiveResponsesStream]);
 
-  const handleStopGeneration = useCallback(() => {
-    const sessionId = currentSessionIdRef.current;
-    runSubscriptionAbortRef.current?.abort();
-    useStreamingStore.getState().stopActivity();
-    useStreamingStore.getState().stopSessionActivity(sessionId);
-    stopGeneration();
-  }, [currentSessionIdRef, runSubscriptionAbortRef, stopGeneration]);
-
   const agentBlockActions = useMemo(() => createScopedAgentBlockActions({
     api, agentId,
     getContext: () => ({
@@ -241,10 +240,10 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
     }),
   }), [api, agentId]);
 
-  const handleCancelRemote = useCallback(async () => {
+  const handleCancelRemote = useCallback(async (submittedRunId?: string) => {
     const sessionId = currentSessionIdRef.current;
     const streamingState = useStreamingStore.getState();
-    const invocationId = streamingState.getSessionActivity(sessionId)?.runId || streamingState.currentRunId || '';
+    const invocationId = (typeof submittedRunId === 'string' && submittedRunId) || streamingState.getSessionActivity(sessionId)?.runId || streamingState.currentRunId || '';
     if (sessionId && invocationId) {
       try {
         await api.cancelRun(agentId, sessionId, invocationId);
@@ -265,6 +264,22 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
     }
     refreshSettledRun(sessionId);
   }, [api, agentId, currentSessionIdRef, refreshSettledRun]);
+
+
+  const handleStopGeneration = useCallback(() => {
+    const sessionId = currentSessionIdRef.current;
+    if (sessionId && uiCapabilities.CancelSubmittedInteraction === true) {
+      const runId = sharedInteractionStore.submittedRunId(sessionId);
+      if (runId) {
+        void handleCancelRemote(runId);
+        return;
+      }
+    }
+    runSubscriptionAbortRef.current?.abort();
+    useStreamingStore.getState().stopActivity();
+    useStreamingStore.getState().stopSessionActivity(sessionId);
+    stopGeneration();
+  }, [currentSessionIdRef, runSubscriptionAbortRef, stopGeneration, uiCapabilities.CancelSubmittedInteraction, handleCancelRemote]);
 
   const { submitResponseFeedback, deleteResponseFeedback, respondToApproval } = useFeedback({
     agentId,
@@ -533,6 +548,13 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
               interactionRecords={interactionRecords}
             />
         <ConnectedComposer
+          draftKey={draftKey}
+          draftStore={hostedDrafts}
+          headerSlot={!hasDraftFiles && hostedDrafts.needsFiles(draftKey) ? (
+            <p role="status" className="text-xs leading-5 text-text-muted">
+              本机文件无法恢复。请先核对发送记录，如需继续，请重新选择附件。
+            </p>
+          ) : undefined}
           onCompactContext={uiCapabilities.ContextCompaction && api.compactSession ? async () => {
             if (!currentSessionId || !api.compactSession) return;
             const result = await api.compactSession(agentId, currentSessionId);

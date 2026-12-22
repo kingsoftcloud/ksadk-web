@@ -2,6 +2,7 @@ import { createElement } from 'react';
 import { renderToString } from 'react-dom/server';
 import { readFileSync } from 'node:fs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { sharedInteractionStore } from '../core/interaction/index.js';
 import { useSessionLifecycle } from '../hooks/useSessionLifecycle.js';
 import { useBootstrapStore } from '../stores/bootstrap.js';
 import { useSessionStore } from '../stores/session.js';
@@ -61,6 +62,30 @@ describe('native approval/reload recovery',()=>{
     actions.followAcceptedInteraction({sessionId:'session',runId:'root-run-1'} as Interaction);
     expect(subscribe).not.toHaveBeenCalled();
   });
+  it.each(['resolving', 'resolved', 'switched'] as const)(
+    'hands off an accepted decision when the live stream closes (%s)', async status => {
+      const subscribe = vi.fn(() => new Promise<ReadableStream<Uint8Array>>(() => {}));
+      const actions = lifecycle({ subscribeRunEvents: subscribe });
+      const record = { sessionId: 'session', interactionId: 'approval', runId: 'root-run-1',
+        revision: 1, status: 'resolving', extensions: { submit_command_id: 'command' } } as Interaction;
+      const read = vi.spyOn(sharedInteractionStore, 'get').mockReturnValue(record);
+      try {
+        const stream = useStreamingStore.getState();
+        stream.setSessionStreaming('session', true);
+        stream.updateActivity({ sessionId: 'session', runId: record.runId, source: 'run', status: 'waiting' });
+        actions.followAcceptedInteraction(record);
+        expect(subscribe).not.toHaveBeenCalled();
+        if (status === 'resolved') read.mockReturnValue({ ...record, status: 'resolved' });
+        if (status === 'switched') useSessionStore.getState().setCurrentSessionId('other');
+        stream.setSessionStreaming('session', false);
+        await Promise.resolve();
+        expect(subscribe).toHaveBeenCalledTimes(status === 'resolving' ? 1 : 0);
+      } finally {
+        read.mockRestore();
+        actions.runSubscriptionAbortRef.current?.abort();
+      }
+    },
+  );
   it.each(['running', 'waiting', 'ended'] as const)('follows the bound approval run with exactly one output owner (%s)', status => {
     const subscribe = vi.fn(() => new Promise<ReadableStream<Uint8Array>>(() => {}));
     const actions = lifecycle({ subscribeRunEvents: subscribe });

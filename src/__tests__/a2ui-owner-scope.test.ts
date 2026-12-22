@@ -36,6 +36,29 @@ afterEach(() => {
 });
 
 describe('A2UI activity ownership', () => {
+  it('renders nested Responses snapshots and keeps a repeated surface in its own run', () => {
+    useSessionStore.setState({ currentSessionId: 'session' });
+    const begin = (runId: string) => ({
+      type: 'a2ui_surface_begin' as const, sessionId: 'session', surfaceId, runId,
+      surface: { surface_id: surfaceId, catalog_id: 'a2ui.org/catalogs/basic/v1.0',
+        components: [{ component_id: 'root', type: 'Text', props: { text: runId }, children: [] }], data_model: {} },
+    });
+    dispatchRunEventToStores(begin('one'));
+    dispatchRunEventToStores(begin('two'));
+    dispatchRunEventToStores(begin('two'));
+    dispatchRunEventToStores({ ...begin('one'), type: 'a2ui_surface_update',
+      surface: { ...begin('one').surface, data_model: { state: 'done' } } });
+    const rows = useMessageStore.getState().messages;
+    expect(rows.map(row => row.invocationId)).toEqual(['one', 'two']);
+    expect(rows[0].aguiActivity?.messages.at(-1)).toMatchObject({ updateDataModel: { value: { state: 'done' } } });
+    expect(rows[1].aguiActivity?.messages).toHaveLength(3);
+    expect(rows[1].aguiActivity?.messages[1]).toMatchObject({ updateComponents: {
+      components: [{ id: 'root', component: 'Text', text: 'two' }],
+    } });
+    dispatchRunEventToStores({ type: 'a2ui_surface_end', runId: 'one', surfaceId, sessionId: 'session' });
+    expect(useMessageStore.getState().messages).toEqual([rows[1]]);
+  });
+
   it.each([false, true])('keeps the static default surface independent in two runs, bound=%s', bound => {
     const input = [row('first', 'run-one', bound ? 'wait-one' : undefined), row('second', 'run-two', bound ? 'wait-two' : undefined)];
     const result = coalesceA2uiActivities(input);

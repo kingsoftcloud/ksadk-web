@@ -1,3 +1,5 @@
+import { shouldUseAguiForTurn } from './attachment-route.js';
+import type { InputContent } from '@ag-ui/core';
 import type {
   RunControlState,
   RunEngine,
@@ -24,7 +26,6 @@ import { isInputInterrupt, isNonPublicRunFrame } from '../../utils/run-state.js'
 import { parseSseChunk, splitSseBuffer } from '../transport/sse-parser.js';
 import { cancelReaderOnAbort } from '../transport/abort-reader.js';
 import type { SessionEventRecord } from '../../types/session-events.js';
-import { getErrorMessage } from '../../utils/error.js';
 import { ApiError, CancelledError } from '../../api/errors.js';
 import { buildModelOptionsFromThinkingMode, normalizeThinkingMode } from '../../utils/model-options.js';
 import { resolveRunAgentApiFormat } from '../../utils/layout-constants.js';
@@ -153,7 +154,24 @@ const VALID_TRANSITIONS: Record<RunStage, RunStage[]> = {
   cancelled: ['idle'],
 };
 
+const HOSTED_UPLOAD = /^ae-upload:\/\/[a-f0-9]{32}(?:\.[\p{L}\p{N}_-]{1,32})?$/u;
+const UPLOAD_RETRY_WINDOW_MS = 60_000;
+
+type PartialUpload = {
+  fileUri: string;
+  displayName: string;
+  uploadedAt: number;
+};
+
 export class RunEngineImpl implements RunEngine {
+  // Only the next attempt after a partial failure can reuse a hosted upload.
+  // Never persist references, retain File objects, or match files by metadata.
+  private retryUploads?: {
+    agentId: string;
+    sessionId: string;
+    agui: boolean;
+    entries: WeakMap<File, PartialUpload>;
+  };
   private _stage: RunStage = 'idle';
   private listeners = new Set<(event: RunEvent) => void>();
   private abortController: AbortController | null = null;
@@ -366,12 +384,16 @@ export class RunEngineImpl implements RunEngine {
     onCommandAdmitted?: (commandId: string) => void;
     onSessionUpsert?: (sessionId: string) => void;
     /** Legacy Responses HTTP admission, before the output stream finishes. */
+    onAttachmentsPrepared?: () => void;
+    onAttachmentFailure?: () => void;
     onDispatchResult?: (accepted: boolean) => void;
     onRecovered?: (sessionId: string, invocationId: string) => void;
     onSettled?: (sessionId: string | null, outcome?: RunSettlement) => void;
   }): boolean {
     if (this._stage !== 'idle') return false;
 
+    const previousUploads = this.retryUploads;
+    this.retryUploads = undefined;
     const operationEpoch = ++this.operationEpoch;
     this.abortController = new AbortController();
     const signal = this.abortController.signal;
@@ -382,6 +404,7 @@ export class RunEngineImpl implements RunEngine {
     this.emit({ type: 'activity', source: 'run', status: 'connecting',
       phase: this.activeSessionId ? '连接运行时' : '创建会话', countEvent: false });
     const isResponsesResume = draft.responsesInput !== undefined;
+    let filesPending = !isResponsesResume && draft.attachments.length > 0;
     let dispatchReported = false;
     const reportDispatch = (accepted: boolean) => {
       if (dispatchReported) return;
@@ -419,6 +442,8 @@ export class RunEngineImpl implements RunEngine {
             draft,
           );
           signal.throwIfAborted();
+          if (filesPending) draft.onAttachmentsPrepared?.();
+          filesPending = false;
           this.setStage('connecting');
           this.emit({
             type: 'activity',
@@ -490,9 +515,19 @@ export class RunEngineImpl implements RunEngine {
           return;
         }
 
-        const fileParts = await this.uploadFiles(draft, isResponsesResume);
+        const hostedTransport = this.config.hostedChatTransport;
+        const useAgui = shouldUseAguiForTurn(hostedTransport, draft.attachments, draft.executionMode, isResponsesResume);
+        const { fileParts, aguiParts } = await this.prepareFiles(
+          isResponsesResume ? [] : draft.attachments, useAgui,
+          hostedTransport?.Capabilities.InputFileReference === true, signal, sessionId,
+          previousUploads?.sessionId === sessionId && previousUploads.agentId === this.config.agentId
+            && previousUploads.agui === useAgui ? previousUploads.entries : undefined,
+        );
         signal.throwIfAborted();
 
+        if (useAgui && !hostedTransport?.Endpoint) throw new Error('当前 AG-UI 地址不可用，消息未发送。');
+        if (filesPending) draft.onAttachmentsPrepared?.();
+        filesPending = false;
         this.setStage('connecting');
         this.emit({ type: 'activity', phase: '连接运行时', status: 'connecting', countEvent: false });
         const apiFormat = isResponsesResume
@@ -501,11 +536,6 @@ export class RunEngineImpl implements RunEngine {
 
         const protocol = createProtocol(apiFormat);
 
-        const hostedTransport = this.config.hostedChatTransport;
-        const useAgui = !isResponsesResume
-          && !draft.executionMode
-          && draft.attachments.length === 0
-          && hostedTransport?.Protocol === 'ag-ui';
         const aguiClient = useAgui ? this.getAguiClient(sessionId) : null;
         if (aguiClient && hostedTransport) {
           this.setStage('streaming');
@@ -539,8 +569,12 @@ export class RunEngineImpl implements RunEngine {
           });
           let status: string | undefined;
           let pendingInterrupt = false;
+          let emptyStream = false;
           try {
-            const result = await aguiClient.run(draft.text, invocationId, observerSignal, admitted => {
+            const content: string | InputContent[] = aguiParts.length
+              ? [...(draft.text ? [{ type: 'text' as const, text: draft.text }] : []), ...aguiParts]
+              : draft.text;
+            const result = await aguiClient.run(content, invocationId, observerSignal, admitted => {
               commandId = admitted;
               draft.onCommandAdmitted?.(admitted);
               reportDispatch(true);
@@ -548,6 +582,7 @@ export class RunEngineImpl implements RunEngine {
             });
             status = observer.signal.aborted ? 'incomplete' : result.status;
             pendingInterrupt = result.pendingInterruptIds.some(id => Boolean(id));
+            emptyStream = result.emptyStream === true;
           } catch (error) {
             if (!commandId || signal?.aborted || !this.config.kernelCommandEventsEnabled) throw error;
             status = 'incomplete';
@@ -586,7 +621,11 @@ export class RunEngineImpl implements RunEngine {
             }
           }
           if (status === 'interrupted' || status === 'incomplete') {
-            settlement = this.endObservation(status === 'interrupted' && pendingInterrupt);
+            // An empty 2xx cannot prove rejection. Never retry or replace a replayable admission.
+            const notice = status === 'incomplete' && emptyStream && !commandId && !pendingInterrupt
+              ? 'AG-UI 未收到响应，暂时无法确认请求是否已受理。请先刷新会话核对结果，避免重复提交。'
+              : undefined;
+            settlement = this.endObservation(status === 'interrupted' && pendingInterrupt, notice);
             return;
           }
           if (status === 'cancelled' || status === 'canceled') {
@@ -723,10 +762,19 @@ export class RunEngineImpl implements RunEngine {
         this.emit({ type: 'stream_ended' });
       } catch (error) {
         if (this.operationEpoch !== operationEpoch) return;
+        if (filesPending) draft.onAttachmentFailure?.();
         this.failCompaction();
         const isAbort = this.abortController?.signal.aborted || error instanceof CancelledError
           || (error instanceof DOMException && error.name === 'AbortError')
           || (error instanceof ConversationClientError && error.code === 'conversation_aborted');
+        if (!isAbort && filesPending && this.stage === 'uploading-files') {
+          // No model request exists yet. Retain the draft for an explicit retry.
+          settlement = 'failed';
+          this.setStage('error');
+          this.emit({ type: 'error', unsentAttachments: true,
+            error: error instanceof Error ? error : new Error(String(error)) });
+          return;
+        }
         if (!isAbort) {
           const isNetwork = error instanceof TypeError;
           settlement = isNetwork ? 'unknown' : 'failed';
@@ -790,8 +838,9 @@ export class RunEngineImpl implements RunEngine {
 
   private async stopCurrentRun(): Promise<void> {
     if (['idle', 'stopping', 'cancelled', 'completing'].includes(this._stage)) return;
+    const uploading = this._stage === 'uploading-files';
     this.setStage('stopping');
-    const invocationId = this.invocationId;
+    const invocationId = uploading ? '' : this.invocationId;
     const sessionId = this.activeSessionId;
     const agentId = this.config.agentId;
     this.abortController?.abort();
@@ -805,7 +854,7 @@ export class RunEngineImpl implements RunEngine {
     this.setStage('cancelled');
     this.emit({
       type: 'system_message',
-      content: invocationId
+      content: uploading ? '已停止准备附件，本轮未发送。' : invocationId
         ? '已请求取消本次运行。'
         : '已停止接收本次输出；如果运行时不支持取消，后台执行可能仍会继续。',
     });
@@ -821,6 +870,7 @@ export class RunEngineImpl implements RunEngine {
   }
 
   disconnect(): void {
+    this.retryUploads = undefined;
     if (this._stage === 'idle') return;
     this.operationEpoch += 1;
     this.activeResponsesStream = undefined;
@@ -1180,11 +1230,11 @@ export class RunEngineImpl implements RunEngine {
   }
 
   /** Close this reader without emitting a terminal fact for the logical run. */
-  private endObservation(awaitingInput: boolean): RunSettlement {
+  private endObservation(awaitingInput: boolean, notice?: string): RunSettlement {
     this.setStage('completing');
     this.emit({ type: 'activity', phase: awaitingInput ? '等待人工确认' : '运行状态待确认',
       status: 'waiting', countEvent: false });
-    this.emit({ type: 'stream_ended' });
+    this.emit({ type: 'stream_ended', ...(notice && { notice }) });
     return awaitingInput ? 'awaiting-input' : 'unknown';
   }
 
@@ -1430,44 +1480,68 @@ export class RunEngineImpl implements RunEngine {
     return parts;
   }
 
-  private async uploadFiles(draft: { attachments: File[] }, isResponsesResume: boolean): Promise<Array<Record<string, unknown>>> {
+  private async prepareFiles(
+    files: File[], agui: boolean, references: boolean, signal: AbortSignal,
+    sessionId: string, previousUploads?: WeakMap<File, PartialUpload>,
+  ) {
+    const entries = new WeakMap<File, PartialUpload>();
     const fileParts: Array<Record<string, unknown>> = [];
-    if (isResponsesResume || draft.attachments.length === 0) return fileParts;
-
+    const aguiParts: InputContent[] = [];
+    if (!files.length) return { fileParts, aguiParts };
     this.setStage('uploading-files');
-    for (const file of draft.attachments) {
-      if (file.size > 100 * 1024 * 1024) {
-        this.emit({ type: 'system_message', content: `【系统提示】文件 ${file.name} 超过 100MB 限制，未发送。` });
-        continue;
-      }
-      if (file.type.startsWith('image/')) {
-        try {
-          fileParts.push({
-            type: 'input_image',
-            image_url: await this.imageFileToDataUrl(file),
-          });
-        } catch (error) {
-          this.emit({ type: 'system_message', content: `【系统提示】图片 ${file.name} 读取失败，原因: ${getErrorMessage(error)}` });
-        }
-        continue;
-      }
-      const formData = new FormData();
-      formData.append('file', file);
-      formData.append('AgentId', this.config.agentId);
-      try {
-        const uploadData = await this.api.uploadFile(formData, { signal: this.abortController?.signal });
-        if (uploadData?.FileData?.fileUri) {
-          fileParts.push({
-            type: 'input_file',
-            filename: uploadData.FileData.displayName || file.name,
-            file_url: uploadData.FileData.fileUri,
-          });
-        }
-      } catch (error) {
-        this.emit({ type: 'system_message', content: `【系统提示】文件 ${file.name} 上传失败，原因: ${getErrorMessage(error)}` });
+    if (agui && (files.length > 16 || files.reduce((n, file) => n + file.size, 0) > 20_000_000)) {
+      throw new Error('本轮最多支持 16 个附件，合计不超过 20 MB。请调整后再发送。');
+    }
+    for (const file of files) {
+      const invalidName = /[/\\]/.test(file.name) || Array.from(file.name).some(char => {
+        const code = char.charCodeAt(0);
+        return code < 32 || code === 127;
+      });
+      if (!file.size || file.size > 100 * 1024 * 1024 || invalidName) {
+        throw new Error(`附件 ${file.name} 为空、名称无效或超过 100 MB，本轮未发送。`);
       }
     }
-    return fileParts;
+    for (const file of files) {
+      signal.throwIfAborted();
+      const image = file.type.startsWith('image/');
+      const type = image ? 'image' : 'document';
+      const metadata = { filename: file.name };
+      try {
+        if (agui ? !references : image) {
+          const url = await this.imageFileToDataUrl(file);
+          signal.throwIfAborted();
+          if (agui) {
+            aguiParts.push({ type, metadata, source: {
+              type: 'data', mimeType: file.type || 'application/octet-stream', value: url.slice(url.indexOf(',') + 1),
+            } });
+          } else fileParts.push({ type: 'input_image', image_url: url });
+          continue;
+        }
+        const prior = previousUploads?.get(file);
+        const age = prior ? Date.now() - prior.uploadedAt : 0;
+        let uploaded = prior && age >= 0 && age < UPLOAD_RETRY_WINDOW_MS ? prior : undefined;
+        if (!uploaded) {
+          const data = new FormData();
+          data.append('file', file);
+          data.append('AgentId', this.config.agentId);
+          const result = (await this.api.uploadFile(data, { signal }))?.FileData;
+          signal.throwIfAborted();
+          if (!result?.fileUri || (agui && !HOSTED_UPLOAD.test(result.fileUri))) {
+            throw new Error('上传服务未返回有效引用。');
+          }
+          uploaded = { fileUri: result.fileUri, displayName: result.displayName, uploadedAt: Date.now() };
+        }
+        const uri = uploaded.fileUri;
+        if (HOSTED_UPLOAD.test(uri)) entries.set(file, uploaded);
+        if (agui) aguiParts.push({ type, metadata, source: { type: 'file', value: uri } });
+        else fileParts.push({ type: 'input_file', filename: uploaded.displayName || file.name, file_url: uri });
+      } catch {
+        signal.throwIfAborted();
+        this.retryUploads = { agentId: this.config.agentId, sessionId, agui, entries };
+        throw new Error(`附件 ${file.name} 读取或上传失败，本轮未发送。请重试或移除该附件。`);
+      }
+    }
+    return { fileParts, aguiParts };
   }
 
   private async imageFileToDataUrl(file: File): Promise<string> {
@@ -1538,8 +1612,8 @@ export class RunEngineImpl implements RunEngine {
     };
 
     if (!isResponsesResume) {
-      const parts: Array<Record<string, unknown>> = [{ type: 'input_text', text: draft.text.trim() }];
-      parts.push(...fileParts);
+      const text = draft.text.trim();
+      const parts = text || !fileParts.length ? [{ type: 'input_text', text }, ...fileParts] : fileParts;
       if (apiFormat === 'responses') {
         body.ResponsesInput = [{ role: 'user', content: parts }];
       }
@@ -1994,16 +2068,16 @@ export class RunEngineImpl implements RunEngine {
         this.emit({ type: 'compaction', phase: action.phase, trigger: action.trigger, compactedUntilSeqId: action.compactedUntilSeqId });
         break;
       case 'a2ui_surface_begin':
-        this.emit({ type: 'a2ui_surface_begin', surfaceId: action.surfaceId, surface: action.surface });
+        this.emit({ type: 'a2ui_surface_begin', runId: this.invocationId || messageId, surfaceId: action.surfaceId, surface: action.surface });
         break;
       case 'a2ui_surface_update':
-        this.emit({ type: 'a2ui_surface_update', surfaceId: action.surfaceId, surface: action.surface });
+        this.emit({ type: 'a2ui_surface_update', runId: this.invocationId || messageId, surfaceId: action.surfaceId, surface: action.surface });
         break;
       case 'a2ui_surface_end':
-        this.emit({ type: 'a2ui_surface_end', surfaceId: action.surfaceId });
+        this.emit({ type: 'a2ui_surface_end', runId: this.invocationId || messageId, surfaceId: action.surfaceId });
         break;
       case 'a2ui_interaction':
-        this.emit({ type: 'a2ui_interaction', surfaceId: action.surfaceId, interactionId: action.interactionId, kind: action.kind, inputSchema: action.inputSchema });
+        this.emit({ type: 'a2ui_interaction', runId: this.invocationId || messageId, surfaceId: action.surfaceId, interactionId: action.interactionId, kind: action.kind, inputSchema: action.inputSchema });
         break;
     }
   }

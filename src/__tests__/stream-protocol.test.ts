@@ -59,3 +59,28 @@ describe('StreamProtocol factory', () => {
     ]);
   });
 });
+
+describe('RunAgent closing snapshots', () => {
+  it.each([true, false])('recognizes the single sealed message under a new summary id (nested %s)', nested => {
+    const protocol = createProtocol('responses');
+    const state = protocol.createState();
+    const parse = (eventName: string, data: Record<string, unknown>) => protocol.parse({ eventName, data }, state);
+    parse('response.output_text.delta', { item_id: 'live', output_index: 1, delta: '合计' });
+    parse('response.output_text.done', { item_id: 'live', output_index: 1, text: '合计' });
+    const snapshot = { output_text: '合计', output: [
+      { id: 'summary', type: 'message', content: [{type: 'output_text', text: '合计'}] },
+    ] };
+    expect(parse('response.completed', nested ? { response: snapshot } : snapshot))
+      .toEqual([{ type: 'terminal', status: 'completed' }]);
+  });
+
+  it('preserves equal independent messages and a final-only output', () => {
+    const protocol = createProtocol('responses');
+    const data = { output_text: '同意同意', output: [
+      { id: 'first', type: 'message', text: '同意' },
+      { id: 'second', type: 'message', text: '同意' },
+    ] };
+    const actions = protocol.parse({ eventName: 'response.completed', data }, protocol.createState());
+    expect(actions.filter(x => x.type === 'text_final')).toHaveLength(2);
+  });
+});

@@ -14,10 +14,10 @@ import { ArrowUp, FileText, Paperclip, Square } from 'lucide-react';
 
 import { cn } from '@/lib/utils';
 import { useImeComposition } from '@/hooks/useImeComposition.js';
-import { useModelStore } from '@/stores/model.js';
-import type { ModelStore } from '@/stores/model.js';
-import type { ApprovalPolicyCapability, ExecutionPolicyCapability } from '@/types/capabilities.js';
-import type { RuntimeExecutionMode } from '@/core/run/types.js';
+import { useModelStore } from '../../stores/model.js';
+import type { ModelStore } from '../../stores/model.js';
+import type { ApprovalPolicyCapability, ExecutionPolicyCapability } from '../../types/capabilities.js';
+import type { RuntimeExecutionMode } from '../../core/run/types.js';
 
 import { ContextUsageIndicator } from './ContextUsageIndicator';
 import { ExecutionModeMenu } from './ExecutionModeMenu';

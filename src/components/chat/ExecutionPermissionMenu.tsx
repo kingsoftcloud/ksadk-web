@@ -11,7 +11,7 @@ import {
   resolveExecutionMode,
   useExecutionPermissionStore,
 } from '@/stores/execution-permission.js';
-import type { ExecutionPermissionMode, ExecutionPolicyCapability } from '@/types/capabilities.js';
+import type { ExecutionPermissionMode, ExecutionPolicyCapability } from '../../types/capabilities.js';
 
 const icons: Record<ExecutionPermissionMode, typeof Eye> = {
   'read-only': Eye,

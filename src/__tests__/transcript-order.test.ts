@@ -243,3 +243,33 @@ describe('history/live merge', () => {
     orderTranscript(input); expect(JSON.stringify(input)).toBe(before);
   });
 });
+
+describe('paging across a partial runtime item', () => {
+  const text: Message = {
+    id: 'runtime:r:s:a', runId: 'r', itemId: 'a', scopeId: 's', role: 'model',
+    content: 'answer', timestamp: 0, historyOrder: { seq: 15 },
+    blocks: [{ id: 'paint', type: 'text', content: 'answer', status: 'done' }],
+  };
+  const tool: Message = {
+    ...text, id: 'runtime:r:s:result', itemId: 'result', content: '', historyOrder: { seq: 14 },
+    tools: { call: { name: 'tool', args: '', output: '42', status: 'completed' } },
+    blocks: [{ id: 'first', type: 'tool', toolName: 'tool', args: '', output: '42', status: 'completed' }],
+  };
+  const baseline = [tool, text];
+  const history = baseline.map(m => ({ ...m, id: 'conversation:r:' + m.itemId }));
+  it('replaces reprojected fallback rows when paging reveals the complete run', () => {
+    const visible = structuredClone(baseline);
+    visible.forEach(row => { row.blocks![0].id = 'repaint'; });
+    expect(ids(mergeHistoryWithLive(history, baseline, visible, true))).toEqual(ids(history));
+  });
+  it('keeps real streamed changes to a block or tool even with the same sequence', () => {
+    for (const key of ['blocks', 'tools']) {
+      const visible = structuredClone(baseline);
+      if (key === 'blocks') visible[1].blocks![0] = { id: 'next', type: 'text', content: 'new', status: 'streaming' };
+      else visible[0].tools!.call.output = '43';
+      const result = mergeHistoryWithLive(history, baseline, visible, true);
+      expect(result.find(row => row.id === visible[0].id)?.tools).toEqual(visible[0].tools);
+      expect(result.find(row => row.id === visible[1].id)?.blocks).toEqual(visible[1].blocks);
+    }
+  });
+});

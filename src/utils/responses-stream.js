@@ -320,6 +320,15 @@ function normalizeOutputItem({ data, state, status }) {
 /** A resumed connection may see only the closing snapshot of a response. */
 function closingOutput(data, state, status) {
   const items = completedOutputItems(data);
+  const payload = data?.response ?? data;
+  const direct = firstString(payload?.output_text, payload?.text);
+  // RunAgent can generate a fresh message ID for its response-wide summary.
+  // Only collapse the sole, exact echo of an already sealed output. Distinct
+  // messages in a multi-item response may legitimately have identical text.
+  const sealedSummary = items.length === 1 && items[0]?.type === 'message'
+    && direct && state.messageTextByItem.size === 1 && state.finalMessages.size === 1
+    && state.finalMessages.values().next().value === direct && extractItemText(items[0]) === direct;
+  if (sealedSummary) return [];
   const actions = items.flatMap((item, output_index) => {
     if (status !== 'completed' && !['message', 'function_call', 'function_call_output'].includes(item?.type)
       && !(status === 'incomplete' && item?.type === 'mcp_approval_request')) return [];
@@ -331,8 +340,6 @@ function closingOutput(data, state, status) {
     }
     return normalizeOutputItem({ data: { ...data, output_index, item }, state, status: 'completed' });
   });
-  const payload = data?.response ?? data;
-  const direct = firstString(payload?.output_text, payload?.text);
   if (direct && !items.some(item => item?.type === 'message' && extractItemText(item))
     && !alreadyDisplayed(state, direct, '')) actions.push({ type: 'text_final', text: direct });
   return actions;
@@ -563,7 +570,7 @@ export function normalizeResponsesStreamEvent({ eventName, data, state }) {
     'response.a2ui.createSurface', 'a2ui.createSurface', 'createSurface',
   ]);
   if (surfaceBeginTypes.has(eventType)) {
-    const surface = data?.surface && typeof data.surface === 'object' ? data.surface : {};
+    const surface = data?.surface && typeof data.surface === 'object' ? data.surface : data || {};
     return [{
       type: 'a2ui_surface_begin',
       surfaceId: String(data?.surface_id || data?.surfaceId || surface.surface_id || surface.surfaceId || ''),
@@ -576,7 +583,7 @@ export function normalizeResponsesStreamEvent({ eventName, data, state }) {
     'response.a2ui.updateComponents', 'a2ui.updateComponents', 'updateComponents',
   ]);
   if (surfaceUpdateTypes.has(eventType)) {
-    const surface = data?.surface && typeof data.surface === 'object' ? data.surface : {};
+    const surface = data?.surface && typeof data.surface === 'object' ? data.surface : data || {};
     return [{
       type: 'a2ui_surface_update',
       surfaceId: String(data?.surface_id || data?.surfaceId || surface.surface_id || surface.surfaceId || ''),

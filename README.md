@@ -10,9 +10,21 @@ the KSADK embedded static UI.
   and keeps private deployment shell files such as Docker, nginx, Helm, image
   tags, and runtime environment injection outside this repository.
 
-## Upgrade to 0.3.26
+## AG-UI attachments
 
-Install with `npm install --save-exact @kingsoftcloud/ksadk-web@0.3.26`.
+A LangGraph chat uses the selected AG-UI transport when every new attachment has the matching boolean capability, `InputImage` or `InputDocument`. Hosted deployments can also advertise `InputFileReference` to receive scoped handles from UploadFile. Local deployments receive ordered, inline image and document parts. Each AG-UI turn allows up to 16 files and 20,000,000 decoded bytes in total.
+
+An older transport keeps the visible RunAgent compatibility notice. Plan and goal modes retain their existing route. A failed upload stops the turn and keeps the draft editable. Approval and form submissions resume the original wait without re-uploading files. Never retry an accepted request through another protocol.
+
+Run `npm run test:e2e:agui` for the browser contract. Set `KSADK_TEST_SDK_DIR` to a local Python checkout with the AG-UI extra and run `npm run build:ksadk` followed by `npm run test:e2e:a2ui-runtime` to exercise the real local runtime.
+
+## Upgrade to 0.3.27
+
+Install with `npm install --save-exact @kingsoftcloud/ksadk-web@0.3.27`.
+
+Rebuild the hosted app and refresh the embedded static bundle from the same reviewed package. Existing runtimes can keep using RunAgent for attachments. Enable native AG-UI uploads only when the runtime and the server both support the advertised file types. A transport change applies to new turns only. Finish pending approvals and forms on their original runtime before rolling it back.
+
+Verify a mixed text and image turn, a failed upload followed by a retry, and an approval across a refresh. When opening older history, check that streamed text, tools and cards appear once in the original order. Markdown emphasis next to Chinese, Japanese and Korean punctuation also works in messages containing math.
 
 Submitted approvals stay read-only when the next decision arrives. Streamed replies, tool results and plans keep their order across reconnects and paged history. Hosts that include the submission target in the accepted command event can restore a pending decision even without tab storage.
 
@@ -25,6 +37,14 @@ The GitHub Pages demo is published from the reviewed `build:demo` output and use
 https://kingsoftcloud.github.io/ksadk-web/
 
 ## Development
+
+The npm library compiles A2UI and the math plugins using the same dependency
+constraints as the hosted app. A2UI 0.13 uses the Zod 4 package's `zod/v3`
+entry for child links, field bindings and approvals. Other code uses Zod 4.
+Consumers do not need a global Zod override or the repository's Vite plugin.
+Keep React shared with the host and retain the input limits before validation.
+After building the library, run `node scripts/verify-packed-a2ui.mjs` to
+exercise a clean npm install, audit, form bindings and both decision events.
 
 ```bash
 npm ci

@@ -1257,7 +1257,7 @@ describe('RunEngineImpl', () => {
   });
 
   it.each([
-    ['disconnect', 'completed'], ['early EOF', 'completed'],
+    ['empty', 'completed'], ['disconnect', 'completed'], ['early EOF', 'completed'],
     ['disconnect', 'awaiting-input'], ['early EOF', 'awaiting-input'], ['early EOF', 'cancelled'],
   ] as const)('replays the admitted AG-UI command after %s to %s', async (failure, outcome) => {
     const warn = vi.spyOn(console, 'warn');
@@ -1311,11 +1311,14 @@ describe('RunEngineImpl', () => {
     engine.start({ sessionId, text: 'Keep the original run', attachments: [], onCommandAdmitted,
       onRecovered, onSettled, onInvocationCreated });
     await vi.waitFor(() => expect(onCommandAdmitted).toHaveBeenCalledWith(commandId));
-    stream!.enqueue(encode({ type: 'RUN_STARTED', threadId: sessionId,
-      runId: onInvocationCreated.mock.calls[0][0] }));
+    if (failure !== 'empty') {
+      stream!.enqueue(encode({ type: 'RUN_STARTED', threadId: sessionId,
+        runId: onInvocationCreated.mock.calls[0][0] }));
+    }
     if (failure === 'disconnect') stream!.error(new TypeError('network lost'));
     else stream!.close();
     await waitForEngineIdle(engine);
+    expect(events.filter(e => e.type === 'stream_ended' && e.notice)).toEqual([]);
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(api.subscribeSessionEvents).toHaveBeenCalledExactlyOnceWith(
       sessionId, 0, { commandId, signal: expect.any(AbortSignal) },
@@ -1942,6 +1945,29 @@ describe('RunEngineImpl', () => {
     });
     expect(uploadCalls).toHaveLength(1);
     expect(uploadCalls[0]?.get('AgentId')).toBe('agent-live');
+  });
+
+  it.each(['', '   '])('keeps file-only input ordered without an empty text prefix (%j)', async text => {
+    const calls: Record<string, unknown>[] = [];
+    const engine = createRunEngine(createApiFacade(calls));
+    engine.updateConfig({
+      agentId: 'agent-live',
+      apiFormats: ['responses'],
+      agentFramework: 'langgraph',
+      selectedModel: '',
+      thinkingMode: 'auto',
+    });
+    const image = new File(['png'], 'image.png', { type: 'image/png' });
+    const file = new File(['notes'], 'file.txt', { type: 'text/plain' });
+    engine.start({ text, attachments: [image, file], sessionId: 'session-live' });
+    await waitForCalls(calls);
+
+    const expected = [{ role: 'user', content: [
+      { type: 'input_image', image_url: 'data:image/png;base64,cG5n' },
+      { type: 'input_file', filename: 'file.txt', file_url: 'file-1' },
+    ] }];
+    expect(calls[0].Messages).toEqual(expected);
+    expect(calls[0].ResponsesInput).toEqual(expected);
   });
 
   it('sends image attachments as Responses input_image data URLs', async () => {
@@ -2608,6 +2634,40 @@ describe('RunEngineImpl', () => {
     expect(useStreamingStore.getState().getSessionActivity('session-unknown')?.status).toBe('waiting');
   });
 
+  it.each([true, false])('reports an unconfirmed empty AG-UI response only to its owner (visible=%s)', async visible => {
+    const sessionId = 'empty-agui';
+    const fetchMock = vi.fn(async () => new Response('', { headers: { 'content-type': 'text/event-stream' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const calls: Record<string, unknown>[] = [];
+    const engine = createRunEngine(createApiFacade(calls));
+    engine.updateConfig({
+      agentId: 'agent-live', apiFormats: ['responses'], agentFramework: 'langgraph',
+      selectedModel: '', thinkingMode: 'auto', kernelCommandEventsEnabled: true,
+      hostedChatTransport: {
+        Protocol: 'ag-ui', Runtime: 'copilotkit', Endpoint: '/agentengine/agui', Version: '1.0',
+        Capabilities: { A2UI: true, Interrupt: true, Cancel: true },
+      },
+    });
+    const before = useSessionStore.getState().currentSessionId;
+    useStreamingStore.getState().setBanner(null);
+    useSessionStore.setState({ currentSessionId: visible ? sessionId : 'elsewhere' });
+    try {
+      const onSettled = vi.fn();
+      engine.subscribe(event => dispatchRunEventToStores(event));
+      engine.start({ sessionId, text: 'No response', attachments: [], onSettled });
+      await waitForEngineIdle(engine);
+      expect(onSettled).toHaveBeenCalledExactlyOnceWith(sessionId, 'unknown');
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(calls).toEqual([]);
+      const banner = useStreamingStore.getState().banner;
+      if (visible) expect(banner).toMatchObject({ sessionId, message: expect.stringContaining('未收到响应') });
+      else expect(banner).toBeNull();
+    } finally {
+      useStreamingStore.getState().setBanner(null);
+      useSessionStore.setState({ currentSessionId: before });
+    }
+  });
+
   it('does not replace an existing session when the runtime returns an empty stream', async () => {
     const calls: Record<string, unknown>[] = [];
     const createdSessions: string[] = [];
@@ -3053,4 +3113,149 @@ describe('RunEngineImpl agent control receipts', () => {
     // A malformed receipt must not mutate run state further.
     expect(state.receipt).toBeNull();
   });
+});
+
+it.each(['sub/file', 'sub\\file', 'a\0b', 'a\nb', 'a\x1fb', 'a\x7fb'])(
+  'rejects invalid names before uploading even the first file (%j)', async name => {
+    const api = createApiFacade([]);
+    const upload = vi.fn();
+    api.uploadFile = upload;
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const engine = createRunEngine(api);
+    engine.updateConfig({
+      agentId: 'agent', apiFormats: ['responses'], agentFramework: 'langgraph',
+      selectedModel: '', thinkingMode: 'auto',
+      hostedChatTransport: { Protocol: 'ag-ui', Runtime: 'copilotkit', Endpoint: '/agui', Version: '1.0',
+        Capabilities: { A2UI: true, Interrupt: true, Cancel: true, InputDocument: true, InputFileReference: true } },
+    });
+    const onAttachmentFailure = vi.fn();
+    const onSettled = vi.fn();
+    engine.start({ sessionId: 'session', text: 'compare', onSettled, onAttachmentFailure,
+      attachments: ['中文 明细.txt', name].map(n => new File(['data'], n, { type: 'text/plain' })) });
+    await vi.waitFor(() => expect(onSettled).toHaveBeenCalled());
+    expect(onAttachmentFailure).toHaveBeenCalledOnce();
+    expect(upload).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
+
+it.each(['inline', 'reference', 'failure'])('makes one attachment decision before dispatch (%s)', async mode => {
+  const api = createApiFacade([]);
+  const upload = vi.fn(async () => ({ FileData: { fileUri: 'ae-upload://' + 'a'.repeat(32),
+    displayName: 'notes.txt', mimeType: 'text/plain' } }));
+  if (mode === 'failure') upload.mockResolvedValueOnce(await upload()).mockRejectedValueOnce(new Error('failure'));
+  upload.mockClear();
+  api.uploadFile = upload;
+  const fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+    const { runId, threadId } = JSON.parse(String(init?.body));
+    return new Response(['RUN_STARTED', 'RUN_FINISHED'].map(type =>
+      'data: ' + JSON.stringify({ type, runId, threadId }) + '\n\n').join(''),
+      { headers: { 'content-type': 'text/event-stream' } });
+  });
+  vi.stubGlobal('fetch', fetch);
+  const engine = createRunEngine(api);
+  engine.updateConfig({ agentId: 'agent', apiFormats: ['responses'], agentFramework: 'langgraph',
+    selectedModel: '', thinkingMode: 'auto',
+    hostedChatTransport: { Protocol: 'ag-ui', Runtime: 'copilotkit', Endpoint: '/agui', Version: '1.0',
+      Capabilities: { A2UI: true, Interrupt: true, Cancel: true, InputImage: true, InputDocument: true,
+        InputFileReference: mode !== 'inline' } } });
+  const onSettled = vi.fn();
+  const onAttachmentFailure = vi.fn();
+  engine.start({ sessionId: 'session', text: 'compare', onSettled, onAttachmentFailure,
+    attachments: [new File(['data'], 'test.png', { type: 'image/png' }),
+      new File(['notes'], 'notes.txt', { type: 'text/plain' })] });
+  await vi.waitFor(() => expect(onSettled).toHaveBeenCalled());
+  expect(upload).toHaveBeenCalledTimes(mode === 'inline' ? 0 : 2);
+  if (mode === 'failure') {
+    expect(onAttachmentFailure).toHaveBeenCalledOnce();
+    expect(fetch).not.toHaveBeenCalled();
+    return;
+  }
+  expect(fetch).toHaveBeenCalledOnce();
+  const body = JSON.parse(String(fetch.mock.calls[0][1]?.body));
+  expect(body.messages[0].content).toMatchObject([{ type: 'text', text: 'compare' },
+    { type: 'image' }, { type: 'document', source: { type: mode === 'inline' ? 'data' : 'file' } }]);
+});
+
+it.each(['retry', 'remove', 'session', 'agent', 'replaced', 'expired', 'disconnect', 'legacy'])(
+  'limits partial attachment reuse to the failed draft (%s)', async mode => {
+    const calls: Record<string, unknown>[] = [];
+    const api = createApiFacade(calls);
+    const first = new File(['a'], '明细.txt', { type: 'text/plain', lastModified: 123 });
+    const other = new File(['b'], first.name, { type: first.type, lastModified: 123 });
+    const result = (id: string) => ({
+      FileData: { fileUri: 'ae-upload://' + id.repeat(32), displayName: first.name, mimeType: first.type },
+    });
+    const upload = vi.fn(async () => result('b'))
+      .mockResolvedValueOnce(mode === 'legacy'
+        ? { FileData: { ...result('a').FileData, fileUri: 'ksadk-upload://legacy' } }
+        : result('a'))
+      .mockRejectedValueOnce(new Error('upload interrupted'));
+    api.uploadFile = upload;
+    const engine = createRunEngine(api);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000000);
+    async function send(sessionId: string, attachments: File[]) {
+      const onSettled = vi.fn();
+      expect(engine.start({ sessionId, attachments, text: 'compare', onSettled })).toBe(true);
+      await vi.waitFor(() => expect(onSettled).toHaveBeenCalledOnce());
+    }
+    try {
+      await send('session', [first, other]);
+      expect(calls).toHaveLength(0);
+      if (mode === 'expired') now.mockReturnValue(2000000);
+      if (mode === 'agent') engine.updateConfig({ agentId: 'other', apiFormats: ['responses'],
+        agentFramework: '', selectedModel: '', thinkingMode: 'auto' });
+      if (mode === 'disconnect') engine.disconnect();
+      const files = mode === 'remove' ? [first] : mode === 'replaced' ? [other] : [first, other];
+      await send(mode === 'session' ? 'another' : 'session', files);
+      const reused = mode === 'retry' || mode === 'remove';
+      expect(upload).toHaveBeenCalledTimes(2 + files.length - Number(reused));
+      expect(calls).toHaveLength(1);
+      expect(JSON.stringify(calls[0]).includes(result('a').FileData.fileUri)).toBe(reused);
+      if (reused) {
+        await send('session', [first]);
+        expect(upload).toHaveBeenCalledTimes(2 + files.length);
+        expect(JSON.stringify(calls[1])).not.toContain(result('a').FileData.fileUri);
+      }
+    } finally {
+      now.mockRestore();
+      engine.disconnect();
+    }
+  },
+);
+
+it('keeps unsubmitted file errors out of history and clears only the retrying session banner', async () => {
+  const calls: Record<string, unknown>[] = [];
+  const api = createApiFacade(calls);
+  api.uploadFile = vi.fn().mockRejectedValue(new Error('interrupted'));
+  const engine = createRunEngine(api);
+  const prior = [{ id: 'old', role: 'model' as const, content: 'previous reply', timestamp: 1 }];
+  useMessageStore.getState().setMessages(prior);
+  const unsubscribe = engine.subscribe(event =>
+    dispatchRunEventToStores(event, { visible: true }));
+  try {
+    const onSettled = vi.fn();
+    const attachments = [new File(['test'], '记录.txt', { type: 'text/plain' })];
+    expect(engine.start({ sessionId: 'files', text: 'compare', attachments, onSettled })).toBe(true);
+    await vi.waitFor(() => expect(onSettled).toHaveBeenCalledOnce());
+    expect(calls).toHaveLength(0);
+    expect(useMessageStore.getState().messages).toEqual(prior);
+    const banner = useStreamingStore.getState().banner;
+    expect(banner?.message).toContain('记录.txt');
+    const connect = (sessionId: string) => dispatchRunEventToStores(
+      { type: 'stage_changed', stage: 'connecting', sessionId }, { visible: true });
+    connect('other');
+    expect(useStreamingStore.getState().banner).toEqual(banner);
+    connect('files');
+    expect(useStreamingStore.getState().banner).toBeNull();
+    dispatchRunEventToStores(
+      { type: 'error', sessionId: 'files', error: new Error('runtime failure') }, { visible: true });
+    expect(useMessageStore.getState().messages.at(-1)?.content).toContain('运行失败');
+  } finally {
+    unsubscribe();
+    useMessageStore.getState().setMessages([]);
+    useStreamingStore.getState().setBanner(null);
+    useStreamingStore.getState().setSessionStreaming('other', false);
+  }
 });

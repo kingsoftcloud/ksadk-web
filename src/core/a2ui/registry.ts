@@ -12,11 +12,20 @@ type Operation = Record<string, unknown>;
 export type A2uiHistoryAdapter = (input: {
   surfaceId: string; messages: Operation[]; answer: A2uiHistoryAnswer;
 }) => { messages: Operation[]; mapped: boolean };
+// A host may compile its catalog against its own copy of @a2ui/web_core.
+// Private Catalog fields and Zod internals are not part of this boundary.
+type RendererCatalog = Catalog<ReactCatalogComponent>;
+type CatalogInput = Pick<RendererCatalog, 'id' | 'protocolVersion' | 'catalogSchema'> & {
+  readonly components: ReadonlyMap<string, unknown>;
+  readonly functions: ReadonlyMap<string, unknown>;
+  readonly invoker: object;
+  readonly componentRefMap: object;
+};
 export type A2uiCatalogRegistration = {
   schema: Document;
   resources?: readonly Document[];
   /** Application code imports a trusted, bundled implementation in the browser. */
-  loadRenderer: () => Promise<Catalog<ReactCatalogComponent>>;
+  loadRenderer: () => Promise<CatalogInput>;
   /** Extra components using the standard label/value input bindings. */
   inputComponents?: readonly string[];
   historyAdapter?: A2uiHistoryAdapter;
@@ -118,7 +127,7 @@ export class A2uiCatalogRegistry {
 
   /** Schema-only processor; it never loads or executes React implementations. */
   validateMessages(messages: Operation[]): MessageProcessor<ComponentApi> {
-    if (!messages.length || messages.length > 4096 || new TextEncoder().encode(JSON.stringify(messages)).length > 1_048_576) {
+    if (!messages.length || !withinA2uiBudget(messages)) {
       throw new Error('A2UI 消息无效或超过展示预算。');
     }
     const processor = new MessageProcessor<ComponentApi>([...this.processorSchemas.values()].map(schema => {
@@ -166,7 +175,7 @@ export class A2uiCatalogRegistry {
           for (const name of Object.keys(entry.schema.functions as object || {})) {
             if (!renderer.functions.has(name)) throw new Error('A2UI 目录缺少函数实现。');
           }
-          return renderer;
+          return renderer as RendererCatalog;
         }).catch(error => { this.loaders.delete(id); throw error; });
         this.loaders.set(id, load);
       }
@@ -181,3 +190,21 @@ export function createA2uiCatalogRegistry(entries: readonly A2uiCatalogRegistrat
 }
 
 export const defaultA2uiCatalogRegistry = createA2uiCatalogRegistry();
+
+
+/** Bound nested model data before cloning, validating or rendering any operation. */
+export function withinA2uiBudget(messages: Operation[]): boolean {
+  if (messages.length > 4096) return false;
+  let remaining = 100_000;
+  function fits(value: unknown, depth: number): boolean {
+    if (depth > 64 || --remaining < 0) return false;
+    if (typeof value === 'string') return value.length <= 1_048_576;
+    if (!value || typeof value !== 'object') return true;
+    if (Array.isArray(value) && value.length > 8192) return false;
+    for (const key in value) {
+      if (Object.hasOwn(value, key) && !fits((value as Record<string, unknown>)[key], depth + 1)) return false;
+    }
+    return true;
+  }
+  return fits(messages, 0) && new TextEncoder().encode(JSON.stringify(messages)).length <= 1_048_576;
+}

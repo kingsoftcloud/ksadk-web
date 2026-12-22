@@ -31,6 +31,7 @@ export type A2uiRenderMode =
 export function validateA2uiPresentation(
   presentation: A2uiPresentation | null | undefined,
   localCatalog: unknown = defaultA2uiCatalogRegistry,
+  requireInputAction = false,
 ): A2uiRenderMode {
   if (!presentation) return basicFallbackFor(null);
   if (presentation.wireVersion !== A2UI_WIRE_VERSION) {
@@ -60,7 +61,33 @@ export function validateA2uiPresentation(
       return 'json-schema-form';
     }
     const model = registry.validateMessages(presentation.messages);
-    model.dispose();
+    try {
+      // A generated basic form can declare a button but omit it from the
+      // rendered tree. Custom catalogs own their event dispatch semantics.
+      if (requireInputAction && identities.has(a2uiManifest.catalog_id)) {
+        const canRespond = presentation.messages.some(message => {
+          const id = (message.createSurface as { surfaceId?: string } | undefined)?.surfaceId;
+          const surface = id && model.getSurface(id);
+          if (!surface) return false;
+          const components = surface.componentsModel;
+          const pending = [surface.rootId];
+          const visited = new Set<string>();
+          while (pending.length) {
+            const key = pending.pop()!;
+            if (visited.has(key)) continue;
+            visited.add(key);
+            const tree = components.get(key)?.componentTree as { action?: { event?: { name?: string } } } | undefined;
+            const event = tree?.action?.event?.name;
+            if (event && event !== 'cancel') return true;
+            pending.push(...components.getChildIds(key));
+          }
+          return false;
+        });
+        if (!canRespond) return 'json-schema-form';
+      }
+    } finally {
+      model.dispose();
+    }
   } catch {
     return 'json-schema-form';
   }

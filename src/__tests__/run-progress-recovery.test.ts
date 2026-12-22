@@ -1,3 +1,4 @@
+import { sharedInteractionStore } from '../core/interaction/index.js';
 import { createElement } from 'react';
 import { renderToString } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -288,6 +289,39 @@ describe.each([['AG-UI', aguiCaps], ['Responses', responsesCaps]] as const)('Ker
     expect(api.subscribeRunEvents).not.toHaveBeenCalled();
     expect(api.runAgent).not.toHaveBeenCalled();
   });
+
+  it.each([
+    { accepted: true, currentRun: 'wait-run', observe: true },
+    { accepted: false, currentRun: 'wait-run', observe: false },
+    { accepted: true, currentRun: 'another-run', observe: false },
+  ])('only follows an admitted answer on the matching waiting run ($accepted, $currentRun)',
+    async ({ accepted, currentRun, observe }) => {
+      const sessionId = 'a';
+      const events = [
+        { EventType: 'interaction.requested', SessionId: sessionId, InvocationId: 'wait-run',
+          SeqId: 1, Content: { interaction_id: 'approval', kind: 'approval', revision: 1 } },
+        ...(accepted ? [{ EventType: 'control.command_accepted', SessionId: sessionId, SeqId: 2, Content: {
+          command_type: 'submit_interaction', status: 'accepted', command_id: 'cmd',
+          interaction_submission: { run_id: 'wait-run', interaction_id: 'approval', expected_revision: 1 },
+        } }] : []),
+      ];
+      const { actions, api } = lifecycle({
+        listSessionEvents: vi.fn().mockResolvedValue({ Events: events, Total: events.length }),
+        getAgentStatus: vi.fn().mockResolvedValue(kernelStatus({
+          active_run_state: 'waiting', active_run_id: currentRun,
+        })),
+        subscribeRunEvents: vi.fn(() => new Promise<ReadableStream<Uint8Array>>(() => {})),
+      }, transportCaps);
+      try {
+        await actions.loadSession(sessionId);
+        if (accepted) expect(sharedInteractionStore.get(sessionId, 'approval')?.status).toBe('resolving');
+        expect(api.subscribeRunEvents).toHaveBeenCalledTimes(observe ? 1 : 0);
+        expect(api.runAgent).not.toHaveBeenCalled();
+      } finally {
+        actions.runSubscriptionAbortRef.current?.abort();
+        sharedInteractionStore.clearSession(sessionId);
+      }
+    });
 
   it('keeps the accepted interaction subscription when an earlier status read returns waiting', async () => {
     let resolveStatus!: (value: unknown) => void;

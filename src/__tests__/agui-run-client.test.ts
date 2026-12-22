@@ -379,3 +379,21 @@ describe('AguiRunClient', () => {
     });
   });
 });
+
+it('does not send previous user attachments on follow-up', async () => {
+  const bodies: string[] = [];
+  const client = new AguiRunClient({ url: '/agui', agentId: 'a', threadId: 's', onEvent: () => {},
+    fetch: async (_, init) => {
+      bodies.push(String(init?.body));
+      const { runId } = JSON.parse(String(init?.body));
+      return sse([{ type: 'RUN_STARTED', threadId: 's', runId },
+        { type: 'RUN_FINISHED', threadId: 's', runId, outcome: { type: 'success' } }]);
+    } });
+  await client.run([{ type: 'text', text: 'compare' },
+    { type: 'image', source: { type: 'data', mimeType: 'image/png', value: 'YWJj' } },
+    { type: 'document', source: { type: 'file', value: 'ae-upload://file' } }], 'one');
+  await client.run('continue', 'two');
+  expect(bodies.map(body => body.match(/"source":/g)?.length || 0)).toEqual([2, 0]);
+  expect(bodies[1]).toContain('compare');
+  expect(bodies[1]).not.toMatch(/ae-upload|YWJj/);
+});

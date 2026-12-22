@@ -11,9 +11,12 @@ const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(SCRIPT_DIR, '..');
 export const RELEASE_COMMANDS = Object.freeze([
   ['npm', ['test']],
-  ['npm', ['run', 'test:node']],
+  ['npm', ['run', 'typecheck']],
   ['npm', ['run', 'lint']],
   ['npm', ['run', 'build:all']],
+  // The SSR consumer test imports the freshly built library.
+  ['npm', ['run', 'test:node']],
+  ['npm', ['run', 'test:e2e:agui']],
   ['npm', ['run', 'test:e2e:conversation']],
   ['npm', ['run', 'test:e2e:demo']],
 ]);

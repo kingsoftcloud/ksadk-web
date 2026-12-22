@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, ListTodo, Plus, Target, Upload } from 'lucide-react';
 
 import { cn } from '@/lib/utils';
-import type { RuntimeExecutionMode } from '@/core/run/types.js';
+import type { RuntimeExecutionMode } from '../../core/run/types.js';
 
 export type RuntimeExecutionModeSupport = Record<RuntimeExecutionMode, boolean>;
 

@@ -74,7 +74,7 @@ function bootstrap() {
 }
 
 async function installFixture(page, settings = bootstrap()) {
-  const state = { approved: false, created: false, started: false, aguiBodies: [], title: 'AG-UI fixture', titleSource: 'ai', renames: [] };
+  const state = { approved: false, uploaded: 0, runAgent: 0, created: false, started: false, aguiBodies: [], title: 'AG-UI fixture', titleSource: 'ai', renames: [] };
 
   // AG-UI is the intended transport in this fixture. Explicitly advertise
   // canonical ConversationSurface absence so production fallback semantics
@@ -144,6 +144,13 @@ async function installFixture(page, settings = bootstrap()) {
   await page.route('**/agentengine/api/v1/**', async (route) => {
     const action = new URL(route.request().url()).pathname.split('/').pop();
     if (action === 'CreateSession') state.created = true;
+    if (action === 'RunAgent') state.runAgent++;
+    if (action === 'UploadFile') {
+      state.uploaded++;
+      return route.fulfill({ json: envelope({ FileData: {
+        fileUri: 'ae-upload://' + String(state.uploaded).repeat(32),
+      } }) });
+    }
     if (action === 'UpdateSession') {
       const body = route.request().postDataJSON();
       state.renames.push(body);
@@ -335,5 +342,249 @@ for (const preferred of ['ag-ui', 'responses']) {
     }
     expect(fixture.aguiBodies).toEqual([]);
     expect(fixture.created).toBe(false);
+  });
+}
+
+
+for (const [references, reload] of [[false, false], [true, false], [false, true], [true, true]]) {
+  test(`AG-UI ordered mixed input and approval without retransmission (references=${references}, reload=${reload})`, async ({ page }) => {
+    const settings = bootstrap();
+    settings.Capabilities.Attachments = true;
+    Object.assign(settings.HostedChat.Transports[0].Capabilities, {
+      InputImage: true, InputDocument: true, InputFileReference: references,
+    });
+    const fixture = await installFixture(page, settings);
+    await page.goto('/');
+    await expect(page.getByText('AG-UI Fixture', { exact: true })).toBeVisible();
+    await page.locator('input[type=file]').setInputFiles([
+      { name: 'sample.png', mimeType: 'image/png', buffer: Buffer.from('picture') },
+      { name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('notes') },
+    ]);
+    await expect(page.getByRole('button', { name: '移除附件 notes.txt' })).toBeVisible();
+    await expect(page.getByRole('status').filter({ hasText: 'RunAgent' })).toHaveCount(0);
+    const composer = page.locator('textarea[placeholder^="发送消息"]');
+    await composer.fill('阅读两个文件再提取金额');
+    await composer.press('Enter');
+    await expect(page.getByText('E2E 状态卡')).toBeVisible();
+    expect(fixture.aguiBodies).toHaveLength(1);
+    const content = fixture.aguiBodies[0].messages.at(-1).content;
+    expect(content.map(part => part.type)).toEqual(['text', 'image', 'document']);
+    expect(content[1].source.type).toBe(references ? 'file' : 'data');
+    if (reload) {
+      await page.reload();
+      await expect(page.getByTestId('interaction-tray')).toHaveCount(1);
+      expect(fixture.aguiBodies).toHaveLength(1);
+      expect(fixture.uploaded).toBe(references ? 2 : 0);
+    }
+    await page.getByRole('button', { name: '批准并继续' }).click();
+    await expect(page.getByText('审批已完成。')).toBeVisible();
+    expect(fixture.aguiBodies).toHaveLength(2);
+    expect(fixture.aguiBodies[1].resume).toHaveLength(1);
+    expect(JSON.stringify(fixture.aguiBodies[1])).not.toContain(content[1].source.value);
+    expect(JSON.stringify(fixture.aguiBodies[1])).not.toContain(content[2].source.value);
+    expect(fixture.uploaded).toBe(references ? 2 : 0);
+    expect(fixture.runAgent).toBe(0);
+  });
+}
+
+
+test('keeps the failed attachment draft editable and does not submit a partial turn', async ({ page }) => {
+  const settings = bootstrap();
+  settings.Capabilities.Attachments = true;
+  Object.assign(settings.HostedChat.Transports[0].Capabilities, {
+    InputDocument: true, InputFileReference: true,
+  });
+  const fixture = await installFixture(page, settings);
+  await page.route('**/agentengine/api/v1/UploadFile', route => route.fulfill({ json: envelope({}) }));
+  await page.goto('/');
+  const composer = page.locator('textarea[placeholder^="发送消息"]');
+  await expect(composer).toBeVisible();
+  await page.locator('input[type=file]').setInputFiles({
+    name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('notes'),
+  });
+  await composer.fill('请提取文件摘要');
+  const attempted = page.waitForResponse(response => response.url().endsWith('/UploadFile'));
+  await composer.press('Enter');
+  await attempted;
+  await expect(composer).toHaveValue('请提取文件摘要');
+  await expect(page.getByRole('button', { name: '移除附件 notes.txt' })).toBeVisible();
+  expect(fixture.aguiBodies).toHaveLength(0);
+  expect(fixture.runAgent).toBe(0);
+});
+
+test('retries a partial upload without resending the first same-name file', async ({ page }) => {
+  const settings = bootstrap();
+  settings.Capabilities.Attachments = true;
+  Object.assign(settings.HostedChat.Transports[0].Capabilities, {
+    InputImage: true, InputDocument: true, InputFileReference: true,
+  });
+  const fixture = await installFixture(page, settings);
+  let attempts = 0;
+  await page.route('**/agentengine/api/v1/UploadFile', route => {
+    attempts++;
+    if (attempts === 2) return route.fulfill({ json: envelope({}) });
+    return route.fallback();
+  });
+  await page.goto('/');
+  const composer = page.locator('textarea[placeholder^="发送消息"]');
+  await expect(composer).toBeVisible();
+  await page.locator('input[type=file]').setInputFiles(['north', 'south'].map(text => ({
+    name: '单据 #1.txt', mimeType: 'text/plain', buffer: Buffer.from(text),
+  })));
+  const files = page.getByRole('button', { name: '移除附件 单据 #1.txt' });
+  await expect(files).toHaveCount(2);
+  await composer.fill('按顺序读出两笔单据');
+  await composer.press('Enter');
+  await expect.poll(() => attempts).toBe(2);
+  await expect(composer).toHaveValue('按顺序读出两笔单据');
+  await expect(files).toHaveCount(2);
+  expect(fixture.aguiBodies).toHaveLength(0);
+  await composer.press('Enter');
+  await expect.poll(() => fixture.aguiBodies.length).toBe(1);
+  expect(attempts).toBe(3);
+  expect(fixture.uploaded).toBe(2);
+  expect(fixture.aguiBodies[0].messages.at(-1).content.slice(1).map(p => p.source.value))
+    .toEqual(['ae-upload://' + '1'.repeat(32), 'ae-upload://' + '2'.repeat(32)]);
+  expect(fixture.runAgent).toBe(0);
+});
+
+test('keeps drafts and failed uploads with their originating session across navigation', async ({ page }) => {
+  const settings = bootstrap();
+  settings.Capabilities.Attachments = true;
+  Object.assign(settings.HostedChat.Transports[0].Capabilities, { InputDocument: true, InputFileReference: true });
+  const fixture = await installFixture(page, settings);
+  const sessions = [SESSION_ID, 'second'].map((SessionId, i) => ({
+    SessionId, AgentId: 'fixture-agent', Title: i ? '验收乙' : '验收甲', TitleSource: 'manual',
+  }));
+  await page.route('**/agentengine/api/v1/ListSessions', route => route.fulfill({
+    json: envelope({ Sessions: sessions, Total: 2, Page: 1, PageSize: 30 }),
+  }));
+  await page.route('**/agentengine/api/v1/GetSession', route => route.fulfill({
+    json: envelope({ Session: sessions.find(s => s.SessionId === route.request().postDataJSON().SessionId) }),
+  }));
+  const upload = new Promise(resolve => page.route('**/agentengine/api/v1/UploadFile', route => resolve(route)));
+  await page.goto('/');
+  const editor = page.locator('textarea[placeholder^="发送消息"]');
+  const file = page.getByRole('button', { name: '移除附件 notes.txt' });
+  const select = title => page.getByRole('complementary').getByText(title, { exact: true }).first().click();
+  await select('验收甲');
+  await editor.fill('未发送的草稿');
+  await page.locator('input[type=file]').setInputFiles({
+    name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('notes'),
+  });
+  await expect(file).toBeVisible();
+  await select('验收乙');
+  await expect(file).toHaveCount(0);
+  await expect(editor).toHaveValue('');
+  await editor.fill('乙的草稿');
+  await select('验收甲');
+  await expect(editor).toHaveValue('未发送的草稿');
+  await expect(file).toBeVisible();
+  await editor.press('Enter');
+  const route = await upload;
+  await select('验收乙');
+  await route.fulfill({ json: envelope({}) });
+  await expect(editor).toHaveValue('乙的草稿');
+  await expect(file).toHaveCount(0);
+  await select('验收甲');
+  await expect(editor).toHaveValue('未发送的草稿');
+  await expect(file).toBeVisible();
+  const storage = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]));
+  expect(storage).not.toMatch(/notes\.txt|未发送的草稿|乙的草稿/);
+  await page.reload();
+  await expect(page.getByText(/请重新选择附件/)).toBeVisible();
+  await expect(file).toHaveCount(0);
+  await select('验收乙');
+  await expect(page.getByText(/请重新选择附件/)).toHaveCount(0);
+  expect(fixture.aguiBodies).toHaveLength(0);
+  expect(fixture.runAgent).toBe(0);
+});
+
+for (const action of ['reload', 'stop']) {
+  test(`never sends a partial message on ${action} during upload`, async ({ page }) => {
+    const settings = bootstrap();
+    settings.Capabilities.Attachments = true;
+    Object.assign(settings.HostedChat.Transports[0].Capabilities, { InputDocument: true, InputFileReference: true });
+    const fixture = await installFixture(page, settings);
+    const upload = new Promise(resolve => page.route('**/agentengine/api/v1/UploadFile', route => resolve(route)));
+    await page.goto('/');
+    const editor = page.locator('textarea[placeholder^="发送消息"]');
+    await editor.fill('处理上传中断');
+    await page.locator('input[type=file]').setInputFiles({
+      name: 'input.txt', mimeType: 'text/plain', buffer: Buffer.from('input'),
+    });
+    await editor.press('Enter');
+    const route = await upload;
+    if (action === 'reload') {
+      await page.reload();
+      await expect(page.getByText(/请重新选择附件/)).toBeVisible();
+      await expect(page.getByRole('button', { name: '移除附件 input.txt' })).toHaveCount(0);
+    } else {
+      await page.locator('button[title="停止生成"],button[title="保留恢复点并结束本次执行"]').first().click();
+      await route.fulfill({ json: envelope({}) });
+      await expect(editor).toHaveValue('处理上传中断');
+      await expect(page.getByRole('button', { name: '移除附件 input.txt' })).toBeVisible();
+    }
+    expect(fixture.aguiBodies).toHaveLength(0);
+    expect(fixture.runAgent).toBe(0);
+  });
+}
+
+for (const protocol of ['ag-ui', 'responses']) {
+  test(`keeps the last valid form and recovers after an oversized live card on ${protocol}`, async ({ page }) => {
+    const settings = bootstrap();
+    settings.HostedChat.PreferredTransport = protocol;
+    settings.HostedChat.Transports = settings.HostedChat.Transports.filter(t => t.Protocol === protocol);
+    settings.HostedChat.Transports[0].Capabilities.A2UI = true;
+    await installFixture(page, settings);
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.name));
+    const agui = protocol === 'ag-ui';
+    const sizes = [200, 201, 1];
+    let sent = 0;
+    await page.route(agui ? '**/agentengine/agui' : '**/agentengine/api/v1/RunAgent', async route => {
+      const n = sizes[sent++];
+      const { runId } = route.request().postDataJSON();
+      const surfaceId = 's' + n;
+      const messageId = 'm' + n;
+      const text = '完成核对 ' + n;
+      const catalogId = 'a2ui.org/catalogs/basic/v1.0';
+      const components = [{ id: 'root', component: 'Form', title: '核对单',
+        fields: Array.from({ length: n }, (_, i) => ({ name: 'f' + i, label: '字段' + i })) }];
+      const events = agui ? [
+        { type: 'RUN_STARTED', threadId: SESSION_ID, runId },
+        { type: 'TEXT_MESSAGE_START', messageId, role: 'assistant' },
+        { type: 'TEXT_MESSAGE_CONTENT', messageId, delta: text },
+        { type: 'ACTIVITY_SNAPSHOT', messageId: 'card' + n, activityType: 'a2ui-surface',
+          content: { surfaceId, a2ui_operations: [
+            { version: 'v0.9', createSurface: { surfaceId, catalogId } },
+            { version: 'v0.9', updateComponents: { surfaceId, components } },
+          ] } },
+        { type: 'TEXT_MESSAGE_END', messageId },
+        { type: 'RUN_FINISHED', threadId: SESSION_ID, runId, outcome: { type: 'success' } },
+      ] : [
+        { type: 'response.created', response: { id: messageId } },
+        { type: 'response.output_text.done', output_index: 0, item_id: messageId, text },
+        { type: 'a2ui.surface.begin', surface_id: surfaceId, surface: {
+          surface_id: surfaceId, catalog_id: catalogId, components, data_model: {},
+        } },
+        { type: 'response.completed', response: { id: messageId, status: 'completed', output_text: text } },
+      ];
+      await route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse(events) });
+    });
+    await page.goto('/');
+    const editor = page.locator('[data-slot=composer-form] textarea').first();
+    const box = page.locator('[data-slot=message-list]').first();
+    for (const n of sizes) {
+      await editor.fill('核对 ' + n);
+      await editor.press('Enter');
+      await expect(box).toContainText('完成核对 ' + n);
+      if (n === 201) await expect(box).toContainText('未通过兼容目录校验');
+      const fields = box.locator('form input, form textarea');
+      await expect(fields).toHaveCount(n === 1 ? 201 : 200);
+      if (!agui) await expect(fields.first()).toBeDisabled();
+    }
+    expect(sent).toBe(3);
+    expect(errors).toHaveLength(0);
   });
 }

@@ -102,6 +102,24 @@ describe('declared A2UI approval actions', () => {
     expect(html).not.toContain('interaction-a2ui-cancel');
   });
 
+  it.each([false, true])('uses the saved input schema when the submit button is orphaned (connected=%s)', connected => {
+    const a2ui = presentation([create(), update([
+      { id: 'root', component: 'Card', child: 'content' },
+      { id: 'content', component: 'Column', children: connected ? ['name', 'submit'] : ['name'] },
+      { id: 'name', component: 'TextField', label: '名称', value: { path: '/answer/name' } },
+      { id: 'submit', component: 'Button', child: 'label', action: { event: { name: 'submit' } } },
+      { id: 'label', component: 'Text', text: '提交参数' },
+    ])]);
+    const requestSchema = { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] };
+    const html = renderToStaticMarkup(createElement(InteractionTray, {
+      interactions: [{ ...requested, kind: 'structured_input', requestSchema, presentation: { a2ui } }],
+      activeIndex: 0, onSelectIndex: () => {}, onRespond: () => {},
+    }));
+    expect(html.includes('interaction-a2ui-surface')).toBe(connected);
+    expect(html.includes('interaction-schema-form')).toBe(!connected);
+    expect(html).not.toContain('interaction-approve"');
+  });
+
   it('fills missing decisions with default controls, keeping untyped input separate', () => {
     const onlyApprove = [...messages(), update([
       { id: 'root', component: 'Column', children: ['yes'] },

@@ -1,3 +1,4 @@
+import type { HostedDrafts } from '../core/conversation/hosted-drafts.js';
 import { bindSubmittedInput, localSubmittedTurns, mergeHistoryWithLive, orderTranscript, preserveRecoveredUserInput, restoreEarlierTurns, restoreResponsesTranscript } from '../utils/transcript-order.js';
 import { isHistoryPreparing, readPreparedHistory } from '../utils/history-preparation.js';
 import { bootstrapPresentationProfile } from '../core/conversation/agent.js';
@@ -310,6 +311,7 @@ function terminalActivityForRunEvent(event: SessionEventRecord): {
 }
 
 type SessionLifecycleContext = {
+  hostedDrafts?: HostedDrafts;
   agentId: string;
   currentSessionId: string | null;
   isMobile: boolean;
@@ -323,6 +325,7 @@ type SessionLifecycleContext = {
 
 export function useSessionLifecycle(ctx: SessionLifecycleContext) {
   const {
+    hostedDrafts,
     agentId,
     api,
     isMobile,
@@ -696,6 +699,12 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     [api, responsesStreamRef],
   );
 
+  const releasePendingFollow = useRef<(() => void) | null>(null);
+  useEffect(() => () => {
+    releasePendingFollow.current?.();
+    releasePendingFollow.current = null;
+  }, [agentId, api, ctx.currentSessionId]);
+
   const followAcceptedInteraction = useCallback((interaction: Interaction) => {
     // The inbox receipt does not mean the run has finished resuming. Follow
     // its durable identity even while GetSession still projects waiting_input.
@@ -723,7 +732,32 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     // After reload/disconnect there is no live owner and recovery still follows.
     if (ownsLiveStream && (Boolean(interaction.extensions?.mcpAuthorization)
       || (uiCapabilitiesRef.current.KernelSessionEventsByCommand === true
-        && activity.runId === interaction.runId))) return;
+        && activity.runId === interaction.runId))) {
+      // An approval receipt can beat the final interrupt frame. Let the live
+      // owner finish first, then follow only an unresolved admitted command.
+      const { sessionId, interactionId, runId, revision } = interaction;
+      const pending = () => {
+        const current = sharedInteractionStore.get(sessionId, interactionId);
+        return current?.status === 'resolving' && current.runId === runId
+          && current.revision === revision && current.extensions.submit_command_id;
+      };
+      const command = pending();
+      if (!command) return;
+      releasePendingFollow.current?.();
+      const release = useStreamingStore.subscribe(state => {
+        if (state.isSessionStreaming(sessionId)) return;
+        release();
+        queueMicrotask(() => {
+          if (releasePendingFollow.current !== release) return;
+          releasePendingFollow.current = null;
+          if (useSessionStore.getState().currentSessionId === sessionId && pending() === command) {
+            followAcceptedInteraction(interaction);
+          }
+        });
+      });
+      releasePendingFollow.current = release;
+      return;
+    }
     void subscribeRunEvents({
       sessionId: interaction.sessionId,
       invocationId: interaction.runId,
@@ -888,12 +922,14 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
               }
               if (!status || statusController.signal.aborted || !isStillCurrentSession()) return { session: {} };
               const state = status.active_run_state;
-              const active = state === 'running' || state === 'pending';
+              // A submitted approval can still be waiting when the user switches back.
+              // Preserve its run ID so followingSubmission can match the durable receipt.
+              const active = state === 'running' || state === 'pending' || state === 'waiting';
               const seq = status.extensions.session_event_seq;
               return {
                 session: active && status.active_run_id ? {
                   ActiveInvocationId: status.active_run_id,
-                  ActiveRunStatus: state === 'pending' ? 'starting' : 'running',
+                  ActiveRunStatus: state === 'pending' ? 'starting' : state,
                 } : {},
                 kernelSeq: typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 ? seq : undefined,
               };
@@ -1471,6 +1507,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
   }, [fetchSessions]);
 
   const adoptCreatedSession = useCallback((newId: string, preserveMessages = false) => {
+    if (!currentSessionIdRef.current) hostedDrafts?.bind(agentIdRef.current, newId);
     localDraftAgentRef.current = null;
     // Responses can announce the existing session on every turn. That is an
     // acknowledgement, not navigation: keep its fixed snapshot and in-flight
@@ -1502,7 +1539,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       useUIStore.getState().setMobileSidebarOpen(false);
       useUIStore.getState().setMobileActionsOpen(false);
     }
-  }, [isMobile]);
+  }, [hostedDrafts, isMobile]);
 
   const startNewConversation = useCallback(() => {
     if (initialDirectoryRef.current) initialDirectoryRef.current.cancelled = true;

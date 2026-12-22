@@ -1,6 +1,8 @@
 import React, { Suspense, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
+import { markdownDomProps } from './markdown/markdown-dom-props.js';
 import remarkGfm from 'remark-gfm';
+import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly';
 import remarkBreaks from 'remark-breaks';
 import { preprocessMarkdown } from '../utils/markdown.js';
 import { rehypeWorkspaceFilePaths } from '../utils/workspace-file-paths.js';
@@ -69,7 +71,7 @@ function MarkdownImage({ src, alt, ...props }: MarkdownImageProps) {
     <figure className="my-3 max-w-full">
       <a href={safeSrc} target="_blank" rel="noopener noreferrer" title="查看原图">
         <img
-          {...props}
+          {...markdownDomProps(props)}
           src={safeSrc}
           alt={alt || '图片'}
           loading="lazy"
@@ -126,7 +128,7 @@ const markdownComponents = {
 
     if (isInline) {
       return (
-        <code className="break-all font-mono text-[0.92em] text-text-primary before:content-none after:content-none" {...props}>
+        <code className="break-all font-mono text-[0.92em] text-text-primary before:content-none after:content-none" {...markdownDomProps(props)}>
           {children}
         </code>
       );
@@ -151,17 +153,17 @@ const markdownComponents = {
   table({ children, ...props }: MarkdownTableProps) {
     return (
       <div className="mb-3 max-w-full overflow-x-auto rounded-lg border border-border">
-        <table className="w-full min-w-[36rem] table-auto border-collapse text-sm text-foreground" {...props}>
+        <table className="w-full min-w-[36rem] table-auto border-collapse text-sm text-foreground" {...markdownDomProps(props)}>
           {children}
         </table>
       </div>
     );
   },
   th({ children, ...props }: MarkdownCellProps) {
-    return <th className="break-words border-b border-border bg-muted/40 px-3 py-2 text-left align-top font-semibold text-foreground" {...props}>{children}</th>;
+    return <th className="break-words border-b border-border bg-muted/40 px-3 py-2 text-left align-top font-semibold text-foreground" {...markdownDomProps(props)}>{children}</th>;
   },
   td({ children, ...props }: MarkdownDataCellProps) {
-    return <td className="break-words border-b border-border px-3 py-2 align-top text-text-secondary" {...props}>{children}</td>;
+    return <td className="break-words border-b border-border px-3 py-2 align-top text-text-secondary" {...markdownDomProps(props)}>{children}</td>;
   },
   a({ children, href, ...props }: MarkdownLinkProps) {
      const filePath = (props as Record<string, unknown>)['data-workspace-file'];
@@ -172,7 +174,7 @@ const markdownComponents = {
            className="text-primary underline decoration-primary/40 underline-offset-2 hover:decoration-primary"
            title={`预览 ${filePath}`}
            onClick={(event) => { event.preventDefault(); openWorkspaceFilePreview(filePath); }}
-           {...props}
+           {...markdownDomProps(props)}
          >
            {children}
          </a>
@@ -180,7 +182,7 @@ const markdownComponents = {
      }
      const safeHref = safeMarkdownHref(href);
      if (!safeHref) return <span className="text-text-secondary">{children}</span>;
-     return <a href={safeHref} className="text-primary hover:underline" target="_blank" rel="noopener noreferrer" {...props}>{children}</a>
+     return <a href={safeHref} className="text-primary hover:underline" target="_blank" rel="noopener noreferrer" {...markdownDomProps(props)}>{children}</a>
   },
   img({ src, alt, ...props }: MarkdownImageProps) {
     return <MarkdownImage src={src} alt={alt} {...props} />;
@@ -193,7 +195,7 @@ const PlainMarkdown: React.FC<{ content: string }> = React.memo(({ content }) =>
   return (
     <div className="max-w-none break-words text-[14px] leading-[1.65] [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkBreaks]}
+        remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkBreaks]}
         rehypePlugins={[rehypeWorkspaceFilePaths]}
         components={markdownComponents}
       >

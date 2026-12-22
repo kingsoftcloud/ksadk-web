@@ -429,7 +429,7 @@ test('same session continues for three turns after canonical submits, with accep
   } finally { await page.close(); await runtime.stop(); }
 });
 
-test('attachment foreground fallback uses the same durable input and original checkpoint', async ({ page }, info) => {
+test('native AG-UI attachment uses the same durable input and original checkpoint', async ({ page }, info) => {
   const project = info.outputPath('project');
   const runtime = await startRuntime(project, 'resource', info.outputPath('runtime.log'));
   const starts = [];
@@ -448,7 +448,7 @@ test('attachment foreground fallback uses the same durable input and original ch
     await form.getByRole('button', { name: 'Submit request', exact: true }).click();
     await expect(page.getByText('Completed: attached-resource', { exact: true })).toHaveCount(1);
     await attachEvidence(info, project, waiting, submissions);
-    expect(starts).toEqual(['/agentengine/api/v1/RunAgent']);
+    expect(starts).toEqual(['/agentengine/agui']);
     expect(executions(project).filter(row => row.phase === 'initialize')).toHaveLength(1);
     expect(executions(project).filter(row => row.phase === 'tool')).toHaveLength(1);
     verifyOriginalThread(waiting, checkpoints(project));

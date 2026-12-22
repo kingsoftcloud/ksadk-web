@@ -1,3 +1,4 @@
+import { hostedDraftKey, type HostedDrafts } from '../core/conversation/hosted-drafts.js';
 import { bootstrapPresentationProfile } from '../core/conversation/agent.js';
 import { agentBlockRendererCatalog } from '../core/conversation/renderer-registry.js';
 import { useRef, useCallback, useEffect, useMemo } from 'react';
@@ -54,6 +55,7 @@ type RunAgentContext = {
   waitForPendingSessionCreation?: () => Promise<string | null>;
   /** `null` keeps an embedded host on the legacy action transport. */
   conversationClient?: ConversationClient | null;
+  hostedDrafts?: HostedDrafts;
   outbox?: OutboxStore;
 };
 
@@ -119,6 +121,7 @@ export function useRunAgent(ctx: RunAgentContext) {
     onSessionCreated,
     waitForPendingSessionCreation,
     uiCapabilities,
+    hostedDrafts,
     outbox,
   } = ctx;
 
@@ -310,13 +313,16 @@ export function useRunAgent(ctx: RunAgentContext) {
       if (owner.engine.stage !== 'idle') return false;
       owner.engine.updateConfig(config);
       if (outboxEntry && ledger) ledger.markSending(outboxEntry.requestId);
+      let placeholderId: string | undefined;
       if (owner.isVisible()) {
         useUIStore.getState().setMobileActionsOpen(false);
         // Queued turns already have user echoes, but their assistant row must
         // be created only when that turn starts and next to its own input.
-        appendOptimisticAssistant(draft.optimisticMessageId);
+        placeholderId = appendOptimisticAssistant(draft.optimisticMessageId);
       }
       useStreamingStore.getState().setSessionStreaming(owner.sessionId || owner.conversationId, true);
+      const fileOwner = () => hostedDraftKey(owner.agentId, owner.sessionId);
+      if (draft.attachments.length && responsesInput === undefined) hostedDrafts?.startUpload(fileOwner());
       const accepted = owner.engine.start({
         ...draft,
         sessionId: owner.sessionId,
@@ -342,6 +348,18 @@ export function useRunAgent(ctx: RunAgentContext) {
         },
         onSessionUpsert: () => {},
         onDispatchResult: confirmDispatch,
+        onAttachmentsPrepared: () => hostedDrafts?.finishUpload(fileOwner()),
+        onAttachmentFailure: () => {
+          hostedDrafts?.finishUpload(fileOwner(), draft);
+          // Preserve a newer draft and never leak files into a different session.
+          if (!owner.isVisible()) return;
+          useMessageStore.getState().patchMessages(rows => rows.filter(row =>
+            row.id !== draft.optimisticMessageId && row.id !== placeholderId));
+          const ui = useUIStore.getState();
+          if (!ui.input && !ui.attachments.length) {
+            useUIStore.setState({ input: draft.text, attachments: draft.attachments });
+          }
+        },
         onRecovered: (sessionId, invocationId) => {
           if (owner.isVisible() && owner.sessionId === sessionId) onRunRecovered?.(sessionId, invocationId);
         },
@@ -373,7 +391,7 @@ export function useRunAgent(ctx: RunAgentContext) {
       return dispatch;
     }
     return started;
-  }, [appendOptimisticAssistant, appendOptimisticMessage, config, ctx.agentIdRef, currentSessionIdRef, drainQueue, getOwner, onRunRecovered, onRunSettled, onSessionCreated, onUserInputBound, outbox, publishQueue, waitForPendingSessionCreation]);
+  }, [appendOptimisticAssistant, appendOptimisticMessage, config, ctx.agentIdRef, currentSessionIdRef, drainQueue, getOwner, hostedDrafts, onRunRecovered, onRunSettled, onSessionCreated, onUserInputBound, outbox, publishQueue, waitForPendingSessionCreation]);
 
   const stopGeneration = useCallback(() => {
     const engine = getEngine(currentSessionIdRef.current);

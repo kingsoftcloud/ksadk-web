@@ -1,4 +1,4 @@
-import { decodeGroupEvent, decodeGroupSnapshot, decodeExecutionSnapshot, TeamsError, validateGroupCreate } from './contracts.js';
+import { checkTeamsInput, decodeGroupEvent, decodeGroupSnapshot, decodeExecutionSnapshot, TeamsError, validateGroupCreate } from './contracts.js';
 import { GroupReducer } from './reducer.js';
 import type { LeaderStandbyConfiguration, MemberStreamRef, ConnectionStatus, ExecutionSnapshot, GroupCreateInput, GroupList, GroupMessageInput, GroupReceipt, GroupSnapshot, TaskAction, TeamControlAction, TeamInteractionInput } from './types.js';
 
@@ -32,6 +32,9 @@ export async function consumeTeamsSse(response: Response, signal: AbortSignal, o
   signal.addEventListener('abort', cancel, { once: true });
   const frame = (raw: string) => {
     throwIfAborted(signal);
+    if (new TextEncoder().encode(raw).length > MAX_JSON_BYTES) {
+      throw new TeamsError('event_too_large', '群事件超过客户端大小限制。');
+    }
     let type = 'message';
     const data: string[] = [];
     for (const line of raw.split(/\r?\n/)) {
@@ -41,6 +44,7 @@ export async function consumeTeamsSse(response: Response, signal: AbortSignal, o
     if (!data.length) return;
     let parsed: unknown;
     try { parsed = JSON.parse(data.join('\n')); } catch { throw new TeamsError('contract_mismatch', '无法解析群事件。'); }
+    checkTeamsInput(parsed);
     onFrame(type, parsed);
   };
   try {
@@ -49,13 +53,13 @@ export async function consumeTeamsSse(response: Response, signal: AbortSignal, o
       const { done, value } = await reader.read();
       throwIfAborted(signal);
       buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
-      if (buffer.length > 8_000_000) throw new TeamsError('event_too_large', '群事件超过客户端大小限制。');
       let boundary = /\r?\n\r?\n/.exec(buffer);
       while (boundary) {
         frame(buffer.slice(0, boundary.index));
         buffer = buffer.slice(boundary.index + boundary[0].length);
         boundary = /\r?\n\r?\n/.exec(buffer);
       }
+      if (buffer.length > MAX_JSON_BYTES) throw new TeamsError('event_too_large', '群事件超过客户端大小限制。');
       if (done) { if (buffer.trim()) frame(buffer); break; }
     }
   } finally {
@@ -66,6 +70,31 @@ export async function consumeTeamsSse(response: Response, signal: AbortSignal, o
 }
 
 /** Authenticated transport is injected by the host. No ambient selected-Agent state. */
+const MAX_JSON_BYTES = 2 * 1024 * 1024;
+
+async function readTeamsJson(response: Response): Promise<unknown> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new TeamsError('contract_mismatch', '群服务响应为空。');
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let text = '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > MAX_JSON_BYTES) throw new TeamsError('response_too_large', '群服务响应过大。');
+      text += decoder.decode(value, { stream: true });
+    }
+    const parsed: unknown = JSON.parse(text + decoder.decode());
+    checkTeamsInput(parsed);
+    return parsed;
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
 export class HttpTeamsClient {
   private readonly fetcher: TeamsFetch;
   private readonly baseUrl: string;
@@ -83,14 +112,14 @@ export class HttpTeamsClient {
     throwIfAborted(init.signal ?? undefined);
     const response = await this.fetcher(`${this.baseUrl}${path}`, init);
     if (!response.ok) {
-      const body = await response.json().catch(() => ({})) as { error?: { code?: string; message?: string }; code?: string; message?: string };
+      const body = await readTeamsJson(response).catch(() => ({})) as { error?: { code?: string; message?: string }; code?: string; message?: string };
       throw new TeamsError(body.error?.code ?? body.code ?? 'http_error', body.error?.message ?? body.message ?? `群服务请求失败（${response.status}）`, response.status);
     }
     return response;
   }
   private async json<T>(path: string, init: RequestInit = {}): Promise<T> {
     const response = await this.request(path, init);
-    return response.status === 204 ? undefined as T : response.json() as Promise<T>;
+    return response.status === 204 ? undefined as T : readTeamsJson(response) as Promise<T>;
   }
   private post<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
     return this.json(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal });

@@ -230,6 +230,7 @@ export function InteractionTray({
   const presentationMode = validateA2uiPresentation(
     active.presentation?.a2ui,
     localCatalog || registry,
+    active.kind === 'structured_input' && Boolean(active.requestSchema),
   );
   // The canonical JSON schema form is also the safe fallback whenever the
   // A2UI presentation cannot be validated: the schema comes from the

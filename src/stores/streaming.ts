@@ -14,6 +14,7 @@ export type StatusBanner = {
   kind: StatusBannerKind;
   message: string;
   retryAfterSec?: number;
+  unsentAttachments?: boolean;
   sessionId?: string | null;
   createdAt?: number;
 };
