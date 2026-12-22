@@ -1,4 +1,4 @@
-import type { ApprovalPolicyCapability } from '@/types/capabilities.js';
+import type { ApprovalPolicyCapability } from '../../types/capabilities.js';
 
 /**
  * A fixed deployment policy (single mode or Selectable === false) must not render

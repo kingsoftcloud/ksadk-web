@@ -12,11 +12,20 @@ type Operation = Record<string, unknown>;
 export type A2uiHistoryAdapter = (input: {
   surfaceId: string; messages: Operation[]; answer: A2uiHistoryAnswer;
 }) => { messages: Operation[]; mapped: boolean };
+// A host may compile its catalog against its own copy of @a2ui/web_core.
+// Private Catalog fields and Zod internals are not part of this boundary.
+type RendererCatalog = Catalog<ReactCatalogComponent>;
+type CatalogInput = Pick<RendererCatalog, 'id' | 'protocolVersion' | 'catalogSchema'> & {
+  readonly components: ReadonlyMap<string, unknown>;
+  readonly functions: ReadonlyMap<string, unknown>;
+  readonly invoker: object;
+  readonly componentRefMap: object;
+};
 export type A2uiCatalogRegistration = {
   schema: Document;
   resources?: readonly Document[];
   /** Application code imports a trusted, bundled implementation in the browser. */
-  loadRenderer: () => Promise<Catalog<ReactCatalogComponent>>;
+  loadRenderer: () => Promise<CatalogInput>;
   /** Extra components using the standard label/value input bindings. */
   inputComponents?: readonly string[];
   historyAdapter?: A2uiHistoryAdapter;
@@ -166,7 +175,7 @@ export class A2uiCatalogRegistry {
           for (const name of Object.keys(entry.schema.functions as object || {})) {
             if (!renderer.functions.has(name)) throw new Error('A2UI 目录缺少函数实现。');
           }
-          return renderer;
+          return renderer as RendererCatalog;
         }).catch(error => { this.loaders.delete(id); throw error; });
         this.loaders.set(id, load);
       }

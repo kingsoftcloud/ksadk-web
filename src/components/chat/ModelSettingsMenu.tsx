@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, ChevronDown } from 'lucide-react';
 
 import { cn } from '@/lib/utils';
-import type { ThinkingMode } from '@/stores/model.js';
+import type { ThinkingMode } from '../../stores/model.js';
 
 import type { ModelCatalogItem } from './types';
 

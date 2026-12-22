@@ -1,3 +1,4 @@
+import { a2uiZod } from "./a2ui-zod"
 import path from "path"
 import { readFileSync } from "node:fs"
 import { defineConfig } from "vite"
@@ -11,9 +12,10 @@ const external = [
 ]
 
 export default defineConfig({
-  plugins: [react(), a2uiAssets(), { name: "teams-styles", generateBundle() { this.emitFile({ type: "asset", fileName: "teams.css", source: readFileSync(path.resolve(__dirname, "src/components/teams/teams.css"), "utf8") }); } }],
+  plugins: [a2uiZod(), react(), a2uiAssets(), { name: "teams-styles", generateBundle() { this.emitFile({ type: "asset", fileName: "teams.css", source: readFileSync(path.resolve(__dirname, "src/components/teams/teams.css"), "utf8") }); } }],
   build: {
     outDir: "dist-lib",
+    license: { fileName: "THIRD_PARTY_LICENSES.md" },
     emptyOutDir: true,
     lib: {
       entry: {
@@ -38,7 +40,10 @@ export default defineConfig({
     rollupOptions: {
       // Inline JSON assets: external ESM JSON loses import attributes in the
       // library output and cannot be imported by Node/SSR consumers.
-      external: (id) => !id.endsWith('.json') && external.some((dependency) => id === dependency || id.startsWith(`${dependency}/`)),
+      external: (id, importer) =>
+        // Let a2uiZod resolve these imports before externalizing zod/v3.
+        !(id === 'zod' && importer?.replaceAll('\\', '/').includes('/@a2ui/')) &&
+        !id.endsWith('.json') && external.some((dependency) => id === dependency || id.startsWith(`${dependency}/`)),
     },
   },
 })

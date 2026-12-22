@@ -20,7 +20,7 @@ export function a2uiAssets(): Plugin {
       const manifest = JSON.parse(readFileSync(new URL('manifest.json', assetRoot), 'utf8'));
       const metadata = JSON.parse(readFileSync(new URL('package.json', root), 'utf8'));
       for (const [name, version] of Object.entries(manifest.packages)) {
-        if (name.startsWith('@a2ui/') && metadata.dependencies[name] !== version) {
+        if (name.startsWith('@a2ui/') && metadata.devDependencies[name] !== version) {
           throw new Error(`A2UI dependency differs from the catalog manifest: ${name}`);
         }
       }

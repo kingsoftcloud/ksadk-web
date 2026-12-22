@@ -34,12 +34,13 @@ https://kingsoftcloud.github.io/ksadk-web/
 
 ## Development
 
-The application uses Zod 4.6.7 or later within v4. A2UI 0.13 relies on
-the v3 schema metadata to discover child components and approval buttons.
-The Vite configuration selects the package's compatibility entry only for
-A2UI. Keep the input limits in front of A2UI validation. npm overrides apply
-to the installation root only. Independent embedders that enforce Zod 4 must
-also apply the scoped resolver in `a2ui-zod.ts` and check approval rendering.
+The npm library compiles A2UI and the math plugins using the same dependency
+constraints as the hosted app. A2UI 0.13 uses the Zod 4 package's `zod/v3`
+entry for child links, field bindings and approvals. Other code uses Zod 4.
+Consumers do not need a global Zod override or the repository's Vite plugin.
+Keep React shared with the host and retain the input limits before validation.
+After building the library, run `node scripts/verify-packed-a2ui.mjs` to
+exercise a clean npm install, audit, form bindings and both decision events.
 
 ```bash
 npm ci

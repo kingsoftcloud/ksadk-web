@@ -3,8 +3,8 @@ import { Check, ChevronDown, Hand, ShieldAlert, ShieldCheck } from 'lucide-react
 
 import { cn } from '@/lib/utils';
 import { usePermissionStore } from '@/stores/permission.js';
-import type { PermissionMode } from '@/core/run/types.js';
-import type { ApprovalPolicyCapability } from '@/types/capabilities.js';
+import type { PermissionMode } from '../../core/run/types.js';
+import type { ApprovalPolicyCapability } from '../../types/capabilities.js';
 
 type PermissionOption = {
   value: PermissionMode;

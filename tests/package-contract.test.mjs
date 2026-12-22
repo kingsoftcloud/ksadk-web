@@ -9,7 +9,7 @@ test('package metadata exposes release artifacts and public entrypoints', () => 
   assert.equal(packageJson.name, '@kingsoftcloud/ksadk-web');
   assert.match(packageJson.version, /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/);
   assert.deepEqual(packageJson.publishConfig, { access: 'public' });
-  assert.equal(packageJson.scripts['build:lib'], 'vite build --config vite.lib.config.ts && tsc -p tsconfig.lib.json');
+  assert.equal(packageJson.scripts['build:lib'], 'vite build --config vite.lib.config.ts && tsc -p tsconfig.lib.json && node scripts/a2ui-types.mjs');
   assert.equal(packageJson.scripts['build:demo'], 'VITE_DEMO_MODE=1 VITE_BASE_PATH=./ vite build --outDir dist-demo');
   assert.equal(packageJson.scripts['build:all'], 'npm run build:ksadk && npm run build:hosted && npm run build:demo && npm run build:lib');
   assert.equal(packageJson.scripts['test:node'], 'node --test tests/*.test.mjs');

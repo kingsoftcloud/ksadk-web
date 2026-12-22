@@ -34,12 +34,13 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
-      - run: npm run test:node
       - run: npm run build:lib
+      - run: npm run test:node
       - run: npm run build:ksadk
       - run: npm run build:hosted
       - run: npm run build:demo
       - run: npx playwright install --with-deps chromium
+      - run: node scripts/verify-packed-a2ui.mjs
       - run: npm run test:e2e:conversation
       - run: npm run test:e2e:demo
       - run: npm run test:e2e:interaction
