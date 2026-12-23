@@ -41,6 +41,8 @@ export class RuntimeConversationIngress {
   // Flat clients retain bare root IDs. Hidden child facts must never collide in that reducer.
   private readonly flatChildren = new ConversationItemReducer();
   private readonly seen = new Set<string>();
+  private readonly answerEvents = new Map<number, string>();
+  private feedbackTarget?: ConversationItemReducerState['feedbackTarget'];
   private readonly parents = new Map<string, string>();
   private readonly descriptorItemIds = new Map<string, string>();
   private readonly descriptors = new Map<string, Record<string, unknown>>();
@@ -88,6 +90,7 @@ export class RuntimeConversationIngress {
         item.payload.text = selectedParts(ids, parts).join('');
       }
     }
+    if (this.feedbackTarget) root.feedbackTarget = { ...this.feedbackTarget };
     return root;
   }
   apply(frame: Record<string, unknown>): ConversationItem | null {
@@ -441,6 +444,21 @@ export class RuntimeConversationIngress {
       ? this.flatChildren
       : this.conversation;
     reducer.apply(base);
+    // Session sequence numbers are authoritative. Never infer a rating from the
+    // last text, a command receipt, or a partial replay missing the named answer.
+    const seq = frame.seq;
+    if (frame.family === 'runtime' && (!frame.session_id || frame.session_id === this.sessionId)
+      && typeof seq === 'number' && Number.isSafeInteger(seq) && seq > 0) {
+      if (type === 'item.completed' && base.kind === 'assistant_text' && base.visibility === 'public') {
+        this.answerEvents.set(seq, event);
+      } else if (type === 'run.completed' && frame.status === 'completed' && !parent) {
+        const marker = record(record(source.metadata).ksadk_feedback);
+        const target = marker.assistant_seq;
+        const eventId = marker.version === 1 && typeof target === 'number' && target < seq
+          ? this.answerEvents.get(target) : undefined;
+        if (eventId) this.feedbackTarget = { runId: run, eventId };
+      }
+    }
     return base;
   }
 }

@@ -117,6 +117,8 @@ export type ConversationItemReducerState = {
   items: ConversationItem[];
   /** Serialized `(itemId, sourceEventId)` pairs used for reconnect replay. */
   appliedSources: string[];
+  /** SDK-confirmed committed answer, present only on a successful runtime replay. */
+  feedbackTarget?: { runId: string; eventId: string };
 };
 
 export type ConversationTextPresentation = {
