@@ -105,7 +105,7 @@ function applyPersistedToolOutcomes(
   sessionId: string, terminalRunIds: Set<string>,
 ): Message[] {
   const rejectedRuns = new Set<string>();
-  const timedOutRuns = new Set<string>();
+  const interruptedRuns = new Set<string>();
   const key = (run: string, id: string) => JSON.stringify([run, id]);
   const rejectedApprovals = new Set<string>();
   for (const row of records) {
@@ -120,8 +120,9 @@ function applyPersistedToolOutcomes(
     // Recovery can close the root under a different scope ID. A partial
     // page can also lack run.started. Do not settle resumable interrupts.
     if (frame?.event_type === 'run.interrupted' && !frame.parent_scope_id
-      && frame.reason === 'runtime_backend_timeout' && typeof frame.run_id === 'string') {
-      timedOutRuns.add(frame.run_id);
+      && !frame.interaction_id && typeof frame.run_id === 'string'
+      && (frame.reason === 'runtime_backend_timeout' || frame.reason === 'runtime_stream_failed')) {
+      interruptedRuns.add(frame.run_id);
     }
     if (frame?.item_kind !== 'data' || frame.event_type !== 'item.completed'
       || typeof frame.run_id !== 'string' || typeof frame.scope_id !== 'string'
@@ -142,7 +143,7 @@ function applyPersistedToolOutcomes(
       }
     }
   }
-  if (!rejectedRuns.size && !timedOutRuns.size) return messages;
+  if (!rejectedRuns.size && !interruptedRuns.size) return messages;
   // After coalescing, an unscoped row left beside scoped owners is ambiguous.
   const scopedCalls = new Set<string>();
   for (const message of messages) {
@@ -156,8 +157,8 @@ function applyPersistedToolOutcomes(
     if (message.agentBlock) return { ...message, agentBlock: { ...message.agentBlock,
       messages: message.agentBlock.messages.map(settle) } };
     const run = message.invocationId || message.runId;
-    if (!run || (!rejectedRuns.has(run) && !timedOutRuns.has(run)) || message.role !== 'model') return message;
-    const statusFor = (id: unknown, approvalId: unknown, status: string) => {
+    if (!run || (!rejectedRuns.has(run) && !interruptedRuns.has(run)) || message.role !== 'model') return message;
+    const statusFor = (id: unknown, approvalId: unknown, status: string, approval: unknown) => {
       if (!['running', 'paused', 'unknown'].includes(status)) return;
       const call = typeof id === 'string' ? key(run, id) : '';
       const scopes = scopesByCall.get(call);
@@ -165,14 +166,16 @@ function applyPersistedToolOutcomes(
         || (scopes && (message.scopeId ? scopes.has(message.scopeId) : scopes.size === 1 && !scopedCalls.has(call)))) {
         return { status: 'completed' as const, approvalStatus: 'rejected' as const };
       }
-      if (status !== 'unknown' && (terminalRunIds.has(run) || timedOutRuns.has(run))) return { status: 'unknown' as const };
+      // A transport failure says nothing about a suspended form or approval.
+      if (status === 'running' && approval !== 'pending' && interruptedRuns.has(run)) return { status: 'unknown' as const };
+      if (status !== 'unknown' && terminalRunIds.has(run)) return { status: 'unknown' as const };
     };
     return { ...message,
       tools: message.tools && Object.fromEntries(Object.entries(message.tools).map(([name, tool]) =>
-        [name, { ...tool, ...statusFor(tool.callId, tool.approvalRequestId, tool.status) }])),
+        [name, { ...tool, ...statusFor(tool.callId, tool.approvalRequestId, tool.status, tool.approvalStatus) }])),
       blocks: message.blocks?.map(block => {
         if (block.type !== 'tool') return block;
-        const fact = statusFor(block.extra?.callId, block.extra?.approvalRequestId, block.status);
+        const fact = statusFor(block.extra?.callId, block.extra?.approvalRequestId, block.status, block.extra?.approvalStatus);
         return fact ? { ...block, status: fact.status, extra: { ...block.extra,
           ...(fact.approvalStatus ? { approvalStatus: fact.approvalStatus } : {}) } } : block;
       }),

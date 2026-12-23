@@ -690,13 +690,13 @@ describe('interleaved canonical message history', () => {
         item_kind: 'tool_result', snapshot: { parts: [result] } }),
     ];
   };
-  it.each([true, false])('settles only unconfirmed tools after root backend timeout (partial=%s)', partial => {
-    const render = (reason: string, parent?: string) => {
+  it.each([true, false])('settles only unconfirmed tools after a root backend interruption (partial=%s)', partial => {
+    const render = (reason: string, parent?: string, interaction?: string) => {
       const rows = [
         ...(partial ? [] : [event(1, { event_type: 'run.started', scope_id: 'root', item_id: undefined })]),
         ...tool(2, 'done'), ...tool(5, 'pending').slice(0, 2),
         event(7, { event_type: 'run.interrupted', scope_id: 'recovery', item_id: undefined,
-          parent_scope_id: parent, reason }),
+          parent_scope_id: parent, interaction_id: interaction, reason }),
       ];
       const { messages } = rebuildPersistedSessionHistory([], rows, sessionId, 'agent-block-v1', rows[0].SeqId);
       return {
@@ -709,6 +709,31 @@ describe('interleaved canonical message history', () => {
     expect(render('runtime_backend_timeout', 'root')).toEqual({ tools: active, blocks: active });
     const ended = ['completed', 'unknown'];
     expect(render('runtime_backend_timeout')).toEqual({ tools: ended, blocks: ended });
+    expect(render('runtime_stream_failed', 'root')).toEqual({ tools: active, blocks: active });
+    expect(render('runtime_stream_failed', undefined, 'wait')).toEqual({ tools: active, blocks: active });
+    expect(render('runtime_stream_failed')).toEqual({ tools: ended, blocks: ended });
+  });
+
+  it('shows a safe failure for historical LangGraph checkpoint errors without hiding user text', () => {
+    const detail = 'aput commit outcome unknown for thread=private-thread checkpoint=private-id';
+    const render = (message: string) => {
+      const rows = [
+        event(1, { event_type: 'run.started', scope_id: 'root', item_id: undefined }),
+        event(2, { event_type: 'item.started', initial: { parts: [] } }),
+        event(3, { event_type: 'item.completed', snapshot: { parts: [text(detail)] } }),
+        ...tool(4, 'done'),
+        event(7, { event_type: 'run.failed', scope_id: 'root', item_id: undefined,
+          error: { code: 'langgraph_failed', source: 'langgraph', message } }),
+      ];
+      return rebuildPersistedSessionHistory([], rows, sessionId, 'agent-block-v1').messages;
+    };
+    const messages = render(detail);
+    expect(messages.some(m => m.content === detail)).toBe(true);
+    expect(messages.flatMap(m => Object.values(m.tools || {})).map(t => t.status)).toEqual(['completed']);
+    const failure = messages.find(m => m.status === 'failed');
+    expect(failure?.content).toContain('无法确认');
+    expect(failure?.content).not.toContain('private-');
+    expect(render('Other error').some(m => m.content?.includes('Other error'))).toBe(true);
   });
 
   const append = (seq: number, value: string, op = 'append') =>

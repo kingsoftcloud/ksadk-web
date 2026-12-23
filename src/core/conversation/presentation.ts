@@ -1,3 +1,4 @@
+import { publicRunFailure } from '../../utils/error.js';
 import type {
   ConversationArtifact,
   ConversationItem,
@@ -481,7 +482,7 @@ export function projectConversationItems(
       ...failures.map((item) => ({
         id: item.itemId,
         title: 'Run failed',
-        detail: String(item.payload.error || 'The agent run failed.'),
+        detail: publicRunFailure(String(item.payload.error || 'The agent run failed.')),
         failed: true,
       })),
     ],
