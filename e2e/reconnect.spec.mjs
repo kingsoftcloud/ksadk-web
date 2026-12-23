@@ -1263,3 +1263,45 @@ test('kernel replay keeps the pinned timeline visible until the subscription cat
   await expect(page.getByText(full, { exact: true })).toHaveCount(1);
   await expect(page.getByText(prefix, { exact: true })).toHaveCount(0);
 });
+
+test('reopening a completed run keeps one lazy disclosure, two sources and one rated answer', async ({ page }) => {
+  await installReconnectFixture(page, { completedSession: true });
+  const read = [];
+  const messages = [
+    [1, 'userMessage', '核实预算'], [22, 'reasoning'], [24, 'agentMessage', '先检查明细。'],
+    [57, 'agentMessage', '预算符合预期。'], [77, 'reasoning'],
+  ].map(([seq, kind, text]) => {
+    const Event = canonicalRuntimeRecord({
+      seqId: seq, eventType: 'item.completed', itemId: 'answer-' + seq,
+      itemKind: kind === 'reasoning' ? 'reasoning' : 'message', nativeKind: kind, text,
+    });
+    Event.InvocationId = INVOCATION_ID;
+    if (seq === 57) Event.Metadata = { ...Event.Metadata, response_id: INVOCATION_ID };
+    return { ItemId: Event.EventId, SeqId: seq, InvocationId: INVOCATION_ID, EventType: Event.EventType, Event,
+      ...(kind === 'reasoning' ? { ReasoningRef: { SeqId: seq } } : {}) };
+  });
+  await page.route('**/ListSessionMessages', async route => {
+    const req = route.request().postDataJSON();
+    const common = { HistoryView: 'timeline-v1', HistoryEpoch: 'page', CursorSource: 'runtime',
+      SnapshotSeqId: 77, LatestSeqId: 77, HasMore: false, Messages: [] };
+    if (req.ContentPart === 'reasoning') {
+      read.push(req.ContentSeqId);
+      return route.fulfill({ json: envelope({ ...common, ContentSeqId: req.ContentSeqId,
+        ReasoningPatches: [{ Op: 'snapshot', Parts: [['part', '[start] ' + req.ContentSeqId]] }],
+        NextReasoningAfterSeqId: null }) });
+    }
+    return route.fulfill({ json: envelope({ ...common, Items: messages }) });
+  });
+  await page.goto('/');
+  for (const attempt of [0, 1]) {
+    if (attempt) await page.reload();
+    const thought = page.getByRole('button', { name: /已思考/ });
+    await expect(thought).toHaveCount(1);
+    await expect(page.getByText('预算符合预期。', { exact: true })).toHaveCount(1);
+    await expect(page.getByRole('button', { name: '有帮助', exact: true })).toHaveCount(1);
+    expect(read.length).toBe(attempt * 2);
+    await thought.click();
+    await expect(page.getByRole('region', { name: '思考正文' })).toHaveText('[start] 22 [start] 77');
+    expect(read.slice(-2)).toEqual([22, 77]);
+  }
+});

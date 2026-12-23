@@ -1,3 +1,6 @@
+import { groupThinking } from '../utils/group-thinking.js';
+import type { Message } from '../components/chat/types.js';
+
 import { expect, it } from 'vitest';
 import { prependItemHistory } from '../utils/session-items.js';
 import type { ApiFacade } from '../core/api/types.js';
@@ -41,3 +44,42 @@ for(const profile of ['flat-v1','agent-block-v1'] as const){
   expect(output.messages.filter(row=>row.historyContentKind==='reasoning').every(row=>typeof row.readHistoryContent==='function')).toBe(true);
  });
 }
+
+for (const profile of ['flat-v1', 'agent-block-v1'] as const) {
+  it('attaches feedback to the selected canonical answer only ' + profile, () => {
+    const records = structuredClone(rows);
+    records.find(item => item.SeqId === 918)!.Event.Metadata = { response_id: run };
+    const result = prependItemHistory(records, {} as ApiFacade, session, scope, profile);
+    expect(result.messages.filter(row => row.responseId).map(row => row.content))
+      .toEqual(['The verified capacity is 180.']);
+  });
+}
+
+it('joins lazy thinking on demand across pages, retains literals and isolates missing IDs', async () => {
+  const calls: number[] = [];
+  const api = { listSessionMessages: async (_id: string, { contentSeqId }: { contentSeqId: number }) => {
+    calls.push(contentSeqId);
+    return { ...scope, HistoryView: 'timeline-v1', ContentSeqId: contentSeqId, NextReasoningAfterSeqId: null,
+      ReasoningPatches: [{ Op: 'snapshot', Parts: [['text', '[start] segment ' + contentSeqId]] }] };
+  } } as unknown as ApiFacade;
+  const tail = prependItemHistory(rows.slice(8), api, session, scope, 'flat-v1');
+  const original = prependItemHistory(rows.slice(0, 8), api, session, scope, 'flat-v1', tail).messages;
+  const grouped = groupThinking([...original, original[1]]);
+  expect(calls).toEqual([]);
+  expect(grouped.map(row => row.historyOrder?.seq)).toEqual([4, 10, 74, 410, 494]);
+  expect(await grouped[1].readHistoryContent!(new AbortController().signal))
+    .toBe('[start] segment 10\n\n[start] segment 427');
+  expect(calls).toEqual([10, 427]);
+  expect(original).toHaveLength(6);
+  const unknown = { ...original[1], invocationId: undefined, runId: undefined };
+  expect(groupThinking([unknown, unknown, original[1], original[0], original[4]])).toHaveLength(5);
+});
+
+it('keeps cards and tools in place and never groups across runs or distinct sources with equal text', () => {
+  const thought = (id: string, runId: string): Message => ({ id, role: 'model', content: '', timestamp: 1, runId,
+    eventId: id, blocks: [{ type: 'thinking', status: 'done', content: 'same', id }] });
+  const approval: Message = { id: 'card', role: 'a2ui', content: 'approve', timestamp: 2 };
+  const output = groupThinking([thought('a', 'r'), approval, thought('b', 'r'), thought('a', 'r'), thought('c', 'next')]);
+  expect(output.map(message => message.id)).toEqual(['a', 'card', 'c']);
+  expect(output[0].blocks![0]).toMatchObject({ content: 'same\n\nsame' });
+});

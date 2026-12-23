@@ -217,6 +217,8 @@ export class AguiRunClient {
     let durableRunId: string | undefined;
     let acceptSnapshots = true;
     const messageIds = new Set<string>();
+    const answerEvents = new Map<number, string>();
+    let answerEventId: string | undefined;
     const reasoningIds = new Set<string>();
     const reasoningSegments: Array<{ messageId: string; itemId: string; length: number }> = [];
     const textSnapshot = (event: BaseEvent): TextSnapshot | null => {
@@ -274,6 +276,12 @@ export class AguiRunClient {
           }
         }
         if (isRuntimeFact && typeof envelope.run_id === 'string' && envelope.run_id.trim()) {
+          if (frame.event_type === 'item.completed' && frame.item_kind === 'message'
+            && typeof frame.event_id === 'string') answerEvents.set(Number(envelope.seq), frame.event_id);
+          if (frame.event_type === 'run.completed' && !frame.parent_scope_id
+            && Number.isSafeInteger(envelope.response_item_seq)) {
+            answerEventId = answerEvents.get(Number(envelope.response_item_seq));
+          }
           if (!this.runtimeReplay || this.runtimeReplayRunId !== envelope.run_id) {
             this.runtimeReplayRunId = envelope.run_id;
             this.runtimeReplay = createRunReplay(this.threadId, envelope.run_id, 'agent-block-v1');
@@ -295,7 +303,21 @@ export class AguiRunClient {
         if (snapshot && messages.some(message => message.id === snapshot.messageId && message.role === 'assistant')) {
           this.onEvent({ type: 'text_replace', messageId: snapshot.messageId, text: snapshot.content, sessionId: this.threadId });
         }
-        if (eventType(event) === 'RUN_FINISHED') finished = true;
+        if (eventType(event) === 'RUN_FINISHED') {
+          // HttpAgent validates the schema and drops the raw SSE compatibility alias.
+          const id = asObject(payload.metadata).response_id;
+          const messageId = this.runMessageIds.get(parameters.runId);
+          // The wire attempt may change on resume. Never infer a rating ID
+          // from that attempt, the conversation, or the last visible message.
+          if (!finished && payload.threadId === this.threadId && payload.runId === parameters.runId
+            && asObject(payload.outcome).type === 'success' && typeof id === 'string' && id.trim()
+            && (!durableRunId || durableRunId === id)
+            && (this.runtimeReplay ? answerEventId : messageId && messageIds.has(messageId))) {
+            this.onEvent({ type: 'feedback_target', sessionId: this.threadId, invocationId: logicalRunId,
+              responseId: id, ...(this.runtimeReplay ? { eventId: answerEventId } : { messageId }) });
+          }
+          finished = true;
+        }
         if (eventType(event) === 'RUN_ERROR'
           && (event as BaseEvent & { code?: string }).code === 'INPUT_RESPONSE_INVALID') {
           for (const entry of parameters.resume || []) this.onEvent({

@@ -9,6 +9,16 @@ describe.each([
 ] as const)('CJK emphasis in %s messages', (kind, Markdown) => {
   const render = (content: string) => renderToStaticMarkup(<Markdown content={content} />);
 
+  it('keeps the entire URL and four ordered steps together', () => {
+    const html = render('### 操作步骤\n\n1. [控制台](https://example.org/v2/#/console)。\n2. [名称](#section)。\n3. 检查。\n4. 保存。' +
+      (kind === 'math' ? '\n\n$x^2$' : ''));
+    expect(html).toContain('href="https://example.org/v2/#/console"');
+    expect(html).toContain('href="#section"');
+    expect(html.match(/<ol\b/g)).toHaveLength(1);
+    expect(html.match(/<li\b/g)).toHaveLength(4);
+    expect(render('正文。## 标题')).toContain('<h2');
+  });
+
   it.each([
     ['请看**重点。**然后继续', '重点。'],
     ['这是**「重要」**内容', '「重要」'],

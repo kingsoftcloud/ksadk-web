@@ -458,7 +458,8 @@ export function ProcessingBlocksView({
         const rendered = renderProcessingBlock?.(block, message);
         if (rendered !== undefined) return <Fragment key={block.id}>{rendered}</Fragment>;
         if (block.type === 'thinking') {
-          return <ThinkingRow key={block.id} block={block} generating={isStreaming && block === blocks.at(-1) && block.status === 'streaming'} />;
+          if (block.read) return <HistoryThinkingRow key={block.id} read={block.read} />;
+          return <ThinkingRow key={block.id} block={block} generating={isStreaming && (block.grouped || block === blocks.at(-1)) && block.status === 'streaming'} />;
         }
         if (block.type === 'tool') {
           const { tool, record } = toolBlockBinding(message, block, interactionRecords);

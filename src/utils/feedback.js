@@ -108,6 +108,7 @@ export function applyOptimisticFeedback(messages, { messageId, rating, comment =
     message.id === messageId
       ? {
           ...message,
+          ...(message.feedbackWaiting ? { feedbackWaiting: false } : {}),
           feedback: {
             ...(message.feedback || {}),
             responseId: textValue(message.responseId),

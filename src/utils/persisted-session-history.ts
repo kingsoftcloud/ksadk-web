@@ -598,12 +598,15 @@ export function rebuildPersistedSessionHistory(
   // A partial page may contain the message start but not the root run start.
   // The compatibility translator emits its text after the tool has completed.
   // Match full replay order without changing the event sequence used by cursors.
+  const feedback = new Map<string, KernelSessionEventFrame>();
   const messageStarts = new Map<string, number>();
   for (const [index, persisted] of orderedRecords.entries()) {
     const frame = historyFrames[index];
     if (!frame) continue;
     const runId = String(frame.run_id || '').trim();
     if (runId) {
+      if (frame.event_type === 'item.completed' && frame.item_kind === 'message'
+        && persisted.Metadata?.response_id === runId && persisted.InvocationId === runId) feedback.set(runId, frame);
       canonicalRunIds.add(runId);
       if (!frame.parent_scope_id && ['run.completed', 'run.failed', 'run.cancelled', 'run.canceled'].includes(String(frame.event_type))) {
         canonicalTerminalRunIds.add(runId);
@@ -815,6 +818,15 @@ export function rebuildPersistedSessionHistory(
   const transcript = coalesceHistoryToolCalls(orderTranscript(
     applyLegacyTerminalReceipts(messages, orderedRecords, canonicalTerminalRunIds),
   ));
+  // A stream may interleave an answer with tools. Attach the rating to
+  // exactly one selected text row, even if an item spans several pages.
+  for (const [run, target] of feedback) {
+    const row = transcript.findLastIndex(message => (message.runId || message.invocationId) === run
+      && message.role === 'model' && message.content.trim() && (message.eventId === target.event_id
+        || message.itemId === JSON.stringify([run, target.scope_id, target.item_id])
+        || (message.itemId === target.item_id && message.scopeId === target.scope_id)));
+    if (row >= 0 && !transcript[row].responseId) transcript[row] = { ...transcript[row], responseId: run };
+  }
   return {
     messages: applyPersistedToolOutcomes(transcript, orderedRecords, historyFrames, sessionId, canonicalTerminalRunIds),
     canonicalRunIds: [...completeCanonicalRunIds],

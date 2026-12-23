@@ -268,7 +268,7 @@ function projectSemanticItems(
     const key = JSON.stringify([sessionId, scope.HistoryEpoch, scope.SnapshotSeqId, item.ItemId]);
     deferred.push({ id: 'history-reasoning:' + item.ItemId, role: 'system', content: '思考过程',
       timestamp: Number(item.Event.Timestamp) || 0, historyOrder: { seq: item.SeqId },
-      invocationId: item.InvocationId, historyContentKey: key, historyContentKind: 'reasoning',
+      invocationId: item.InvocationId, eventId: item.Event.EventId, historyContentKey: key, historyContentKind: 'reasoning',
       readHistoryContent: signal => readHistoryReasoning(api, sessionId, reasoning.SeqId, scope, signal) });
   }
   for (const item of missingInputs) {

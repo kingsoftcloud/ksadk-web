@@ -212,6 +212,15 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
       ]);
       break;
 
+    case 'feedback_target':
+      ms.patchMessages(rows => rows.map(row => {
+        if (row.role !== 'model' || !row.content.trim() || row.responseId
+          || (row.runId || row.invocationId) !== event.invocationId) return row;
+        const matches = event.eventId ? row.eventId === event.eventId : row.id === event.messageId;
+        return matches ? { ...row, responseId: event.responseId } : row;
+      }));
+      break;
+
     case 'assistant_message_created':
       ensureAssistantMessage(ms, event.messageId, event.invocationId);
       break;

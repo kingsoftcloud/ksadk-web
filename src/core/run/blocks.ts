@@ -10,6 +10,9 @@
 export type BlockStatus = 'streaming' | 'done' | 'error';
 
 export interface ThinkingBlock {
+  /** View-only aggregation. Source blocks stay in their original positions. */
+  grouped?: boolean;
+  read?: import('../../utils/history-content.js').ReadHistoryContent;
   id: string;
   type: 'thinking';
   itemId?: string;

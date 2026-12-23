@@ -1,3 +1,4 @@
+import { ApiError } from '../api/client.js';
 import { useCallback } from 'react';
 import { useMessageStore } from '../stores/message.js';
 import { useSessionStore } from '../stores/session.js';
@@ -66,6 +67,7 @@ export function useFeedback(ctx: UseFeedbackContext) {
             comment: options.comment || '',
           }),
         );
+        if (useSessionStore.getState().currentSessionId !== currentSessionId) return;
         const feedback = normalizeFeedback((data as Record<string, unknown>)?.Feedback);
         if (feedback) {
           useMessageStore.getState().patchMessages((prev) =>
@@ -76,12 +78,13 @@ export function useFeedback(ctx: UseFeedbackContext) {
           );
         }
       } catch (error) {
-        console.error('Failed to submit response feedback:', error);
-        useMessageStore.getState().patchMessages((prev) =>
-          rollbackFeedback(prev, {
-            messageId: options.message.id,
-            previousFeedback,
-          }),
+        if (useSessionStore.getState().currentSessionId !== currentSessionId) return;
+        const waiting = error instanceof ApiError && error.code === 409
+          && (error.detail as { ReasonCode?: string } | undefined)?.ReasonCode === 'FEEDBACK_TARGET_PENDING';
+        useMessageStore.getState().patchMessages(prev =>
+          rollbackFeedback(prev, { messageId: options.message.id, previousFeedback }).map(row =>
+            waiting && row.id === options.message.id && row.responseId === options.message.responseId
+              ? { ...row, feedbackWaiting: true } : row),
         );
       }
     },

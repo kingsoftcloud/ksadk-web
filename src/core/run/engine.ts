@@ -332,7 +332,7 @@ export class RunEngineImpl implements RunEngine {
         agentId: this.config.agentId,
         threadId: sessionId,
         onEvent: (event) => {
-          if (['text_replace', 'run_identity_bound'].includes(event.type) && (this.aguiClient !== client
+          if (['text_replace', 'run_identity_bound', 'feedback_target'].includes(event.type) && (this.aguiClient !== client
             || this.aguiThreadSessionId !== sessionId || this.activeSessionId !== sessionId)) return;
           this.emit(event);
         },

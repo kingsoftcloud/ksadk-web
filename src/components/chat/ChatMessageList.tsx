@@ -1,3 +1,4 @@
+import { groupThinking } from '../../utils/group-thinking.js';
 import { DeferredHistoryContent, DeferredHistoryDetails } from './DeferredHistoryContent.js';
 import { useA2uiCatalogRegistry } from '../../core/a2ui/provider.js';
 import type { AgentBlockActions } from '../../core/conversation/agent.js';
@@ -705,6 +706,7 @@ export function FeedbackControls({
               </button>
             ) : null}
             {pending ? <span className="text-slate-400">提交中…</span> : null}
+            {message.feedbackWaiting && <span role="status">回复正在同步，请稍后重试</span>}
           </>
         )}
       </div>
@@ -1113,9 +1115,9 @@ export function ChatMessageList({
   void onStopGeneration;
   void onCancelRemote;
   // Keep grouping, row measurement and reveal indices on the same list.
-  const messages = useMemo(() => renderProcessingBlock ? sourceMessages : sourceMessages.filter((message, index) =>
+  const messages = useMemo(() => renderProcessingBlock ? sourceMessages : groupThinking(sourceMessages.filter((message, index) =>
     (isStreaming && index === sourceMessages.length - 1) || !isClearedTextReply(message),
-  ), [sourceMessages, isStreaming, renderProcessingBlock]);
+  )), [sourceMessages, isStreaming, renderProcessingBlock]);
   const catalogRegistry = useA2uiCatalogRegistry();
   const progressLabel = useMemo(
     () => runProgressLabel({ isStreaming, activity, messages, interactions: interactionRecords }),
