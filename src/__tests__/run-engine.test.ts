@@ -3294,3 +3294,53 @@ it('keeps unsubmitted file errors out of history and clears only the retrying se
     useStreamingStore.getState().setSessionStreaming('other', false);
   }
 });
+
+it.each([
+  { agui: true, type: 'application/pdf', prefix: 'text', reject: true },
+  { agui: false, type: 'application/pdf', prefix: 'text', reject: true },
+  { agui: true, type: 'application/pdf', prefix: ' '.repeat(1019) + '%PDF-', reject: false },
+  { agui: false, type: 'application/pdf', prefix: ' '.repeat(1020) + '%PDF-', reject: true },
+  { agui: true, type: 'image/png', prefix: 'unknown', reject: true },
+  { agui: true, type: 'image/jpeg', prefix: 'unknown', reject: true },
+  { agui: true, type: 'image/webp', prefix: 'RIFF1234oops', reject: true },
+  { agui: true, type: 'image/webp', prefix: 'RIFF1234WEBP', reject: false },
+  { agui: true, type: 'image/gif', prefix: 'GIF87a', reject: false },
+  { agui: true, type: 'image/gif', prefix: 'GIF89a', reject: false },
+  { agui: true, type: 'image/gif', prefix: 'GIF123', reject: true },
+  { agui: true, type: 'application/pdf', prefix: 'text', local: true, reject: false },
+  { agui: false, type: 'application/pdf', prefix: 'text', legacy: true, reject: false },
+  { agui: false, type: 'image/png', prefix: 'keep inline', reject: false },
+])('identifies malformed hosted references before any upload ($agui $type $#)', async test => {
+  const calls: Record<string, unknown>[] = [];
+  const api = createApiFacade(calls);
+  const upload = vi.fn().mockRejectedValue(new Error('stop at first upload'));
+  api.uploadFile = upload;
+  const engine = createRunEngine(api);
+  const events: RunEvent[] = [];
+  engine.subscribe(event => events.push(event));
+  engine.updateConfig({
+    agentId: 'agent', apiFormats: ['responses'], agentFramework: 'langgraph',
+    selectedModel: '', thinkingMode: 'auto', hostedRuntime: !test.local,
+    kernelSessionEventsEnabled: !test.legacy,
+    hostedChatTransport: {
+      Protocol: test.agui ? 'ag-ui' : 'responses', Runtime: test.agui ? 'copilotkit' : 'ksadk',
+      Endpoint: test.agui ? '/agui' : '/RunAgent', Version: 'v1',
+      Capabilities: { A2UI: true, Interrupt: true, Cancel: true,
+        InputImage: true, InputDocument: true, InputFileReference: true },
+    },
+  });
+  const onSettled = vi.fn();
+  const onAttachmentFailure = vi.fn();
+  const attachments = [new File(['ok'], 'first.txt', { type: 'text/plain' }),
+    new File([test.prefix], '报表.' + test.type.split('/')[1], { type: test.type })];
+  engine.start({ sessionId: 'session', text: 'review', attachments, onSettled, onAttachmentFailure });
+  await vi.waitFor(() => expect(onSettled).toHaveBeenCalledOnce());
+  expect(upload).toHaveBeenCalledTimes(test.reject ? 0 : 1);
+  expect(onAttachmentFailure).toHaveBeenCalledOnce();
+  expect(calls).toHaveLength(0);
+  if (test.reject) {
+    const failure = events.find(event => event.type === 'error');
+    expect(failure).toMatchObject({ unsentAttachments: true });
+    expect(failure?.error.message).toContain(attachments[1].name);
+  }
+});

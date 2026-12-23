@@ -1,3 +1,4 @@
+import { checkHostedAttachmentHeader } from './attachment-header.js';
 import { shouldUseAguiForTurn } from './attachment-route.js';
 import type { InputContent } from '@ag-ui/core';
 import type {
@@ -1506,6 +1507,15 @@ export class RunEngineImpl implements RunEngine {
       });
       if (!file.size || file.size > 100 * 1024 * 1024 || invalidName) {
         throw new Error(`附件 ${file.name} 为空、名称无效或超过 100 MB，本轮未发送。`);
+      }
+    }
+    const hostedReferences = agui
+      ? references && this.config.hostedRuntime && this.config.kernelSessionEventsEnabled
+      : hostedKernel;
+    if (hostedReferences) {
+      for (const file of limited) {
+        signal.throwIfAborted();
+        await checkHostedAttachmentHeader(file);
       }
     }
     for (const file of files) {
