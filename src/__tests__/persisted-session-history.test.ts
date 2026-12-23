@@ -734,6 +734,12 @@ describe('interleaved canonical message history', () => {
     expect(failure?.content).toContain('无法确认');
     expect(failure?.content).not.toContain('private-');
     expect(render('Other error').some(m => m.content?.includes('Other error'))).toBe(true);
+    const diagnostic = '11 validation errors for union[CreateSurfaceMessage,UpdateComponentsMessage,UpdateDataModelMessage,DeleteSurfaceMessage]\n'
+      + 'UpdateComponentsMessage.updateComponents.components.0\n  Input should be a valid dictionary [input_value=private-field-value]';
+    const failedCard = render(diagnostic).find(m => m.status === 'failed');
+    expect(failedCard?.content).toContain('A2UI 卡片格式不正确');
+    expect(failedCard?.content).not.toContain('private-field-value');
+    expect(render('1 validation error for Order').some(m => m.content?.includes('1 validation error for Order'))).toBe(true);
   });
 
   const append = (seq: number, value: string, op = 'append') =>
