@@ -3115,6 +3115,41 @@ describe('RunEngineImpl agent control receipts', () => {
   });
 });
 
+it.each([
+  { count: 17, bytes: 1, blocked: true },
+  { count: 2, bytes: 10_000_001, blocked: true },
+  { count: 16, bytes: 1_250_000, blocked: false },
+  { count: 16, bytes: 1_250_000, image: true, blocked: false },
+  { count: 17, bytes: 1, local: true, blocked: false },
+  { count: 17, bytes: 1, legacy: true, blocked: false },
+])('checks only hosted Kernel RunAgent references before upload (%j)', async test => {
+  const calls: Record<string, unknown>[] = [];
+  const api = createApiFacade(calls);
+  const upload = vi.fn().mockRejectedValue(new Error('stop at first upload'));
+  api.uploadFile = upload;
+  const engine = createRunEngine(api);
+  engine.updateConfig({
+    agentId: 'agent', apiFormats: ['responses'], agentFramework: 'langgraph',
+    selectedModel: '', thinkingMode: 'auto', hostedRuntime: !test.local,
+    kernelSessionEventsEnabled: !test.legacy,
+    hostedChatTransport: { Protocol: 'responses', Runtime: 'ksadk', Endpoint: '/RunAgent',
+      Version: 'v1', Capabilities: { A2UI: true, Interrupt: true, Cancel: true } },
+  });
+  const attachments = Array.from({ length: test.count }, (_, i) => {
+    const file = new File(['x'], i + '.txt', { type: 'text/plain' });
+    Object.defineProperty(file, 'size', { value: test.bytes });
+    return file;
+  });
+  if (test.image) attachments.push(new File(['x'], 'extra.png', { type: 'image/png' }));
+  const onSettled = vi.fn();
+  const onAttachmentFailure = vi.fn();
+  engine.start({ sessionId: 'session', text: 'compare', attachments, onSettled, onAttachmentFailure });
+  await vi.waitFor(() => expect(onSettled).toHaveBeenCalledOnce());
+  expect(upload).toHaveBeenCalledTimes(test.blocked ? 0 : 1);
+  expect(onAttachmentFailure).toHaveBeenCalledOnce();
+  expect(calls).toHaveLength(0);
+});
+
 it.each(['sub/file', 'sub\\file', 'a\0b', 'a\nb', 'a\x1fb', 'a\x7fb'])(
   'rejects invalid names before uploading even the first file (%j)', async name => {
     const api = createApiFacade([]);

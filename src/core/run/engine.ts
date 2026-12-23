@@ -1489,8 +1489,15 @@ export class RunEngineImpl implements RunEngine {
     const aguiParts: InputContent[] = [];
     if (!files.length) return { fileParts, aguiParts };
     this.setStage('uploading-files');
-    if (agui && (files.length > 16 || files.reduce((n, file) => n + file.size, 0) > 20_000_000)) {
-      throw new Error('本轮最多支持 16 个附件，合计不超过 20 MB。请调整后再发送。');
+    // Hosted Kernel RunAgent counts uploaded references only. Images on
+    // that transport stay inline, and local/legacy servers have their own limits.
+    const hostedKernel = this.config.hostedRuntime && this.config.kernelSessionEventsEnabled
+      && this.config.hostedChatTransport?.Runtime === 'ksadk';
+    const limited = agui ? files : hostedKernel ? files.filter(file => !file.type.startsWith('image/')) : [];
+    if (limited.length > 16 || limited.reduce((n, file) => n + file.size, 0) > 20_000_000) {
+      throw new Error(agui
+        ? '本轮最多支持 16 个附件，合计不超过 20 MB。请调整后再发送。'
+        : '本轮最多支持 16 个非图片文件，合计不超过 20 MB。请调整后再发送。');
     }
     for (const file of files) {
       const invalidName = /[/\\]/.test(file.name) || Array.from(file.name).some(char => {

@@ -120,6 +120,7 @@ export type RunEngineConfig = {
   dshApprovalMode?: PermissionMode;
   permissionMode?: PermissionMode;
   runtimeCapabilityMatrix?: RuntimeCapabilityMatrix;
+  hostedRuntime?: boolean;
   hostedChatTransport?: HostedChatTransport;
   /** Retained independently of new-chat preference for pending AG-UI forms. */
   aguiResumeTransport?: HostedChatTransport;
