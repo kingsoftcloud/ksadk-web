@@ -205,6 +205,7 @@ export function InteractionTray({
   const registry = useA2uiCatalogRegistry();
   const [feedback, setFeedback] = useState({ key: '', text: '' });
   const [localError, setLocalError] = useState<{ id: string; message: string } | null>(null);
+  const [schemaFormKey, setSchemaFormKey] = useState('');
   const [approvalRenderFailure, setApprovalRenderFailure] = useState('');
   const isImeComposing = useImeComposition();
 
@@ -235,12 +236,15 @@ export function InteractionTray({
   // The canonical JSON schema form is also the safe fallback whenever the
   // A2UI presentation cannot be validated: the schema comes from the
   // Runtime-saved request_schema; presentation messages cannot replace it.
-  const fallbackSchema =
-    active.requestSchema;
+  const fallbackSchema = active.requestSchema;
+  // A valid layout can still omit a required input. Only offer a fresh form
+  // for local validation failures, never for an uncertain server receipt.
+  const canUseSchemaForm = active.kind === 'structured_input' && fallbackSchema && !disabled
+    && submitError?.code === 'input_response_invalid' && submitError.retryable;
   const mode: A2uiRenderMode =
     active.kind === 'approval'
       ? 'basic-controls'
-      : presentationMode === 'a2ui'
+      : presentationMode === 'a2ui' && schemaFormKey !== approvalKey
         ? 'a2ui'
       : fallbackSchema
         ? 'json-schema-form'
@@ -401,6 +405,15 @@ export function InteractionTray({
           </div>
         ) : null}
 
+        {mode === 'a2ui' && canUseSchemaForm ? (
+          <button
+            type="button"
+            className="mt-1 min-h-8 text-xs font-medium underline"
+            onClick={() => setSchemaFormKey(approvalKey)}
+          >
+            用标准表单重新填写
+          </button>
+        ) : null}
         {mode === 'a2ui' && active.presentation?.a2ui ? (
           <InteractionA2uiSurface
             key={JSON.stringify([active.sessionId, active.interactionId, active.revision])}

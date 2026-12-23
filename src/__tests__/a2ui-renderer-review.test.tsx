@@ -121,3 +121,23 @@ describe('A2UI approval and surface lifecycle regressions', () => {
     expect(html).not.toContain('<input');
   });
 });
+
+it('offers the saved schema only for a rejected local A2UI answer that can be corrected', () => {
+  const requested = interactionFromSessionEvent({ family: 'interaction', session_id: 's',
+    event_type: 'interaction.requested', payload: { interaction_id: 'wait', kind: 'structured_input' } })!;
+  const render = (code: string, status: 'failed' | 'resolving' = 'failed', retryable = true) => {
+    const active = { ...requested, status, requestSchema: {
+      type: 'object', properties: { name: { type: 'string' }, region: { type: 'string' } },
+      required: ['name', 'region'],
+    }, extensions: { ...requested.extensions, submit_error: { code, message: 'region', retryable } },
+    presentation: { a2ui: { wireVersion: '0.9.1', catalogDigest: a2uiManifest.catalog_digest,
+      messages: [create('card'), form('card', 'Only name')] } } };
+    return renderToStaticMarkup(<InteractionTray interactions={[active]} activeIndex={0}
+      onSelectIndex={() => {}} onRespond={() => { throw new Error('Must not submit'); }} localCatalog={a2uiCatalog} />);
+  };
+  const prompt = '用标准表单重新填写';
+  expect(render('input_response_invalid')).toContain(prompt);
+  expect(render('input_response_invalid', 'resolving')).not.toContain(prompt);
+  expect(render('input_response_invalid', 'failed', false)).not.toContain(prompt);
+  expect(render('network_error')).not.toContain(prompt);
+});
