@@ -81,10 +81,12 @@ export function useFeedback(ctx: UseFeedbackContext) {
         if (useSessionStore.getState().currentSessionId !== currentSessionId) return;
         const waiting = error instanceof ApiError && error.code === 409
           && (error.detail as { ReasonCode?: string } | undefined)?.ReasonCode === 'FEEDBACK_TARGET_PENDING';
+        // An unverified target can also be an invalid ID. Only a confirmed 409 means sync is pending.
+        const rejected = error instanceof ApiError && error.code === 400;
         useMessageStore.getState().patchMessages(prev =>
           rollbackFeedback(prev, { messageId: options.message.id, previousFeedback }).map(row =>
-            waiting && row.id === options.message.id && row.responseId === options.message.responseId
-              ? { ...row, feedbackWaiting: true } : row),
+            (waiting || rejected) && row.id === options.message.id && row.responseId === options.message.responseId
+              ? { ...row, feedbackWaiting: waiting, feedbackRejected: rejected } : row),
         );
       }
     },

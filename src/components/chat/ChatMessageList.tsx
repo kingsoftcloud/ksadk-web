@@ -707,6 +707,7 @@ export function FeedbackControls({
             ) : null}
             {pending ? <span className="text-slate-400">提交中…</span> : null}
             {message.feedbackWaiting && <span role="status">回复正在同步，请稍后重试</span>}
+            {message.feedbackRejected && <span role="status">反馈未保存，请稍后重试</span>}
           </>
         )}
       </div>

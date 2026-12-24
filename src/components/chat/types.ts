@@ -125,6 +125,7 @@ export type Message = {
   };
   attachments?: MessageAttachment[];
   feedbackWaiting?: boolean;
+  feedbackRejected?: boolean;
   feedback?: {
     agentId?: string;
     sessionId?: string;

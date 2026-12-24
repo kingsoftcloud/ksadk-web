@@ -149,6 +149,9 @@ async function installFixture(page, settings = bootstrap()) {
       if (state.feedback.length === 1) {
         return route.fulfill({ json: { Code: 409, ReasonCode: 'FEEDBACK_TARGET_PENDING' } });
       }
+      if (state.feedback.length === 2) {
+        return route.fulfill({ json: { Code: 400, Message: 'unverified test reply' } });
+      }
       return route.fulfill({ json: envelope({ Feedback: body }) });
     }
     if (action === 'CreateSession') state.created = true;
@@ -342,7 +345,15 @@ test('projects AG-UI activity, resumes approval, and replays terminal state', as
   await up.click();
   await expect(page.getByRole('status').filter({ hasText: '回复正在同步' })).toBeVisible();
   await up.click();
-  await expect.poll(() => fixture.feedback.map(item => item.ResponseId)).toEqual(['durable-reply', 'durable-reply']);
+  const rejected = page.getByRole('status').filter({ hasText: '反馈未保存' });
+  await expect(rejected).toBeVisible();
+  await expect(page.getByText('回复正在同步', { exact: false })).toHaveCount(0);
+  await expect(page.getByText('unverified test reply')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '删除反馈' })).toHaveCount(0);
+  expect(fixture.feedback).toHaveLength(2);
+  await up.click();
+  await expect.poll(() => fixture.feedback.map(item => item.ResponseId)).toEqual(Array(3).fill('durable-reply'));
+  await expect(rejected).toHaveCount(0);
   await expect(page.getByRole('button', { name: '删除反馈' })).toBeVisible();
   fixture.approved = true;
   await page.reload();
