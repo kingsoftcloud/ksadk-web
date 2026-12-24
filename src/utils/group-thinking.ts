@@ -47,6 +47,7 @@ export function groupThinking(rows: Message[]): Message[] {
     const last = parts.at(-1)?.block;
     if (!first.block) {
       result[first.row] = { ...anchor, readHistoryContent: read,
+        historyThinkingTailKey: rows[parts[parts.length - 1].row].historyContentKey,
         historyContentKey: JSON.stringify(parts.map(part => [part.key, rows[part.row].historyContentKey])) };
     } else {
       result[first.row] = { ...anchor, blocks: anchor.blocks!.map(block => block !== first.block ? block : {

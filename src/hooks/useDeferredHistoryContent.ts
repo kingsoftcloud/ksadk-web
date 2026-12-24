@@ -15,7 +15,7 @@ export function useDeferredHistoryContent(read: ReadHistoryContent) {
   }, []);
 
   const load = async () => {
-    if (request.current) return;
+    if (request.current && !request.current.signal.aborted) return;
     const controller = new AbortController();
     request.current = controller;
     setLoading(true);
@@ -26,7 +26,7 @@ export function useDeferredHistoryContent(read: ReadHistoryContent) {
     } catch {
       if (!controller.signal.aborted) setError('读取失败。');
     } finally {
-      request.current = null;
+      if (request.current === controller) request.current = null;
       if (!controller.signal.aborted) setLoading(false);
     }
   };
