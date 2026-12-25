@@ -137,6 +137,7 @@ export function useRunAgent(ctx: RunAgentContext) {
       ? uiCapabilities.ApprovalPolicy.DefaultMode : undefined,
     runtimeCapabilityMatrix: uiCapabilities.RuntimeCapabilityMatrix,
     aguiResumeTransport: uiCapabilities.HostedChat?.Transports?.find(transport => transport.Protocol === 'ag-ui'),
+    hostedRuntime: uiCapabilities.HostedRuntime === true,
     hostedChatTransport: resolveHostedChatTransport(uiCapabilities, {
       requireResumableRun: Boolean(uiCapabilities.RunLifecycle?.Enabled && uiCapabilities.RunLifecycle.Resume),
     }),

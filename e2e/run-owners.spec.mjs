@@ -197,9 +197,13 @@ for (const [mode, label] of [['enabled', '开启'], ['disabled', '关闭']]) {
     await click(page, 'Finish run 1');
     await expect(timeline.getByTestId('run-progress-indicator')).toHaveCount(0);
     const expected = mode === 'enabled'
-      ? ['已思考', '开始查询。', 'lookup', '已思考', '找到三条。'] : ['开始查询。', 'lookup', '找到三条。'];
+      ? ['已思考', '开始查询。', 'lookup', '找到三条。'] : ['开始查询。', 'lookup', '找到三条。'];
     const blocks = timeline.locator('[data-slot="processing-blocks"] > div');
     await expect(blocks).toHaveCount(expected.length);
+    if (mode === 'enabled') {
+      await expect(timeline.getByRole('button', { name: /已思考/ })).toHaveCount(1);
+      await expect(blocks.first()).toContainText(/先确定范围，再核对来源。.*整理结果。/s);
+    }
     for (const [index, value] of expected.entries()) {
       await expect(blocks.nth(index)).toContainText(value);
       if (index) expect((await blocks.nth(index).boundingBox()).y)

@@ -60,3 +60,35 @@ it('ignores unowned, cross-session and malformed reasoning snapshots', async () 
   await client.run('ask', 'r');
   expect(projected.filter(event => event.type === 'reasoning_snapshot')).toEqual([]);
 });
+
+it('binds the AG-UI terminal to the elected item, even when a different message appears later', async () => {
+  useSessionStore.getState().setCurrentSessionId('s');
+  useMessageStore.getState().setMessages([]);
+  const frames = [
+    ['run.started'], ['item.started', 'first'], ['item.completed', 'first', 'chosen'],
+    ['item.started', 'other'], ['item.completed', 'other', 'unrelated'], ['run.completed'],
+  ].map(([type, item, text], i) => ({
+    type: 'CUSTOM', name: 'ksadk.session_event',
+    value: {
+      session_id: 's', family: 'runtime', family_version: 2, run_id: 'durable', seq: i + 1,
+      event_type: type, event_id: 'envelope-' + i, ...(i === 5 ? { response_item_seq: 3 } : {}),
+      payload: { schema_version: 2, scope_id: 'root', run_id: 'durable', seq: i + 1, event_id: 'native-' + i,
+        event_type: type, source: { framework: 'adk' }, ...(item ? { item_id: item, item_kind: 'message' } : {}),
+        ...(text ? { snapshot: { parts: [{ content_type: 'text', part_id: 'text', text }] } } : {}) },
+    },
+  }));
+  const events = [
+    { type: 'RUN_STARTED', threadId: 's', runId: 'wire' }, ...frames,
+    { type: 'RUN_FINISHED', threadId: 's', runId: 'wire', outcome: { type: 'success' },
+      metadata: { response_id: 'durable' }, Metadata: { response_id: 'durable' } },
+  ];
+  const client = new AguiRunClient({ url: '/agui', threadId: 's', agentId: 'a',
+    forwardedProps: { 'ksadk.presentation': { profile: 'agent-block-v1' } },
+    onEvent: event => dispatchRunEventToStores(event),
+    fetch: async () => new Response(events.map(e => 'data: ' + JSON.stringify(e) + '\n\n').join(''),
+      { headers: { 'content-type': 'text/event-stream' } }),
+  });
+  await client.run('input', 'wire');
+  const answers = useMessageStore.getState().messages.filter(row => row.responseId);
+  expect(answers.map(row => [row.content, row.responseId])).toEqual([['chosen', 'durable']]);
+});

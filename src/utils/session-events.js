@@ -1,3 +1,4 @@
+import { publicRunFailure } from './error.ts';
 import { RUN_TERMINAL_STATUSES, RUNTIME_RUN_STATUS_BY_EVENT_TYPE, sessionEventRunStatus } from './run-state.js';
 export { sessionEventRunStatus } from './run-state.js';
 import {
@@ -633,7 +634,7 @@ function buildUnorderedMessageFromSessionEvent(event) {
       return {
         id: event.EventId || String(Date.now() + Math.random()),
         role: 'system',
-        content: event.Content?.detail || '本轮运行失败。',
+        content: publicRunFailure(event.Content?.detail || '本轮运行失败。'),
         eventType,
         status: 'failed',
         timestamp: event.Timestamp || Date.now(),

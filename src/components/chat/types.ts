@@ -25,6 +25,8 @@ export type Message = {
   /** Fetch a body omitted from a bounded history page only when expanded. */
   readHistoryContent?: ReadHistoryContent;
   historyContentKey?: string;
+  /** Latest segment in a joined history disclosure, stable when older pages arrive. */
+  historyThinkingTailKey?: string;
   historyContentKind?: 'reasoning';
   historyDetails?: { seq: number; read: ReadHistoryContent }[];
   agentBlock?: {
@@ -122,6 +124,8 @@ export type Message = {
     };
   };
   attachments?: MessageAttachment[];
+  feedbackWaiting?: boolean;
+  feedbackRejected?: boolean;
   feedback?: {
     agentId?: string;
     sessionId?: string;

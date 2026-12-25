@@ -368,7 +368,13 @@ export function projectConversationStreamForHostedUi(
       continue;
     }
     if (textById.has(item.itemId)) {
-      messages.push(textMessage(item));
+      const message = textMessage(item);
+      const target = result.state.feedbackTarget;
+      if (target && target.runId === item.runId && target.eventId === message.eventId
+        && item.kind === 'assistant_text' && item.visibility === 'public' && message.content.trim()) {
+        message.responseId = target.runId;
+      }
+      messages.push(message);
       continue;
     }
     if (toolIds.has(item.itemId)) {

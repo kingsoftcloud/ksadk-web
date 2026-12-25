@@ -74,7 +74,7 @@ function bootstrap() {
 }
 
 async function installFixture(page, settings = bootstrap()) {
-  const state = { approved: false, uploaded: 0, runAgent: 0, created: false, started: false, aguiBodies: [], title: 'AG-UI fixture', titleSource: 'ai', renames: [] };
+  const state = { feedback: [], approved: false, uploaded: 0, runAgent: 0, created: false, started: false, aguiBodies: [], title: 'AG-UI fixture', titleSource: 'ai', renames: [] };
 
   // AG-UI is the intended transport in this fixture. Explicitly advertise
   // canonical ConversationSurface absence so production fallback semantics
@@ -98,7 +98,7 @@ async function installFixture(page, settings = bootstrap()) {
           { type: 'TEXT_MESSAGE_START', messageId: 'assistant-resumed', role: 'assistant' },
           { type: 'TEXT_MESSAGE_CONTENT', messageId: 'assistant-resumed', delta: '审批已完成。' },
           { type: 'TEXT_MESSAGE_END', messageId: 'assistant-resumed' },
-          { type: 'RUN_FINISHED', threadId: SESSION_ID, runId: body.runId, outcome: { type: 'success' } },
+          { type: 'RUN_FINISHED', threadId: SESSION_ID, runId: body.runId, outcome: { type: 'success' }, metadata: { response_id: 'durable-reply' } },
         ]
       : [
           { type: 'RUN_STARTED', threadId: SESSION_ID, runId: body.runId },
@@ -143,6 +143,17 @@ async function installFixture(page, settings = bootstrap()) {
 
   await page.route('**/agentengine/api/v1/**', async (route) => {
     const action = new URL(route.request().url()).pathname.split('/').pop();
+    if (action === 'UpsertResponseFeedback') {
+      const body = route.request().postDataJSON();
+      state.feedback.push(body);
+      if (state.feedback.length === 1) {
+        return route.fulfill({ json: { Code: 409, ReasonCode: 'FEEDBACK_TARGET_PENDING' } });
+      }
+      if (state.feedback.length === 2) {
+        return route.fulfill({ json: { Code: 400, Message: 'unverified test reply' } });
+      }
+      return route.fulfill({ json: envelope({ Feedback: body }) });
+    }
     if (action === 'CreateSession') state.created = true;
     if (action === 'RunAgent') state.runAgent++;
     if (action === 'UploadFile') {
@@ -157,7 +168,7 @@ async function installFixture(page, settings = bootstrap()) {
       state.title = body.Title;
       state.titleSource = 'manual';
     }
-    const session = { SessionId: SESSION_ID, AgentId: 'fixture-agent', Title: state.title, TitleSource: state.titleSource };
+    const session = { SessionId: SESSION_ID, AgentId: 'fixture-agent', Title: state.title, TitleSource: state.titleSource, UpdatedAt: new Date().toISOString() };
     const history = state.approved
       ? [
           {
@@ -177,7 +188,7 @@ async function installFixture(page, settings = bootstrap()) {
             }],
           },
           {
-            MessageId: 'assistant-resumed',
+            MessageId: 'assistant-resumed', ResponseId: 'durable-reply',
             Role: 'assistant',
             Content: { text: '审批已完成。' },
           },
@@ -207,6 +218,50 @@ async function installFixture(page, settings = bootstrap()) {
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(envelope(payloadByAction[action] ?? {})) });
   });
   return state;
+}
+
+for (const touch of [false, true]) {
+  test.describe('sidebar layout ' + (touch ? 'touch' : 'mouse'), () => {
+    test.use({ hasTouch: touch });
+    test('long titles and session actions remain separate on focus and hover', async ({ page }) => {
+      const settings = bootstrap();
+      settings.Capabilities.SessionRename = true;
+      const fixture = await installFixture(page, settings);
+      fixture.created = true;
+      fixture.title = '会话名称'.repeat(25);
+      await page.goto('/');
+      const select = page.getByRole('button', { name: /会话名称/ });
+      const time = select.locator('span').last();
+      const rename = page.getByRole('button', { name: '重命名会话' });
+      const check = async () => {
+        await expect(rename).toBeVisible();
+        const right = await select.evaluate(e => e.getBoundingClientRect().right);
+        const left = await rename.evaluate(e => e.parentElement.getBoundingClientRect().left);
+        expect(right).toBeLessThanOrEqual(left);
+        expect(await select.locator('span').first().evaluate(e => e.scrollWidth > e.clientWidth)).toBe(true);
+      };
+      if (touch) {
+        await check();
+        await page.getByRole('button', { name: '置顶会话', exact: true }).tap();
+        await expect(page.getByRole('button', { name: '取消置顶会话' })).toBeVisible();
+        await page.getByTitle('删除会话').click({ trial: true });
+        await rename.tap();
+        await expect(page.getByRole('dialog', { name: '重命名会话' })).toBeVisible();
+      } else {
+        await select.hover();
+        await check();
+        await select.click();
+        await page.mouse.move(900, 500);
+        await check();
+        await expect(time).toBeHidden();
+        await page.keyboard.press('Tab');
+        await check();
+        await page.keyboard.press('Tab');
+        await expect(rename).toBeFocused();
+        await check();
+      }
+    });
+  });
 }
 
 test('renames a session and restores its title after reload', async ({ page }) => {
@@ -285,8 +340,24 @@ test('projects AG-UI activity, resumes approval, and replays terminal state', as
     'resolved',
   );
 
+  const up = page.getByRole('button', { name: '有帮助', exact: true });
+  await expect(up).toHaveCount(1);
+  await up.click();
+  await expect(page.getByRole('status').filter({ hasText: '回复正在同步' })).toBeVisible();
+  await up.click();
+  const rejected = page.getByRole('status').filter({ hasText: '反馈未保存' });
+  await expect(rejected).toBeVisible();
+  await expect(page.getByText('回复正在同步', { exact: false })).toHaveCount(0);
+  await expect(page.getByText('unverified test reply')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '删除反馈' })).toHaveCount(0);
+  expect(fixture.feedback).toHaveLength(2);
+  await up.click();
+  await expect.poll(() => fixture.feedback.map(item => item.ResponseId)).toEqual(Array(3).fill('durable-reply'));
+  await expect(rejected).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '删除反馈' })).toBeVisible();
   fixture.approved = true;
   await page.reload();
+  await expect(up).toHaveCount(1);
   await expect(page.getByText('E2E 状态卡')).toBeVisible();
   await expect(page.getByText('审批已完成。')).toBeVisible();
   await expect(page.getByRole('button', { name: '批准并继续' })).toHaveCount(0);

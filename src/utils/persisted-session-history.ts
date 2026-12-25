@@ -105,7 +105,7 @@ function applyPersistedToolOutcomes(
   sessionId: string, terminalRunIds: Set<string>,
 ): Message[] {
   const rejectedRuns = new Set<string>();
-  const timedOutRuns = new Set<string>();
+  const interruptedRuns = new Set<string>();
   const key = (run: string, id: string) => JSON.stringify([run, id]);
   const rejectedApprovals = new Set<string>();
   for (const row of records) {
@@ -120,8 +120,9 @@ function applyPersistedToolOutcomes(
     // Recovery can close the root under a different scope ID. A partial
     // page can also lack run.started. Do not settle resumable interrupts.
     if (frame?.event_type === 'run.interrupted' && !frame.parent_scope_id
-      && frame.reason === 'runtime_backend_timeout' && typeof frame.run_id === 'string') {
-      timedOutRuns.add(frame.run_id);
+      && !frame.interaction_id && typeof frame.run_id === 'string'
+      && (frame.reason === 'runtime_backend_timeout' || frame.reason === 'runtime_stream_failed')) {
+      interruptedRuns.add(frame.run_id);
     }
     if (frame?.item_kind !== 'data' || frame.event_type !== 'item.completed'
       || typeof frame.run_id !== 'string' || typeof frame.scope_id !== 'string'
@@ -142,7 +143,7 @@ function applyPersistedToolOutcomes(
       }
     }
   }
-  if (!rejectedRuns.size && !timedOutRuns.size) return messages;
+  if (!rejectedRuns.size && !interruptedRuns.size) return messages;
   // After coalescing, an unscoped row left beside scoped owners is ambiguous.
   const scopedCalls = new Set<string>();
   for (const message of messages) {
@@ -156,8 +157,8 @@ function applyPersistedToolOutcomes(
     if (message.agentBlock) return { ...message, agentBlock: { ...message.agentBlock,
       messages: message.agentBlock.messages.map(settle) } };
     const run = message.invocationId || message.runId;
-    if (!run || (!rejectedRuns.has(run) && !timedOutRuns.has(run)) || message.role !== 'model') return message;
-    const statusFor = (id: unknown, approvalId: unknown, status: string) => {
+    if (!run || (!rejectedRuns.has(run) && !interruptedRuns.has(run)) || message.role !== 'model') return message;
+    const statusFor = (id: unknown, approvalId: unknown, status: string, approval: unknown) => {
       if (!['running', 'paused', 'unknown'].includes(status)) return;
       const call = typeof id === 'string' ? key(run, id) : '';
       const scopes = scopesByCall.get(call);
@@ -165,14 +166,16 @@ function applyPersistedToolOutcomes(
         || (scopes && (message.scopeId ? scopes.has(message.scopeId) : scopes.size === 1 && !scopedCalls.has(call)))) {
         return { status: 'completed' as const, approvalStatus: 'rejected' as const };
       }
-      if (status !== 'unknown' && (terminalRunIds.has(run) || timedOutRuns.has(run))) return { status: 'unknown' as const };
+      // A transport failure says nothing about a suspended form or approval.
+      if (status === 'running' && approval !== 'pending' && interruptedRuns.has(run)) return { status: 'unknown' as const };
+      if (status !== 'unknown' && terminalRunIds.has(run)) return { status: 'unknown' as const };
     };
     return { ...message,
       tools: message.tools && Object.fromEntries(Object.entries(message.tools).map(([name, tool]) =>
-        [name, { ...tool, ...statusFor(tool.callId, tool.approvalRequestId, tool.status) }])),
+        [name, { ...tool, ...statusFor(tool.callId, tool.approvalRequestId, tool.status, tool.approvalStatus) }])),
       blocks: message.blocks?.map(block => {
         if (block.type !== 'tool') return block;
-        const fact = statusFor(block.extra?.callId, block.extra?.approvalRequestId, block.status);
+        const fact = statusFor(block.extra?.callId, block.extra?.approvalRequestId, block.status, block.extra?.approvalStatus);
         return fact ? { ...block, status: fact.status, extra: { ...block.extra,
           ...(fact.approvalStatus ? { approvalStatus: fact.approvalStatus } : {}) } } : block;
       }),
@@ -595,12 +598,15 @@ export function rebuildPersistedSessionHistory(
   // A partial page may contain the message start but not the root run start.
   // The compatibility translator emits its text after the tool has completed.
   // Match full replay order without changing the event sequence used by cursors.
+  const feedback = new Map<string, KernelSessionEventFrame>();
   const messageStarts = new Map<string, number>();
   for (const [index, persisted] of orderedRecords.entries()) {
     const frame = historyFrames[index];
     if (!frame) continue;
     const runId = String(frame.run_id || '').trim();
     if (runId) {
+      if (frame.event_type === 'item.completed' && frame.item_kind === 'message'
+        && persisted.Metadata?.response_id === runId && persisted.InvocationId === runId) feedback.set(runId, frame);
       canonicalRunIds.add(runId);
       if (!frame.parent_scope_id && ['run.completed', 'run.failed', 'run.cancelled', 'run.canceled'].includes(String(frame.event_type))) {
         canonicalTerminalRunIds.add(runId);
@@ -812,6 +818,15 @@ export function rebuildPersistedSessionHistory(
   const transcript = coalesceHistoryToolCalls(orderTranscript(
     applyLegacyTerminalReceipts(messages, orderedRecords, canonicalTerminalRunIds),
   ));
+  // A stream may interleave an answer with tools. Attach the rating to
+  // exactly one selected text row, even if an item spans several pages.
+  for (const [run, target] of feedback) {
+    const row = transcript.findLastIndex(message => (message.runId || message.invocationId) === run
+      && message.role === 'model' && message.content.trim() && (message.eventId === target.event_id
+        || message.itemId === JSON.stringify([run, target.scope_id, target.item_id])
+        || (message.itemId === target.item_id && message.scopeId === target.scope_id)));
+    if (row >= 0 && !transcript[row].responseId) transcript[row] = { ...transcript[row], responseId: run };
+  }
   return {
     messages: applyPersistedToolOutcomes(transcript, orderedRecords, historyFrames, sessionId, canonicalTerminalRunIds),
     canonicalRunIds: [...completeCanonicalRunIds],

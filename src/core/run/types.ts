@@ -37,6 +37,7 @@ export type RunEvent =
       countEvent?: boolean;
     }
   | { type: 'user_message_added'; messageId: string; sessionId?: string | null }
+  | { type: 'feedback_target'; sessionId: string; invocationId: string; messageId?: string; eventId?: string; responseId: string }
   | { type: 'assistant_message_created'; messageId: string; invocationId?: string; sessionId?: string | null }
   | { type: 'run_identity_bound'; sessionId: string; previousInvocationId: string; invocationId: string }
   | { type: 'text_delta'; messageId: string; delta: string; itemId?: string | number; sessionId?: string | null }
@@ -119,6 +120,7 @@ export type RunEngineConfig = {
   dshApprovalMode?: PermissionMode;
   permissionMode?: PermissionMode;
   runtimeCapabilityMatrix?: RuntimeCapabilityMatrix;
+  hostedRuntime?: boolean;
   hostedChatTransport?: HostedChatTransport;
   /** Retained independently of new-chat preference for pending AG-UI forms. */
   aguiResumeTransport?: HostedChatTransport;

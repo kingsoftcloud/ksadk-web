@@ -143,10 +143,7 @@ export function ChatSidebar({
                   <button
                     type="button"
                     aria-current={selected ? 'page' : undefined}
-                    className={cn(
-                      'flex min-w-0 flex-1 items-center gap-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-primary/60',
-                      onRenameSession && '[@media(pointer:coarse)]:pr-[74px]',
-                    )}
+                    className="flex min-w-0 flex-1 items-center gap-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
                     onClick={() => onSelectSession(session.SessionId)}
                   >
                     <span className="min-w-0 flex-1 truncate text-[13px]">
@@ -164,15 +161,12 @@ export function ChatSidebar({
                         className="h-1.5 w-1.5 flex-shrink-0 rounded-full bg-rose-500/75"
                       />
                     ) : meta.label ? (
-                      <span className="flex-shrink-0 text-[11px] leading-none text-sidebar-text-muted group-hover:hidden">
+                      <span className="flex-shrink-0 text-[11px] leading-none text-sidebar-text-muted group-hover:hidden group-focus-within:hidden">
                         {meta.label}
                       </span>
                     ) : null}
                   </button>
-                  <div className={cn(
-                    'absolute right-1 top-1/2 flex -translate-y-1/2 items-center justify-end gap-0.5 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100',
-                    onRenameSession && '[@media(pointer:coarse)]:opacity-100',
-                  )}>
+                  <div className="pointer-events-none flex w-0 shrink-0 items-center justify-end gap-0.5 opacity-0 group-focus-within:pointer-events-auto group-focus-within:w-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:w-auto group-hover:opacity-100 max-md:pointer-events-auto max-md:w-auto max-md:opacity-100 [@media(pointer:coarse)]:pointer-events-auto [@media(pointer:coarse)]:w-auto [@media(pointer:coarse)]:opacity-100">
                     <button
                       type="button"
                       onClick={(event) => onTogglePinSession(session.SessionId, event)}

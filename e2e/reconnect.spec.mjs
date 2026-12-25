@@ -1263,3 +1263,107 @@ test('kernel replay keeps the pinned timeline visible until the subscription cat
   await expect(page.getByText(full, { exact: true })).toHaveCount(1);
   await expect(page.getByText(prefix, { exact: true })).toHaveCount(0);
 });
+
+test('reopening a completed run keeps one lazy disclosure, two sources and one rated answer', async ({ page }) => {
+  await installReconnectFixture(page, { completedSession: true });
+  const read = [];
+  const messages = [
+    [1, 'userMessage', '核实预算'], [22, 'reasoning'], [24, 'agentMessage', '先检查明细。'],
+    [57, 'agentMessage', '预算符合预期。'], [77, 'reasoning'],
+  ].map(([seq, kind, text]) => {
+    const Event = canonicalRuntimeRecord({
+      seqId: seq, eventType: 'item.completed', itemId: 'answer-' + seq,
+      itemKind: kind === 'reasoning' ? 'reasoning' : 'message', nativeKind: kind, text,
+    });
+    Event.InvocationId = INVOCATION_ID;
+    if (seq === 57) Event.Metadata = { ...Event.Metadata, response_id: INVOCATION_ID };
+    return { ItemId: Event.EventId, SeqId: seq, InvocationId: INVOCATION_ID, EventType: Event.EventType, Event,
+      ...(kind === 'reasoning' ? { ReasoningRef: { SeqId: seq } } : {}) };
+  });
+  await page.route('**/ListSessionMessages', async route => {
+    const req = route.request().postDataJSON();
+    const common = { HistoryView: 'timeline-v1', HistoryEpoch: 'page', CursorSource: 'runtime',
+      SnapshotSeqId: 77, LatestSeqId: 77, HasMore: false, Messages: [] };
+    if (req.ContentPart === 'reasoning') {
+      read.push(req.ContentSeqId);
+      return route.fulfill({ json: envelope({ ...common, ContentSeqId: req.ContentSeqId,
+        ReasoningPatches: [{ Op: 'snapshot', Parts: [['part', '[start] ' + req.ContentSeqId]] }],
+        NextReasoningAfterSeqId: null }) });
+    }
+    return route.fulfill({ json: envelope({ ...common, Items: messages }) });
+  });
+  await page.goto('/');
+  for (const attempt of [0, 1]) {
+    if (attempt) await page.reload();
+    const thought = page.getByRole('button', { name: /已思考/ });
+    await expect(thought).toHaveCount(1);
+    await expect(page.getByText('预算符合预期。', { exact: true })).toHaveCount(1);
+    await expect(page.getByRole('button', { name: '有帮助', exact: true })).toHaveCount(1);
+    expect(read.length).toBe(attempt * 2);
+    await thought.click();
+    await expect(page.getByRole('region', { name: '思考正文' })).toHaveText('[start] 22 [start] 77');
+    expect(read.slice(-2)).toEqual([22, 77]);
+  }
+});
+
+for (const state of ['open', 'closed', 'loading']) {
+  test(`prepending earlier reasoning keeps the reader's ${state} disclosure`, async ({ page }) => {
+    await installReconnectFixture(page, { completedSession: true });
+    const thought = page.getByRole('button', { name: /已思考/ });
+    const body = page.getByRole('region', { name: '思考正文' });
+    const reads = [];
+    const closeEarly = state === 'closed';
+    let finishRead;
+    const pending = new Promise(resolve => { finishRead = resolve; });
+    let releasePage;
+    const ready = new Promise(resolve => { releasePage = resolve; });
+    await page.route('**/ListSessionMessages', async route => {
+      const req = route.request().postDataJSON();
+      const common = { HistoryView: 'timeline-v1', HistoryEpoch: 'stable', CursorSource: 'runtime',
+        SnapshotSeqId: 77, LatestSeqId: 77, HasMore: false, Messages: [] };
+      if (req.ContentPart === 'reasoning') {
+        reads.push(req.ContentSeqId);
+        if (state === 'loading' && reads.length === 1) await pending;
+        return route.fulfill({ json: envelope({ ...common, ContentSeqId: req.ContentSeqId,
+          ReasoningPatches: [{ Op: 'snapshot', Parts: [['part', '段落' + req.ContentSeqId]] }],
+          NextReasoningAfterSeqId: null }) });
+      }
+      const more = !req.ItemCursor;
+      if (!more) await ready;
+      const rows = more ? [[57, 'reasoning'], [77, 'agentMessage', '已核实预算。']]
+        : [[1, 'userMessage', '核实预算'], [22, 'reasoning'], [24, 'agentMessage', '先查明细。']];
+      const Items = rows.map(([seq, kind, text]) => {
+        const Event = canonicalRuntimeRecord({ seqId: seq, eventType: 'item.completed', itemId: 'msg-' + seq,
+          itemKind: kind === 'reasoning' ? 'reasoning' : 'message', nativeKind: kind, text });
+        Event.InvocationId = INVOCATION_ID;
+        return { ItemId: Event.EventId, SeqId: seq, InvocationId: INVOCATION_ID, EventType: Event.EventType, Event,
+          ...(kind === 'reasoning' ? { ReasoningRef: { SeqId: seq } } : {}) };
+      });
+      return route.fulfill({ json: envelope({ ...common, Items, HasMore: more, NextItemCursor: more ? 'before57' : null }) });
+    });
+    await page.goto('/');
+    await expect(thought).toHaveCount(1);
+    await page.getByTestId('history-load-older').click();
+    await thought.click();
+    if (state === 'loading') await expect(body.getByRole('status')).toBeVisible();
+    else await expect(body).toHaveText('段落57');
+    if (closeEarly) await thought.click();
+    releasePage();
+    await expect(page.getByText('先查明细。', { exact: true })).toBeVisible();
+    await expect(thought).toHaveCount(1);
+    finishRead();
+    await expect(thought).toHaveAttribute('aria-expanded', String(!closeEarly));
+    if (closeEarly) {
+      await expect(body).toHaveCount(0);
+      expect(reads).toEqual([57]);
+      await thought.click();
+    }
+    await expect(body.locator('pre')).toHaveText('段落22 段落57');
+    await expect(page.getByText('已核实预算。', { exact: true })).toHaveCount(1);
+    await thought.click();
+    const count = reads.length;
+    await thought.click();
+    await expect(body.locator('pre')).toHaveText('段落22 段落57');
+    expect(reads).toHaveLength(count);
+  });
+}

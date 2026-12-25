@@ -8,7 +8,7 @@ import { DeferredHistoryContent } from './DeferredHistoryContent.js';
  */
 
 import { ChevronDown, FileDiff, Globe2, LoaderCircle, Sparkles, Wrench } from 'lucide-react';
-import { Fragment, useId, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useId, useState, type ReactNode } from 'react';
 import { cn } from '@/lib/utils';
 import { MessageMarkdown } from '../MessageMarkdown';
 import { splitWorkspaceFilePaths } from '../../utils/workspace-file-paths.js';
@@ -131,16 +131,20 @@ function ThinkingRow({ block, generating }: { block: ThinkingBlock; generating: 
   );
 }
 
-export function HistoryThinkingRow({ read }: { read: ReadHistoryContent }) {
+export function HistoryThinkingRow({ read, disclosure }: {
+  read: ReadHistoryContent;
+  disclosure?: { open: boolean; toggle: () => void };
+}) {
   const detailId = useId();
-  const [open, setOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState(false);
+  const open = disclosure?.open ?? localOpen;
   const { body, error, loading, load } = useDeferredHistoryContent(read);
+  useEffect(() => {
+    if (open && body === undefined && !loading && !error) void load();
+  }, [open, body, loading, error, load]);
 
   return (
-    <ThinkingDisclosure detailId={detailId} open={open} onToggle={() => {
-      if (!open && body === undefined && !error) void load();
-      setOpen(!open);
-    }}>
+    <ThinkingDisclosure detailId={detailId} open={open} onToggle={disclosure?.toggle ?? (() => setLocalOpen(!open))}>
       <div id={detailId} role="region" aria-label="思考正文" tabIndex={0}
         className="custom-scrollbar mt-1 max-h-[min(28dvh,11rem)] w-full overflow-auto overscroll-contain rounded-md border border-slate-200/80 bg-slate-50/60 px-3 py-2 text-xs leading-5 text-slate-600 dark:border-slate-700/60 dark:bg-slate-800/40 dark:text-slate-400"
       >
@@ -458,7 +462,8 @@ export function ProcessingBlocksView({
         const rendered = renderProcessingBlock?.(block, message);
         if (rendered !== undefined) return <Fragment key={block.id}>{rendered}</Fragment>;
         if (block.type === 'thinking') {
-          return <ThinkingRow key={block.id} block={block} generating={isStreaming && block === blocks.at(-1) && block.status === 'streaming'} />;
+          if (block.read) return <HistoryThinkingRow key={block.id} read={block.read} />;
+          return <ThinkingRow key={block.id} block={block} generating={isStreaming && (block.grouped || block === blocks.at(-1)) && block.status === 'streaming'} />;
         }
         if (block.type === 'tool') {
           const { tool, record } = toolBlockBinding(message, block, interactionRecords);

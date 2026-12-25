@@ -1,3 +1,4 @@
+import { publicRunFailure } from '../../utils/error.js';
 import { restoreResponsesRow } from '../../utils/transcript-order.js';
 import type { RunEvent } from './types.js';
 import { mergeA2uiActivity } from '../a2ui/history.js';
@@ -47,7 +48,7 @@ import { sharedInteractionStore } from '../interaction/index.js';
 const DEFAULT_RUN_ERROR_MESSAGE = '连接断开或生成出错，请重试';
 
 function userFacingRunError(error: Error): string {
-  const message = String(error.message || '').trim();
+  const message = publicRunFailure(String(error.message || '').trim());
   if (/runtime agent kernel is not ready/i.test(message)) {
     return '云端运行时尚未就绪，请检查部署状态后重试';
   }
@@ -209,6 +210,15 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
         ...prev,
         { id: event.messageId, role: 'user', content: '', timestamp: Date.now() },
       ]);
+      break;
+
+    case 'feedback_target':
+      ms.patchMessages(rows => rows.map(row => {
+        if (row.role !== 'model' || !row.content.trim() || row.responseId
+          || (row.runId || row.invocationId) !== event.invocationId) return row;
+        const matches = event.eventId ? row.eventId === event.eventId : row.id === event.messageId;
+        return matches ? { ...row, responseId: event.responseId } : row;
+      }));
       break;
 
     case 'assistant_message_created':

@@ -30,6 +30,20 @@ Submitted approvals stay read-only when the next decision arrives. Streamed repl
 
 See the [recovery checks](docs/长会话兼容验收.md) and [changelog](CHANGELOG.md) for details.
 
+## Hosted AG-UI feedback and history
+
+For a successful text reply, the workbench reads `metadata.response_id` from
+the matching `RUN_FINISHED` and submits it as `ResponseId`. The hosted service
+and SDK must support this binding. Older replies without an ID stay readable
+without rating controls. If the service returns `409` with
+`FEEDBACK_TARGET_PENDING`, retry the feedback on the original message once
+history has caught up. A `400` marks feedback as rejected. In both cases the
+previous rating is restored and the client does not resubmit automatically.
+
+The default renderer groups reasoning from a known run under one disclosure.
+History bodies load on expansion and stay open as earlier pages arrive.
+Custom block renderers still receive the original ordered blocks, including tools and interaction cards.
+
 ## Public Demo
 
 The GitHub Pages demo is published from the reviewed `build:demo` output and uses local sample data:

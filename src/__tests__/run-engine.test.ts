@@ -3115,6 +3115,41 @@ describe('RunEngineImpl agent control receipts', () => {
   });
 });
 
+it.each([
+  { count: 17, bytes: 1, blocked: true },
+  { count: 2, bytes: 10_000_001, blocked: true },
+  { count: 16, bytes: 1_250_000, blocked: false },
+  { count: 16, bytes: 1_250_000, image: true, blocked: false },
+  { count: 17, bytes: 1, local: true, blocked: false },
+  { count: 17, bytes: 1, legacy: true, blocked: false },
+])('checks only hosted Kernel RunAgent references before upload (%j)', async test => {
+  const calls: Record<string, unknown>[] = [];
+  const api = createApiFacade(calls);
+  const upload = vi.fn().mockRejectedValue(new Error('stop at first upload'));
+  api.uploadFile = upload;
+  const engine = createRunEngine(api);
+  engine.updateConfig({
+    agentId: 'agent', apiFormats: ['responses'], agentFramework: 'langgraph',
+    selectedModel: '', thinkingMode: 'auto', hostedRuntime: !test.local,
+    kernelSessionEventsEnabled: !test.legacy,
+    hostedChatTransport: { Protocol: 'responses', Runtime: 'ksadk', Endpoint: '/RunAgent',
+      Version: 'v1', Capabilities: { A2UI: true, Interrupt: true, Cancel: true } },
+  });
+  const attachments = Array.from({ length: test.count }, (_, i) => {
+    const file = new File(['x'], i + '.txt', { type: 'text/plain' });
+    Object.defineProperty(file, 'size', { value: test.bytes });
+    return file;
+  });
+  if (test.image) attachments.push(new File(['x'], 'extra.png', { type: 'image/png' }));
+  const onSettled = vi.fn();
+  const onAttachmentFailure = vi.fn();
+  engine.start({ sessionId: 'session', text: 'compare', attachments, onSettled, onAttachmentFailure });
+  await vi.waitFor(() => expect(onSettled).toHaveBeenCalledOnce());
+  expect(upload).toHaveBeenCalledTimes(test.blocked ? 0 : 1);
+  expect(onAttachmentFailure).toHaveBeenCalledOnce();
+  expect(calls).toHaveLength(0);
+});
+
 it.each(['sub/file', 'sub\\file', 'a\0b', 'a\nb', 'a\x1fb', 'a\x7fb'])(
   'rejects invalid names before uploading even the first file (%j)', async name => {
     const api = createApiFacade([]);
@@ -3257,5 +3292,55 @@ it('keeps unsubmitted file errors out of history and clears only the retrying se
     useMessageStore.getState().setMessages([]);
     useStreamingStore.getState().setBanner(null);
     useStreamingStore.getState().setSessionStreaming('other', false);
+  }
+});
+
+it.each([
+  { agui: true, type: 'application/pdf', prefix: 'text', reject: true },
+  { agui: false, type: 'application/pdf', prefix: 'text', reject: true },
+  { agui: true, type: 'application/pdf', prefix: ' '.repeat(1019) + '%PDF-', reject: false },
+  { agui: false, type: 'application/pdf', prefix: ' '.repeat(1020) + '%PDF-', reject: true },
+  { agui: true, type: 'image/png', prefix: 'unknown', reject: true },
+  { agui: true, type: 'image/jpeg', prefix: 'unknown', reject: true },
+  { agui: true, type: 'image/webp', prefix: 'RIFF1234oops', reject: true },
+  { agui: true, type: 'image/webp', prefix: 'RIFF1234WEBP', reject: false },
+  { agui: true, type: 'image/gif', prefix: 'GIF87a', reject: false },
+  { agui: true, type: 'image/gif', prefix: 'GIF89a', reject: false },
+  { agui: true, type: 'image/gif', prefix: 'GIF123', reject: true },
+  { agui: true, type: 'application/pdf', prefix: 'text', local: true, reject: false },
+  { agui: false, type: 'application/pdf', prefix: 'text', legacy: true, reject: false },
+  { agui: false, type: 'image/png', prefix: 'keep inline', reject: false },
+])('identifies malformed hosted references before any upload ($agui $type $#)', async test => {
+  const calls: Record<string, unknown>[] = [];
+  const api = createApiFacade(calls);
+  const upload = vi.fn().mockRejectedValue(new Error('stop at first upload'));
+  api.uploadFile = upload;
+  const engine = createRunEngine(api);
+  const events: RunEvent[] = [];
+  engine.subscribe(event => events.push(event));
+  engine.updateConfig({
+    agentId: 'agent', apiFormats: ['responses'], agentFramework: 'langgraph',
+    selectedModel: '', thinkingMode: 'auto', hostedRuntime: !test.local,
+    kernelSessionEventsEnabled: !test.legacy,
+    hostedChatTransport: {
+      Protocol: test.agui ? 'ag-ui' : 'responses', Runtime: test.agui ? 'copilotkit' : 'ksadk',
+      Endpoint: test.agui ? '/agui' : '/RunAgent', Version: 'v1',
+      Capabilities: { A2UI: true, Interrupt: true, Cancel: true,
+        InputImage: true, InputDocument: true, InputFileReference: true },
+    },
+  });
+  const onSettled = vi.fn();
+  const onAttachmentFailure = vi.fn();
+  const attachments = [new File(['ok'], 'first.txt', { type: 'text/plain' }),
+    new File([test.prefix], '报表.' + test.type.split('/')[1], { type: test.type })];
+  engine.start({ sessionId: 'session', text: 'review', attachments, onSettled, onAttachmentFailure });
+  await vi.waitFor(() => expect(onSettled).toHaveBeenCalledOnce());
+  expect(upload).toHaveBeenCalledTimes(test.reject ? 0 : 1);
+  expect(onAttachmentFailure).toHaveBeenCalledOnce();
+  expect(calls).toHaveLength(0);
+  if (test.reject) {
+    const failure = events.find(event => event.type === 'error');
+    expect(failure).toMatchObject({ unsentAttachments: true });
+    expect(failure?.error.message).toContain(attachments[1].name);
   }
 });

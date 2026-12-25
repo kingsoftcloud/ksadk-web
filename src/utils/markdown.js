@@ -246,11 +246,11 @@ function normalizeProseBlock(block) {
 
   // 标题与正文/表格粘连时补开。
   normalized = normalized.replace(/^[ \t]+(#{1,6}\s*)/gm, '$1');
-  // 这里只处理“正文后面直接跟标题”的粘连，不要把 `##` / `###` 自己拆成两段。
-  // `| # |` is a valid table heading cell, not an inline Markdown heading.
-  // Require the first heading character to be followed by non-pipe content so
-  // a numbered-column header does not get split into an empty `#` heading.
-  normalized = normalized.replace(/([^\n#])\s*(#{1,6}\s*[^\s|])/g, '$1\n\n$2');
+  // 只拆有明确句末边界的标题。链接目标、行内代码与 URL 片段里的 # 属于原文。
+  normalized = normalized.replace(
+    /\x60+[^\x60\n]*\x60+|\]\([^\n)]*\)|(?:https?:\/\/|www\.)[^\s<>]+|([。！？；：])[ \t]*(#{1,6})(?!#)[ \t]*(?=[^\s|#])/g,
+    (match, end, hashes) => end ? end + '\n\n' + hashes + ' ' : match,
+  );
   normalized = normalized.replace(/^(#{1,6}\s*[^\n]+)\n(?!\n)/gm, '$1\n\n');
   normalized = normalized.replace(/^(#{1,6}[^\n|]+?)\s*(\|)/gm, '$1\n$2');
 

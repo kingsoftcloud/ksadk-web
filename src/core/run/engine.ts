@@ -1,3 +1,4 @@
+import { checkHostedAttachmentHeader } from './attachment-header.js';
 import { shouldUseAguiForTurn } from './attachment-route.js';
 import type { InputContent } from '@ag-ui/core';
 import type {
@@ -332,7 +333,7 @@ export class RunEngineImpl implements RunEngine {
         agentId: this.config.agentId,
         threadId: sessionId,
         onEvent: (event) => {
-          if (['text_replace', 'run_identity_bound'].includes(event.type) && (this.aguiClient !== client
+          if (['text_replace', 'run_identity_bound', 'feedback_target'].includes(event.type) && (this.aguiClient !== client
             || this.aguiThreadSessionId !== sessionId || this.activeSessionId !== sessionId)) return;
           this.emit(event);
         },
@@ -1489,8 +1490,15 @@ export class RunEngineImpl implements RunEngine {
     const aguiParts: InputContent[] = [];
     if (!files.length) return { fileParts, aguiParts };
     this.setStage('uploading-files');
-    if (agui && (files.length > 16 || files.reduce((n, file) => n + file.size, 0) > 20_000_000)) {
-      throw new Error('本轮最多支持 16 个附件，合计不超过 20 MB。请调整后再发送。');
+    // Hosted Kernel RunAgent counts uploaded references only. Images on
+    // that transport stay inline, and local/legacy servers have their own limits.
+    const hostedKernel = this.config.hostedRuntime && this.config.kernelSessionEventsEnabled
+      && this.config.hostedChatTransport?.Runtime === 'ksadk';
+    const limited = agui ? files : hostedKernel ? files.filter(file => !file.type.startsWith('image/')) : [];
+    if (limited.length > 16 || limited.reduce((n, file) => n + file.size, 0) > 20_000_000) {
+      throw new Error(agui
+        ? '本轮最多支持 16 个附件，合计不超过 20 MB。请调整后再发送。'
+        : '本轮最多支持 16 个非图片文件，合计不超过 20 MB。请调整后再发送。');
     }
     for (const file of files) {
       const invalidName = /[/\\]/.test(file.name) || Array.from(file.name).some(char => {
@@ -1499,6 +1507,15 @@ export class RunEngineImpl implements RunEngine {
       });
       if (!file.size || file.size > 100 * 1024 * 1024 || invalidName) {
         throw new Error(`附件 ${file.name} 为空、名称无效或超过 100 MB，本轮未发送。`);
+      }
+    }
+    const hostedReferences = agui
+      ? references && this.config.hostedRuntime && this.config.kernelSessionEventsEnabled
+      : hostedKernel;
+    if (hostedReferences) {
+      for (const file of limited) {
+        signal.throwIfAborted();
+        await checkHostedAttachmentHeader(file);
       }
     }
     for (const file of files) {

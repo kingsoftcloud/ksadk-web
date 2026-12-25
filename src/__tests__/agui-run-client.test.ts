@@ -397,3 +397,24 @@ it('does not send previous user attachments on follow-up', async () => {
   expect(bodies[1]).toContain('compare');
   expect(bodies[1]).not.toMatch(/ae-upload|YWJj/);
 });
+
+it.each([
+  [{ metadata: { response_id: 'durable' } }, true],
+  [{ Metadata: { response_id: 'durable' } }, false],
+  [{ metadata: { response_id: 'durable' }, Metadata: { response_id: 'durable' } }, true],
+  [{}, false], [{ threadId: 'other', metadata: { response_id: 'bad' } }, false],
+  [{ outcome: { type: 'cancelled' }, metadata: { response_id: 'bad' } }, false],
+] as const)('binds only scoped successful AG-UI end frames %o', async (fields, allowed) => {
+  const projected: RunEvent[] = [];
+  const client = new AguiRunClient({ url: '/agui', agentId: 'a', threadId: 's', onEvent: e => projected.push(e),
+    fetch: (async () => sse([
+      { type: 'RUN_STARTED', threadId: 's', runId: 'wire' },
+      { type: 'TEXT_MESSAGE_START', messageId: 'answer', role: 'assistant' },
+      { type: 'TEXT_MESSAGE_CONTENT', messageId: 'answer', delta: 'OK' },
+      { type: 'TEXT_MESSAGE_END', messageId: 'answer' },
+      { type: 'RUN_FINISHED', threadId: 's', runId: 'wire', outcome: { type: 'success' }, ...fields },
+    ])) as typeof fetch });
+  await client.run('input', 'wire');
+  expect(projected.filter(e => e.type === 'feedback_target')).toMatchObject(allowed
+    ? [{ messageId: 'answer', responseId: 'durable' }] : []);
+});

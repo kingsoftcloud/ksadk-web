@@ -1,3 +1,4 @@
+import { groupThinking } from '../../utils/group-thinking.js';
 import { DeferredHistoryContent, DeferredHistoryDetails } from './DeferredHistoryContent.js';
 import { useA2uiCatalogRegistry } from '../../core/a2ui/provider.js';
 import type { AgentBlockActions } from '../../core/conversation/agent.js';
@@ -705,6 +706,8 @@ export function FeedbackControls({
               </button>
             ) : null}
             {pending ? <span className="text-slate-400">提交中…</span> : null}
+            {message.feedbackWaiting && <span role="status">回复正在同步，请稍后重试</span>}
+            {message.feedbackRejected && <span role="status">反馈未保存，请稍后重试</span>}
           </>
         )}
       </div>
@@ -1112,10 +1115,19 @@ export function ChatMessageList({
   void contextIndicator;
   void onStopGeneration;
   void onCancelRemote;
+  // Prepending can replace the first row and the reader. Remember only the
+  // disclosure choice for this session, never the body or a pagination cursor.
+  const [expandedThoughts, setExpandedThoughts] = useState<string[]>([]);
+  useLayoutEffect(() => { setExpandedThoughts([]); }, [sessionId]);
+  const historyDisclosure = (key?: string) => key ? {
+    open: expandedThoughts.includes(key),
+    toggle: () => setExpandedThoughts(previous => previous.includes(key)
+      ? previous.filter(value => value !== key) : [...previous, key]),
+  } : undefined;
   // Keep grouping, row measurement and reveal indices on the same list.
-  const messages = useMemo(() => renderProcessingBlock ? sourceMessages : sourceMessages.filter((message, index) =>
+  const messages = useMemo(() => renderProcessingBlock ? sourceMessages : groupThinking(sourceMessages.filter((message, index) =>
     (isStreaming && index === sourceMessages.length - 1) || !isClearedTextReply(message),
-  ), [sourceMessages, isStreaming, renderProcessingBlock]);
+  )), [sourceMessages, isStreaming, renderProcessingBlock]);
   const catalogRegistry = useA2uiCatalogRegistry();
   const progressLabel = useMemo(
     () => runProgressLabel({ isStreaming, activity, messages, interactions: interactionRecords }),
@@ -1328,7 +1340,11 @@ export function ChatMessageList({
                   entry.item.historyContentKind === 'reasoning'
                     ? (
                       <AssistantMessageFrame agentName={agentName} showAgentHeader={showAssistantHeaderAt(entry.index)}>
-                        <HistoryThinkingRow key={entry.item.historyContentKey || entry.item.id} read={entry.item.readHistoryContent} />
+                        <HistoryThinkingRow
+                          key={entry.item.historyContentKey || entry.item.id}
+                          read={entry.item.readHistoryContent}
+                          disclosure={historyDisclosure(entry.item.historyThinkingTailKey || entry.item.historyContentKey)}
+                        />
                       </AssistantMessageFrame>
                     )
                     : <DeferredHistoryContent key={entry.item.historyContentKey || entry.item.id} label={entry.item.content} read={entry.item.readHistoryContent} />
