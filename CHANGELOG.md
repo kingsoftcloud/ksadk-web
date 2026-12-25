@@ -2,7 +2,13 @@
 
 ## Unreleased
 
-## 0.3.27 - 2026-12-22
+## 0.3.27
+
+- Bind AG-UI feedback to the confirmed reply. Show rejected or pending feedback on that reply and leave retries to the user.
+- Group reasoning by run and keep expanded reasoning open as earlier history loads. Preserve links with fragments and keep session actions separate.
+- Clear pending tool indicators when a stream fails. Hide raw checkpoint and A2UI validation data in historical errors.
+- Identify invalid hosted attachments before uploading. Offer the saved form when local A2UI validation fails.
+- Update the locked Mermaid dependency es-toolkit to 1.54.0.
 
 - Send ordered text, images and documents through AG-UI when the selected transport supports every attachment. Show the RunAgent fallback before sending to older runtimes. Keep failed drafts in their original conversations.
 - Preserve live text, tools and cards when loading older pages. Follow accepted form and approval decisions without resubmitting them or uploading the same attachments again.
