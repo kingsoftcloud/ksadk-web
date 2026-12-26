@@ -799,8 +799,17 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       const recoveredInput = recoveredInputBySessionRef.current.get(sessionId);
       // 只切换可见 transcript；每个 session 的 RunEngine 独立运行。
       // 切回时用历史快照和 afterSeqId 订阅追平遗漏内容。
-      if (previousSessionId && previousSessionId !== sessionId) {
-        cacheTranscript(previousSessionId, useMessageStore.getState().messages as Message[]);
+      if (previousSessionId !== sessionId && (previousSessionId || hostedDrafts)) {
+        const leaving = useMessageStore.getState().messages;
+        if (previousSessionId) {
+          cacheTranscript(previousSessionId, leaving);
+        } else if (leaving.length) {
+          // A submitted draft can have a local echo before CreateSession
+          // returns. Never merge that echo into another session's history.
+          void sessionCreationPromiseRef.current?.then(id => {
+            if (id && id !== sessionId && !sessionTranscriptCacheRef.current.has(id)) cacheTranscript(id, leaving);
+          });
+        }
         useMessageStore.getState().setMessages(restoreResponsesTranscript(cachedHistory || [], cachedHistory || [],
           responsesStreamRef?.current?.(sessionId)));
         useSessionStore.getState().clearSessionMessageHistory(sessionId);
@@ -1340,6 +1349,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     },
     [
       api,
+      hostedDrafts,
       loadFeedbackForMessages,
       resetCompaction,
       responsesStreamRef,
@@ -1536,12 +1546,17 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
   }, [fetchSessions]);
 
   const adoptCreatedSession = useCallback((newId: string, preserveMessages = false) => {
-    if (!currentSessionIdRef.current) hostedDrafts?.bind(agentIdRef.current, newId);
-    localDraftAgentRef.current = null;
+    // A late hosted creation belongs to its original draft. Keep it in
+    // the directory, but leave the user's newer selection and history alone.
+    const selected = currentSessionIdRef.current;
+    const background = hostedDrafts && selected && selected !== newId;
+    if (!selected || background) hostedDrafts?.bind(agentIdRef.current, newId);
+    if (background) pendingCreatedSessionAgentsRef.current.set(newId, agentIdRef.current);
+    else localDraftAgentRef.current = null;
     // Responses can announce the existing session on every turn. That is an
     // acknowledgement, not navigation: keep its fixed snapshot and in-flight
     // older page so another turn cannot strand the remaining history.
-    if (preserveMessages && currentSessionIdRef.current === newId) {
+    if (background || (preserveMessages && selected === newId)) {
       useSessionStore.getState().upsertSessions([
         { SessionId: newId, UpdatedAt: new Date().toISOString() } as unknown as Session,
       ]);
@@ -1634,7 +1649,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
 
   const waitForPendingSessionCreation = useCallback(async () => {
     const pending = sessionCreationPromiseRef.current;
-    if (pending) return await pending;
+    if (pending && !currentSessionIdRef.current) return await pending;
     const initial = initialDirectoryRef.current;
     if (!currentSessionIdRef.current && initial && !initial.cancelled) {
       // Submit clears the editor before this call. With no selected session,

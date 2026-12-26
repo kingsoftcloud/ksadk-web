@@ -770,3 +770,49 @@ for (const protocol of ['ag-ui', 'responses']) {
     expect(errors).toHaveLength(0);
   });
 }
+
+test('keeps a delayed new chat and its approval out of the previously selected conversation', async ({ page }) => {
+  const fixture = await installFixture(page);
+  const old = { SessionId: 'older', AgentId: 'fixture-agent', Title: 'Earlier conversation', TitleSource: 'manual' };
+  const fresh = { ...old, SessionId: SESSION_ID, Title: 'New conversation' };
+  await page.route('**/ListSessions', route => {
+    const sessions = fixture.created ? [fresh, old] : [old];
+    return route.fulfill({ json: envelope({ Sessions: sessions, Total: sessions.length, Page: 1, PageSize: 30 }) });
+  });
+  await page.route('**/ListSessionMessages', route => route.request().postDataJSON().SessionId !== old.SessionId
+    ? route.fallback()
+    : route.fulfill({ json: envelope({
+        Messages: [{ MessageId: 'old-user', Role: 'user', Content: { text: 'Only in earlier chat' } }],
+        LatestSeqId: 1, HasMore: false, NextCursor: null,
+      }) }));
+  const creating = new Promise(resolve => page.route('**/CreateSession', route => resolve(route)));
+  await page.goto('/');
+  const side = page.getByRole('complementary');
+  const main = page.locator('main');
+  const input = page.getByPlaceholder('发送消息…');
+  await expect(main).toContainText('Only in earlier chat');
+  await side.getByText('新对话', { exact: true }).click();
+  const create = await creating;
+  await input.fill('New question');
+  await input.press('Enter');
+  await expect(main).toContainText('New question');
+  await side.getByText(old.Title, { exact: true }).click();
+  await expect(main).toContainText('Only in earlier chat');
+  await expect.soft(main).not.toContainText('New question', { timeout: 1000 });
+  await input.fill('Draft for earlier chat');
+  fixture.created = true;
+  await create.fulfill({ json: envelope({ Session: fresh }) });
+  await expect.poll(() => fixture.aguiBodies.length).toBe(1);
+  expect(fixture.aguiBodies[0]).toMatchObject({ threadId: SESSION_ID });
+  expect(fixture.aguiBodies[0].messages.at(-1).content).toBe('New question');
+  await expect(side.getByText(fresh.Title, { exact: true })).toBeVisible();
+  await expect(side.locator('[aria-current=page]')).toContainText(old.Title);
+  await expect(input).toHaveValue('Draft for earlier chat');
+  await expect(main).toContainText('Only in earlier chat');
+  await expect(main).not.toContainText(/New question|需要人工确认|write_file/);
+  await side.getByText(fresh.Title, { exact: true }).click();
+  await expect(main).toContainText('需要人工确认');
+  await expect(main).not.toContainText('Only in earlier chat');
+  expect(fixture.runAgent).toBe(0);
+  expect(fixture.aguiBodies).toHaveLength(1);
+});
