@@ -116,9 +116,10 @@ function App() {
         onSubmitFeedback={() => {}} onRespondToApproval={() => {}} />
     </section>
     <ConnectedComposer draftKey={chat.conversationId} draftStore={chat.conversationDrafts} composerMaxHeight={180}
-      isMobile={false} thinkingEnabled attachmentsEnabled={false} stopGeneration={chat.stop}
+      isMobile={false} thinkingEnabled attachmentsEnabled stopGeneration={chat.stop}
       submitDraft={async (text, attachments) => chat.send(text, { attachments })} />
     <aside aria-label="Synthetic transport controls" style={{ paddingTop: 20 }}>
+      <button onClick={() => chat.send('API follow-up')}>Send via API</button>
       {creations.filter(item => !item.done).map(item => <div key={item.id}>
         <button onClick={item.resolve}>Resolve creation {item.id}</button>{' / '}
         <button onClick={item.reject}>Fail creation {item.id}</button>

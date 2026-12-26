@@ -14,10 +14,10 @@ test.beforeEach(async ({ page }) => {
   await expect.poll(async () => (await selection(page)).status).toBe('ready');
 });
 
-test('an empty new draft hides the previous unbound draft queue without discarding it', async ({ page }) => {
+test('an empty new draft hides the previous programmatic queue without discarding it', async ({ page }) => {
   await send(page, 'A first');
   await expect(page.getByTestId('run-progress-indicator')).toHaveText('正在提交…');
-  await send(page, 'A queued');
+  await click(page, 'Send via API');
   await expect(page.getByText('发送队列 · 1', { exact: true })).toBeVisible();
   const draftA = (await selection(page)).conversationId;
   await click(page, 'New conversation');
@@ -25,25 +25,25 @@ test('an empty new draft hides the previous unbound draft queue without discardi
   expect(draftB).not.toBe(draftA);
   expect(await selection(page)).toMatchObject({ sessionId: null, isStreaming: false });
   await expect(page.getByTestId('run-progress-indicator')).toHaveCount(0);
-  await expect(page.getByText('A queued', { exact: true })).toHaveCount(0);
+  await expect(page.getByText('API follow-up', { exact: true })).toHaveCount(0);
   expect((await audit(page)).creations).toHaveLength(1);
 
   await click(page, 'Resolve creation 1');
   await expect.poll(async () => (await audit(page)).runs.length).toBe(1);
   await click(page, 'Finish run 1');
   await expect.poll(async () => (await audit(page)).runs.length).toBe(2);
-  expect((await audit(page)).runs[1]).toMatchObject({ sessionId: 'native-1', text: 'A queued' });
+  expect((await audit(page)).runs[1]).toMatchObject({ sessionId: 'native-1', text: 'API follow-up' });
   expect(await selection(page)).toMatchObject({ conversationId: draftB, sessionId: null });
-  await expect(page.getByText('A queued', { exact: true })).toHaveCount(0);
+  await expect(page.getByText('API follow-up', { exact: true })).toHaveCount(0);
   await click(page, 'Finish run 2');
 });
 
-test('four drafts bind in reverse order; background queue and cancellation keep their owner', async ({ page }, testInfo) => {
+test('four drafts bind in reverse order; background API queue and cancellation keep their owner', async ({ page }, testInfo) => {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
   await send(page, 'A first');
-  await send(page, 'A queued');
+  await click(page, 'Send via API');
   for (const label of ['B', 'C', 'D']) {
     await click(page, 'New conversation');
     await send(page, `${label} first`);
@@ -61,13 +61,13 @@ test('four drafts bind in reverse order; background queue and cancellation keep 
   await click(page, 'Emit run 4');
   await click(page, 'Finish run 4');
   await expect.poll(async () => (await audit(page)).runs.length).toBe(5);
-  expect((await audit(page)).runs[4]).toMatchObject({ sessionId: 'native-1', text: 'A queued', agentId: 'agent-a' });
+  expect((await audit(page)).runs[4]).toMatchObject({ sessionId: 'native-1', text: 'API follow-up', agentId: 'agent-a' });
   for (const id of [2, 3, 5]) {
     await click(page, `Emit run ${id}`);
     await click(page, `Finish run ${id}`);
   }
   await expect.poll(async () => (await audit(page)).streaming).toEqual(['native-4']);
-  await expect(page.getByTestId('timeline')).not.toContainText('A queued');
+  await expect(page.getByTestId('timeline')).not.toContainText('API follow-up');
   await expect(page.getByTestId('timeline')).not.toContainText('output 4');
   await click(page, 'Emit run 1');
   await expect(page.getByTestId('timeline')).toContainText('output 1');
@@ -126,28 +126,43 @@ test('IME confirmation and empty Enter neither submit nor stop a running convers
   await click(page, 'Resolve creation 1');
   await expect.poll(async () => (await audit(page)).runs.length).toBe(1);
   await input.press('Enter');
+  await input.fill('分行');
+  await input.press('Shift+Enter');
+  await expect(input).toHaveValue('分行\n');
   await input.fill('第二条消息');
   await input.dispatchEvent('keydown', { key: 'Enter', code: 'Enter', isComposing: true });
   await expect(input).toHaveValue('第二条消息');
   expect((await audit(page)).cancellations).toEqual([]);
   expect((await audit(page)).runs).toHaveLength(1);
   await input.press('Enter');
-  await expect(input).toHaveValue('');
+  await expect(input).toHaveValue('第二条消息');
   await click(page, 'Finish run 1');
+  await expect.poll(async () => (await selection(page)).isStreaming).toBe(false);
+  await input.dispatchEvent('keydown', { key: 'Enter', code: 'Enter', repeat: true });
+  await expect(input).toHaveValue('第二条消息');
+  expect((await audit(page)).runs).toHaveLength(1);
+  await input.press('Enter');
+  await expect(input).toHaveValue('');
   await expect.poll(async () => (await audit(page)).runs.length).toBe(2);
   expect((await audit(page)).runs[1]).toMatchObject({ text: '第二条消息', sessionId: 'native-1' });
   await click(page, 'Finish run 2');
 });
 
-test('queued turns keep each reply immediately after its submitting user message', async ({ page }) => {
+test('manual turns keep each reply immediately after its submitting user message', async ({ page }) => {
+  const input = page.getByRole('textbox');
   await send(page, 'first question');
-  await send(page, 'second question');
-  await send(page, 'third question');
+  await input.fill('second question');
+  await input.press('Enter');
+  await expect(input).toHaveValue('second question');
   await click(page, 'Resolve creation 1');
   await expect.poll(async () => (await audit(page)).runs.length).toBe(1);
   for (const id of [1, 2, 3]) {
     await click(page, `Emit run ${id}`);
+    if (id === 2) await input.fill('third question');
     await click(page, `Finish run ${id}`);
+    await expect.poll(async () => (await selection(page)).isStreaming).toBe(false);
+    expect((await audit(page)).runs).toHaveLength(id);
+    if (id < 3) await input.press('Enter');
   }
   await expect.poll(async () => (await audit(page)).streaming).toEqual([]);
   const transcript = await page.getByTestId('timeline').innerText();
@@ -157,6 +172,44 @@ test('queued turns keep each reply immediately after its submitting user message
     expect(transcript.indexOf(phrases[index])).toBeGreaterThan(transcript.indexOf(phrases[index - 1]));
   }
 });
+
+for (const outcome of ['finish', 'stop', 'fail']) {
+  test(`Enter preserves the draft and files until manual submission after ${outcome}`, async ({ page }) => {
+    await send(page, 'first request');
+    await click(page, 'Resolve creation 1');
+    await click(page, 'Emit run 1');
+    const input = page.getByRole('textbox');
+    await input.fill('unsent request');
+    await page.locator('input[type=file]').setInputFiles({
+      name: 'draft.txt', mimeType: 'text/plain', buffer: Buffer.from('draft'),
+    });
+    await input.press('Enter');
+    await expect(input).toHaveValue('unsent request');
+    const removeFile = page.getByRole('button', { name: '移除附件 draft.txt' });
+    await expect(removeFile).toBeVisible();
+    await expect(page.getByText(/发送队列/)).toHaveCount(0);
+    await expect(page.getByTestId('timeline')).not.toContainText('unsent request');
+    expect((await audit(page)).outbox).toHaveLength(1);
+    if (outcome === 'stop') await page.getByTitle('停止生成', { exact: true }).click();
+    else if (outcome === 'fail') await page.evaluate(() => {
+      window.dispatchEvent(new CustomEvent('fixture:responses:1', {
+        detail: { type: 'response.failed', response: { status: 'failed', error: { message: 'Example error' } } },
+      }));
+    });
+    else await click(page, 'Finish run 1');
+
+    await expect.poll(async () => (await selection(page)).isStreaming).toBe(false);
+    await expect(input).toHaveValue('unsent request');
+    await expect(removeFile).toBeVisible();
+    expect((await audit(page)).runs).toHaveLength(1);
+    await removeFile.click();
+    await send(page, 'revised request');
+    await click(page, 'Finish run 2');
+    await expect.poll(async () => (await audit(page)).streaming).toEqual([]);
+    expect((await audit(page)).runs.map(run => run.text)).toEqual(['first request', 'revised request']);
+    expect((await audit(page)).cancellations).toHaveLength(outcome === 'stop' ? 1 : 0);
+  });
+}
 
 for (const [mode, label] of [['enabled', '开启'], ['disabled', '关闭']]) {
   test(`thinking ${mode} preserves the visible timeline through a final-only answer`, async ({ page }, testInfo) => {
