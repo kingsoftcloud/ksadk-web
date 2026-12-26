@@ -8,7 +8,7 @@ import { useModelStore } from '../../stores/model.js';
 import { useSessionStore } from '../../stores/session.js';
 import { ChatComposer } from './ChatComposer';
 import { InteractionTray } from './InteractionTray';
-import type { InteractionTrayRespondInput } from './InteractionTray';
+import type { InteractionTrayProps } from './InteractionTray';
 import type { Interaction } from '../../core/interaction/types.js';
 import { mergeAttachmentFiles, extractClipboardFiles } from '../../utils/attachment.js';
 import { buildComposerContextIndicator } from '../../utils/context.js';
@@ -50,7 +50,7 @@ export type ConnectedComposerProps = {
   runtimeCapabilityMatrix?: RuntimeCapabilityMatrix;
   /** Pending interactions rendered in the tray above the composer. */
   pendingInteractions?: readonly Interaction[];
-  onRespondInteraction?: (input: InteractionTrayRespondInput) => void;
+  onRespondInteraction?: InteractionTrayProps['onRespond'];
   onCheckInteraction?: (sessionId: string) => void;
   localCatalog?: unknown;
   mcpAuthorization?: import('../../core/mcp-authorization/types.js').McpAuthorizationRequest;
