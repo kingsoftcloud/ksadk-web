@@ -1,4 +1,4 @@
-import type { HostedDrafts } from '../core/conversation/hosted-drafts.js';
+import { hostedDraftKey, type HostedDrafts } from '../core/conversation/hosted-drafts.js';
 import { bindSubmittedInput, localSubmittedTurns, mergeHistoryWithLive, orderTranscript, preserveRecoveredUserInput, restoreEarlierTurns, restoreResponsesTranscript } from '../utils/transcript-order.js';
 import { isHistoryPreparing, readPreparedHistory } from '../utils/history-preparation.js';
 import { bootstrapPresentationProfile } from '../core/conversation/agent.js';
@@ -370,7 +370,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
   // Keep those optimistic rows until the server returns them so a settled-run
   // refresh cannot evict the active transcript in that short window.
   const pendingCreatedSessionAgentsRef = useRef(new Map<string, string>());
-  const initialDirectoryRef = useRef<{ ready: Promise<void>; cancelled: boolean } | null>(null);
+  const initialDirectoryRef = useRef<{ targetAgentId: string; ready: Promise<void>; cancelled: boolean } | null>(null);
   const sessionCreationPromiseRef = useRef<Promise<string | null> | null>(null);
   const localDraftAgentRef = useRef<string | null>(null);
   const loadSessionRef = useRef<((sessionId: string, historyReload?: boolean, signal?: AbortSignal) => Promise<void>) | null>(null);
@@ -1413,6 +1413,15 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         }
         const sorted = useSessionStore.getState().sessions;
         const activeSessionId = currentSessionIdRef.current;
+        // The hosted composer may already be in use when the first page arrives.
+        // Keep its unbound draft instead of hydrating another session over it.
+        if (!activeSessionId && hostedDrafts && initialDirectoryRef.current?.targetAgentId === targetAgentId) {
+          const draft = hostedDrafts.get(hostedDraftKey(targetAgentId, null));
+          if (draft.text || draft.attachments.length) {
+            localDraftAgentRef.current = targetAgentId;
+            return;
+          }
+        }
         // Page 1 is not an existence check. An older selected session (or a
         // newly-created one still awaiting indexing) may be absent from it.
         const restoredSessionId = activeSessionId || (restoreSession
@@ -1430,7 +1439,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         }
       }
     },
-    [api, loadSession, restoreSession],
+    [api, hostedDrafts, loadSession, restoreSession],
   );
 
   const fetchInitialSessions = useCallback((targetAgentId: string, preferredSessionId: string | null) => {
@@ -1444,7 +1453,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     }
     const ready = fetchSessions(targetAgentId, preferredSessionId);
     if (restoreSession && !currentSessionIdRef.current && localDraftAgentRef.current !== targetAgentId) {
-      const initial = { ready, cancelled: false };
+      const initial = { targetAgentId, ready, cancelled: false };
       initialDirectoryRef.current = initial;
       void ready.finally(() => {
         if (initialDirectoryRef.current === initial) initialDirectoryRef.current = null;
@@ -1608,11 +1617,17 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     if (pending) return await pending;
     const initial = initialDirectoryRef.current;
     if (!currentSessionIdRef.current && initial && !initial.cancelled) {
+      // Submit clears the editor before this call. With no selected session,
+      // an early hosted send belongs to a new conversation, never the first list row.
+      if (hostedDrafts) {
+        localDraftAgentRef.current = initial.targetAgentId;
+        return null;
+      }
       await initial.ready;
       if (initial.cancelled) throw new CancelledError();
     }
     return currentSessionIdRef.current;
-  }, []);
+  }, [hostedDrafts]);
 
   const renameSession = useCallback(async (sessionId: string, title: string) => {
     if (!api.renameSession) throw new Error('当前连接不支持修改会话名称');
