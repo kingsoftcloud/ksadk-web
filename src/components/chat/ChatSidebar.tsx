@@ -24,6 +24,8 @@ type ChatSidebarProps = {
   onDeleteSession: (sessionId: string, event: MouseEvent<HTMLButtonElement>) => void;
   onTogglePinSession: (sessionId: string, event: MouseEvent<HTMLButtonElement>) => void;
   onLoadMoreSessions?: () => void;
+  sessionListError?: 'initial' | 'more' | null;
+  onRetrySessionList?: () => void;
   sessionTitle: (session: Session) => string;
   pinnedSessionIds?: string[];
   hasMoreSessions?: boolean;
@@ -42,6 +44,8 @@ export function ChatSidebar({
   onDeleteSession,
   onTogglePinSession,
   onLoadMoreSessions,
+  sessionListError,
+  onRetrySessionList,
   sessionTitle,
   pinnedSessionIds = [],
   hasMoreSessions = false,
@@ -75,6 +79,7 @@ export function ChatSidebar({
   }
 
   const handleScroll = (event: UIEvent<HTMLDivElement>) => {
+    if (sessionListError && onRetrySessionList) return;
     if (!onLoadMoreSessions || isLoadingSessions || !hasMoreSessions || query.trim()) {
       return;
     }
@@ -206,11 +211,21 @@ export function ChatSidebar({
                 </div>
               );
             })
-          ) : (
+          ) : !isLoadingSessions && !sessionListError ? (
             <div className="rounded-xl border border-dashed border-black/[0.08] px-3 py-8 text-center text-xs text-sidebar-text-muted dark:border-white/[0.1]">
               没有匹配的会话
             </div>
-          )}
+          ) : null}
+          {sessionListError && !isLoadingSessions ? (
+            <div role="alert" className="flex items-center justify-center gap-2 px-3 py-3 text-xs text-sidebar-text-secondary">
+              <span>{sessionListError === 'more' ? '更多会话加载失败' : '会话列表加载失败'}</span>
+              {onRetrySessionList ? (
+                <button type="button" aria-label="重试加载会话列表" className="underline" onClick={onRetrySessionList}>
+                  重试
+                </button>
+              ) : null}
+            </div>
+          ) : null}
           {isLoadingSessions ? (
             <div className="flex items-center justify-center gap-2 px-3 py-3 text-xs text-sidebar-text-muted">
               <LoaderCircle className="h-3.5 w-3.5 animate-spin" />

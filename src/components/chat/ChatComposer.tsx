@@ -150,10 +150,8 @@ export function ChatComposer({
       // even when the engine fires compositionend before this keydown.
       if (isImeComposing(event)) return;
       event.preventDefault();
-      if (isStreaming) {
-        if (!isCompacting && canSubmit) onSubmit(input.trim(), attachments);
-        return;
-      }
+      // A held key must not submit the draft when the active turn settles.
+      if (isStreaming || event.repeat) return;
       event.currentTarget.form?.requestSubmit();
     }
   };
@@ -250,6 +248,9 @@ export function ChatComposer({
                 </div>
               ) : null}
 
+              {isStreaming && (input.trim() || attachments.length > 0) ? (
+                <p role="status" className="mb-1 text-xs text-text-muted">回复结束后，请手动发送草稿</p>
+              ) : null}
               <textarea
                 data-slot="composer-input"
                 ref={textareaRef}

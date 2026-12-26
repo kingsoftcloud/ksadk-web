@@ -83,6 +83,7 @@ export function useAgentChat(options: AgentChatOptions = {}) {
   const messageHistory = useSessionStore((s: SessionStore) => currentSessionId ? s.messageHistory[currentSessionId] : undefined);
   const sessions = useSessionStore((s: SessionStore) => s.sessions);
   const isLoadingSessions = useSessionStore((s: SessionStore) => s.isLoadingSessions);
+  const sessionListError = useSessionStore((s: SessionStore) => s.sessionListError);
   const hasMoreSessions = useSessionStore((s: SessionStore) => s.hasMoreSessions);
   const messages = useMessageStore((s) => s.messages) as Message[];
 
@@ -109,6 +110,7 @@ export function useAgentChat(options: AgentChatOptions = {}) {
     fetchSessions,
     fetchInitialSessions,
     loadMoreSessions,
+    retrySessionList,
     loadSession,
     recoverSessionRun,
     bindCachedUserInput,
@@ -411,6 +413,7 @@ export function useAgentChat(options: AgentChatOptions = {}) {
     conversationOutbox: controller?.outbox,
     messageHistory,
     isLoadingSessions,
+    sessionListError,
     hasMoreSessions,
     isMobile,
     selectSession,
@@ -419,6 +422,7 @@ export function useAgentChat(options: AgentChatOptions = {}) {
     deleteSession,
     renameSession,
     loadMoreSessions,
+    retrySessionList,
     loadOlderMessages,
     refresh,
     searchConversation,

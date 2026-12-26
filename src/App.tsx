@@ -148,6 +148,7 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
     fetchSessions,
     fetchInitialSessions,
     loadMoreSessions,
+    retrySessionList,
     loadSession,
     recoverSessionRun,
     bindCachedUserInput,
@@ -476,6 +477,7 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
         renameSession={uiCapabilities.SessionRename ? renameSession : undefined}
         loadSession={loadSession}
         loadMoreSessions={loadMoreSessions}
+        retrySessionList={retrySessionList}
       />
 
       <main className="relative flex min-w-0 flex-1 flex-col bg-white dark:bg-slate-900">

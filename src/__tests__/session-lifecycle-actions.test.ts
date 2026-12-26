@@ -236,6 +236,62 @@ describe('shared session lifecycle actions', () => {
     expect(useSessionStore.getState().currentSessionId).toBe('first-sent');
   });
 
+  it.each([null, 'chosen'])('retries only the failed list without changing the send target %s', async selected => {
+    const listSessions = vi.fn().mockRejectedValueOnce(new Error('unavailable'))
+      .mockResolvedValueOnce({ Sessions: [{ SessionId: 'other' }], Total: 1 });
+    const listSessionMessages = vi.fn();
+    useSessionStore.getState().setCurrentSessionId(selected);
+    const actions = lifecycle({ listSessions, listSessionMessages }, true, selected);
+    await actions.fetchInitialSessions('agent-a', selected);
+    expect(useSessionStore.getState()).toMatchObject({ sessionListError: 'initial', isLoadingSessions: false });
+    const retry = actions.retrySessionList();
+    expect(useSessionStore.getState().isLoadingSessions).toBe(true);
+    await Promise.all([retry, actions.retrySessionList()]);
+    expect(listSessions).toHaveBeenCalledTimes(2);
+    expect(listSessions.mock.calls[0]).toEqual(listSessions.mock.calls[1]);
+    expect(useSessionStore.getState()).toMatchObject({
+      sessionListError: null, isLoadingSessions: false, currentSessionId: selected,
+      sessions: [{ SessionId: 'other' }],
+    });
+    expect(listSessionMessages).not.toHaveBeenCalled();
+    expect(await actions.waitForPendingSessionCreation()).toBe(selected);
+  });
+
+  it('keeps existing rows when a next page fails and retries the same page', async () => {
+    const listSessions = vi.fn().mockRejectedValueOnce(new Error('unavailable'))
+      .mockResolvedValueOnce({ Sessions: [{ SessionId: 'second' }], Total: 2, Page: 2, PageSize: 1 });
+    const actions = lifecycle({ listSessions });
+    useSessionStore.getState().upsertSessions([{ SessionId: 'first' } as Session], {
+      agentId: 'agent-a', total: 2, page: 1, pageSize: 1,
+    });
+    await actions.loadMoreSessions();
+    expect(useSessionStore.getState()).toMatchObject({
+      sessionListError: 'more', sessions: [{ SessionId: 'first' }], isLoadingSessions: false,
+    });
+    await actions.retrySessionList();
+    expect(listSessions.mock.calls).toEqual(Array(2).fill(['agent-a', { page: 2, pageSize: 1 }]));
+    expect(useSessionStore.getState().sessionListError).toBeNull();
+    expect(useSessionStore.getState().loadedPages).toEqual(new Set([1, 2]));
+    expect(useSessionStore.getState().sessions.map(row => row.SessionId).sort()).toEqual(['first', 'second']);
+  });
+
+  it('ignores stale list errors, including after resetting the same Agent', async () => {
+    let fail!: (error: Error) => void;
+    const actions = lifecycle({ listSessions: vi.fn()
+      .mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }))
+      .mockResolvedValueOnce({ Sessions: [], Total: 0 })
+      .mockRejectedValueOnce(new Error('unavailable')) });
+    const first = actions.fetchSessions('agent-a');
+    await actions.fetchSessions('agent-a');
+    fail(new Error('late failure'));
+    await first;
+    expect(useSessionStore.getState().sessionListError).toBeNull();
+    await actions.fetchSessions('agent-a');
+    expect(useSessionStore.getState().sessionListError).toBe('initial');
+    useSessionStore.getState().resetSessionPagination('agent-a');
+    expect(useSessionStore.getState().sessionListError).toBeNull();
+  });
+
   it('ignores a late pagination page after switching Agents', async () => {
     let finish!: (value: Awaited<ReturnType<ApiFacade['listSessions']>>) => void;
     const listSessions = vi.fn(() => new Promise<Awaited<ReturnType<ApiFacade['listSessions']>>>(resolve => { finish = resolve; }));
@@ -358,6 +414,7 @@ describe('shared session lifecycle actions', () => {
     await actions.loadMoreSessions();
     expect(useSessionStore.getState().isLoadingSessions).toBe(false);
     expect(useSessionStore.getState().loadedPages).toEqual(new Set([1]));
+    expect(useSessionStore.getState().sessionListError).toBeNull();
     await actions.loadMoreSessions();
     expect(listSessions).toHaveBeenCalledTimes(2);
     expect(useSessionStore.getState().loadedPages).toEqual(new Set([1, 2]));
