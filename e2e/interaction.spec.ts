@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import manifest from '../src/core/a2ui/assets/manifest.json' with { type: 'json' };
 
 test('AG-UI shows an expandable A2A card while the remote agent is running and keeps it after completion', async ({ page }, info) => {
   await page.goto('/e2e/fixtures/agui-agent-block.html');
@@ -665,6 +666,68 @@ test('structured form submits the full response payload', async ({ page }) => {
     deploy_target: 'online',
     note: '发布 0.3.2',
   });
+});
+
+test('A2UI keeps the draft after a 429 and retries the same interaction exactly once without a page error', async ({ page }) => {
+  const errors: Error[] = [];
+  page.on('pageerror', error => errors.push(error));
+  const surfaceId = 'form';
+  const state = {
+    submits: [],
+    resolvedIds: new Set(),
+    sessionCreated: false,
+    events: () => [requestedEvent({
+      interactionId: 'int-a2ui',
+      kind: 'structured_input',
+      requestSchema: { type: 'object', properties: { note: { type: 'string' } }, required: ['note'] },
+      presentation: { a2ui: {
+        wire_version: '0.9.1',
+        catalog_digest: manifest.catalog_digest,
+        messages: [
+          { version: 'v0.9.1', createSurface: { surfaceId, catalogId: manifest.catalog_id } },
+          { version: 'v0.9.1', updateComponents: { surfaceId, components: [
+            { id: 'root', component: 'Column', children: ['note', 'send'] },
+            { id: 'note', component: 'TextField', label: '备注', value: { path: '/note' } },
+            { id: 'send', component: 'Button', child: 'label',
+              action: { event: { name: 'submit', context: { note: { path: '/note' } } } } },
+            { id: 'label', component: 'Text', text: '提交备注' },
+          ] } },
+          { version: 'v0.9.1', updateDataModel: { surfaceId, path: '/', value: { note: '' } } },
+        ],
+      } },
+    })],
+  };
+  await installFixture(page, state);
+  // No receipt and no admission. Only a second, explicit click should reach the fixture.
+  await page.route('**/agentengine/api/v1/SubmitInteraction**', route => {
+    state.submits.push(route.request().postDataJSON());
+    return route.fulfill({ status: 429, json: { Code: 429, Message: 'Too many requests' } });
+  }, { times: 1 });
+  await createSession(page);
+  await page.reload();
+  const surface = page.getByTestId('interaction-a2ui-surface');
+  const note = surface.getByRole('textbox');
+  const submit = surface.getByRole('button', { name: '提交备注' });
+  await note.fill('保留此备注');
+  await submit.click();
+  await expect(page.getByTestId('interaction-tray-error')).toContainText('可重试');
+  await expect(note).toHaveValue('保留此备注');
+  await expect(submit).toBeEnabled();
+  expect(state.submits).toHaveLength(1);
+  expect(state.resolvedIds.size).toBe(0);
+
+  await submit.dblclick();
+  await expect(page.getByTestId('interaction-submit-progress')).toContainText('已提交');
+  await expect(page.getByTestId('interaction-tray-error')).toHaveCount(0);
+  expect(state.submits).toHaveLength(2);
+  for (const request of state.submits) {
+    expect(request).toMatchObject({
+      InteractionId: 'int-a2ui', ExpectedRevision: 1, Action: 'submit',
+      IdempotencyKey: 'interaction:int-a2ui:revision-1', Response: { note: '保留此备注' },
+    });
+  }
+  expect(state.resolvedIds.size).toBe(1);
+  expect(errors).toEqual([]);
 });
 
 test('two tabs: first-wins receipt, second tab never duplicates the decision', async ({ browser }) => {

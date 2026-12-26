@@ -575,9 +575,7 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
           pendingInteractions={pendingInteractions}
           onCheckInteraction={loadSession}
           mcpAuthorization={api.mcpAuthorization}
-          onRespondInteraction={(input) => {
-            void respondInteraction(input);
-          }}
+          onRespondInteraction={respondInteraction}
           localCatalog={localCatalog}
         />
           </>
