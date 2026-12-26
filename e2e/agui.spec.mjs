@@ -519,6 +519,66 @@ test('retries a partial upload without resending the first same-name file', asyn
   expect(fixture.runAgent).toBe(0);
 });
 
+for (const intent of ['text', 'file', 'enter', 'idle', 'saved']) {
+  test(`startup directory preserves the intended destination for ${intent}`, async ({ page }) => {
+    const settings = bootstrap();
+    settings.Capabilities.Attachments = true;
+    Object.assign(settings.HostedChat.Transports[0].Capabilities, { InputDocument: true, InputFileReference: true });
+    const fixture = await installFixture(page, settings);
+    const other = { SessionId: 'older', AgentId: 'fixture-agent', Title: 'Earlier conversation', TitleSource: 'manual' };
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    await page.route('**/agentengine/api/v1/ListSessions', async route => {
+      await gate;
+      await route.fulfill({ json: envelope({ Sessions: [other], Total: 1, Page: 1, PageSize: 30 }) });
+    });
+    if (intent === 'saved') {
+      await page.addInitScript(id => localStorage.setItem('ksadk:webui:selected-session:fixture-agent', id), SESSION_ID);
+    }
+    let creates = 0;
+    page.on('request', request => {
+      if (request.url().endsWith('/CreateSession')) creates++;
+    });
+    const pending = page.waitForRequest('**/ListSessions');
+    await page.goto('/');
+    await pending;
+    const editor = page.getByPlaceholder('发送消息…');
+    const question = 'A new request';
+    const file = page.getByRole('button', { name: '移除附件 notes.txt' });
+    try {
+      if (intent === 'file') {
+        await page.locator('input[type=file]').setInputFiles({
+          name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('notes'),
+        });
+        await expect(file).toBeVisible();
+      } else if (intent !== 'idle') {
+        await editor.fill(question);
+        if (intent === 'enter' || intent === 'saved') await editor.press('Enter');
+      }
+    } finally {
+      release();
+    }
+    await expect(page.getByText(other.Title, { exact: true }).first()).toBeVisible();
+    if (intent === 'idle') {
+      await expect(page.locator('[aria-current="page"]')).toContainText(other.Title);
+      expect(fixture.created).toBe(false);
+      return;
+    }
+    if (intent === 'text' || intent === 'file') {
+      if (intent === 'file') await expect(file).toBeVisible();
+      else await expect(editor).toHaveValue(question);
+      expect(fixture.aguiBodies).toHaveLength(0);
+      await editor.press('Enter');
+    }
+    await expect(page.getByTestId('interaction-tray')).toBeVisible();
+    expect(creates).toBe(intent === 'saved' ? 0 : 1);
+    expect(fixture.aguiBodies.map(body => body.threadId)).toEqual([SESSION_ID]);
+    if (intent !== 'file') expect(JSON.stringify(fixture.aguiBodies[0].messages)).toContain(question);
+    expect(fixture.uploaded).toBe(intent === 'file' ? 1 : 0);
+    expect(fixture.runAgent).toBe(0);
+  });
+}
+
 test('keeps drafts and failed uploads with their originating session across navigation', async ({ page }) => {
   const settings = bootstrap();
   settings.Capabilities.Attachments = true;
