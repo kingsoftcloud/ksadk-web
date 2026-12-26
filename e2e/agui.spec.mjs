@@ -770,3 +770,111 @@ for (const protocol of ['ag-ui', 'responses']) {
     expect(errors).toHaveLength(0);
   });
 }
+
+test('keeps a delayed new chat and its approval out of the previously selected conversation', async ({ page }) => {
+  const fixture = await installFixture(page);
+  const old = { SessionId: 'older', AgentId: 'fixture-agent', Title: 'Earlier conversation', TitleSource: 'manual' };
+  const fresh = { ...old, SessionId: SESSION_ID, Title: 'New conversation' };
+  await page.route('**/ListSessions', route => {
+    const sessions = fixture.created ? [fresh, old] : [old];
+    return route.fulfill({ json: envelope({ Sessions: sessions, Total: sessions.length, Page: 1, PageSize: 30 }) });
+  });
+  await page.route('**/ListSessionMessages', route => route.request().postDataJSON().SessionId !== old.SessionId
+    ? route.fallback()
+    : route.fulfill({ json: envelope({
+        Messages: [{ MessageId: 'old-user', Role: 'user', Content: { text: 'Only in earlier chat' } }],
+        LatestSeqId: 1, HasMore: false, NextCursor: null,
+      }) }));
+  const creating = new Promise(resolve => page.route('**/CreateSession', route => resolve(route)));
+  await page.goto('/');
+  const side = page.getByRole('complementary');
+  const main = page.locator('main');
+  const input = page.getByPlaceholder('发送消息…');
+  await expect(main).toContainText('Only in earlier chat');
+  await side.getByText('新对话', { exact: true }).click();
+  const create = await creating;
+  await input.fill('New question');
+  await input.press('Enter');
+  await expect(main).toContainText('New question');
+  await side.getByText(old.Title, { exact: true }).click();
+  await expect(main).toContainText('Only in earlier chat');
+  await expect.soft(main).not.toContainText('New question', { timeout: 1000 });
+  await input.fill('Draft for earlier chat');
+  fixture.created = true;
+  await create.fulfill({ json: envelope({ Session: fresh }) });
+  await expect.poll(() => fixture.aguiBodies.length).toBe(1);
+  expect(fixture.aguiBodies[0]).toMatchObject({ threadId: SESSION_ID });
+  expect(fixture.aguiBodies[0].messages.at(-1).content).toBe('New question');
+  await expect(side.getByText(fresh.Title, { exact: true })).toBeVisible();
+  await expect(side.locator('[aria-current=page]')).toContainText(old.Title);
+  await expect(input).toHaveValue('Draft for earlier chat');
+  await expect(main).toContainText('Only in earlier chat');
+  await expect(main).not.toContainText(/New question|需要人工确认|write_file/);
+  await side.getByText(fresh.Title, { exact: true }).click();
+  await expect(main).toContainText('需要人工确认');
+  await expect(main).not.toContainText('Only in earlier chat');
+  expect(fixture.runAgent).toBe(0);
+  expect(fixture.aguiBodies).toHaveLength(1);
+});
+
+for (const start of ['welcome', 'new button']) {
+  test(`keeps the next input as a draft while creating the first session from ${start}`, async ({ page }) => {
+    const fixture = await installFixture(page);
+    const creates = [];
+    const creating = new Promise(resolve => page.route('**/CreateSession', route => {
+      creates.push(route);
+      resolve(route);
+    }));
+    await page.goto('/');
+    const newChat = page.getByRole('complementary').getByText('新对话', { exact: true });
+    const input = page.getByPlaceholder('发送消息…');
+    if (start === 'new button') await newChat.click();
+    await input.fill('First question');
+    await input.press('Enter');
+    const create = await creating;
+    await newChat.click();
+    await expect(page.locator('main')).toContainText('First question');
+    await input.fill('Not submitted');
+    await input.press('Enter');
+    await expect(input).toHaveValue('Not submitted');
+    await expect(page.getByTitle('发送消息', { exact: true })).toBeDisabled();
+    await create.fallback();
+    await expect(page.getByTestId('interaction-tray')).toBeVisible();
+    await expect(input).toHaveValue('Not submitted');
+    await expect(page.locator('main')).not.toContainText('发送队列');
+    expect(creates).toHaveLength(1);
+    expect(fixture.aguiBodies.map(body => [body.threadId, body.messages.at(-1).content]))
+      .toEqual([[SESSION_ID, 'First question']]);
+  });
+}
+
+test('keeps the welcome-page question when returning before the first history row is available', async ({ page }) => {
+  const fixture = await installFixture(page);
+  const old = { SessionId: 'earlier', AgentId: 'fixture-agent', Title: 'Earlier chat', TitleSource: 'manual' };
+  const directory = new Promise(resolve => page.route('**/ListSessions', route => resolve(route), { times: 1 }));
+  const creating = new Promise(resolve => page.route('**/CreateSession', route => resolve(route), { times: 1 }));
+  const running = new Promise(resolve => page.route('**/agentengine/agui', route => resolve(route), { times: 1 }));
+  await page.goto('/');
+  const input = page.getByPlaceholder('发送消息…');
+  const side = page.getByRole('complementary');
+  const main = page.locator('main');
+  await input.fill('First question');
+  await input.press('Enter');
+  const create = await creating;
+  await (await directory).fulfill({ json: envelope({ Sessions: [old], Total: 1, Page: 1, PageSize: 30 }) });
+  await side.getByText(old.Title, { exact: true }).click();
+  await expect(main).not.toContainText('First question');
+  await input.fill('Earlier draft');
+  await create.fallback();
+  const stream = await running;
+  await expect(input).toHaveValue('Earlier draft');
+  const history = page.waitForResponse(response => response.url().endsWith('/ListSessionMessages')
+    && response.request().postDataJSON().SessionId === SESSION_ID);
+  await side.getByText('新对话', { exact: true }).nth(1).click();
+  await history;
+  await expect(main.getByText('First question', { exact: true })).toHaveCount(1);
+  await stream.fallback();
+  await expect(page.getByTestId('interaction-tray')).toBeVisible();
+  await expect(main.getByText('First question', { exact: true })).toHaveCount(1);
+  expect(fixture.aguiBodies).toHaveLength(1);
+});

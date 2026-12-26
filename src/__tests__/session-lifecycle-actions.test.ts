@@ -433,6 +433,29 @@ describe('shared session lifecycle actions', () => {
     expect(useSessionStore.getState().currentSessionId).toBe('new-session');
   });
 
+  it('only the original submit waits for a hosted session that is still being created', async () => {
+    let finish!: (value: { SessionId: string }) => void;
+    const drafts = new HostedDrafts();
+    const actions = lifecycle({
+      createSession: () => new Promise(resolve => { finish = resolve; }),
+      listSessionMessages: vi.fn().mockResolvedValue({ Messages: [] }),
+      listSessionEvents: vi.fn().mockResolvedValue({ Events: [], Total: 0 }),
+      getSession: vi.fn().mockResolvedValue({}),
+    }, true, 'current', false, drafts);
+    const creating = actions.createNewSession();
+    const original = actions.waitForPendingSessionCreation();
+    drafts.set(hostedDraftKey('agent-a', null), 'unsent follow-up');
+    await actions.loadSession('other');
+    const other = actions.waitForPendingSessionCreation();
+    finish({ SessionId: 'created' });
+    await creating;
+    expect(await original).toBe('created');
+    expect(await other).toBe('other');
+    expect(useSessionStore.getState().currentSessionId).toBe('other');
+    expect(drafts.get(hostedDraftKey('agent-a', 'created')).text).toBe('unsent follow-up');
+    expect(drafts.get(hostedDraftKey('agent-a', 'other')).text).toBe('');
+  });
+
   it('opens a blank draft without creating sessions, including repeated clicks and list refresh', async () => {
     const createSession = vi.fn();
     const listSessionMessages = vi.fn();

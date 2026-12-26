@@ -45,7 +45,8 @@ type RunAgentContext = {
   agentIdRef: React.MutableRefObject<string>;
   queuedDraftRef: React.MutableRefObject<QueuedDraft[]>;
   onRunSettled?: (sessionId: string | null, agentId?: string, outcome?: import('../core/run/types.js').RunSettlement) => void;
-  onUserInputBound?: (sessionId: string, messageId: string, binding: Pick<Message, 'commandId' | 'invocationId'>) => void;
+  onUserInputBound?: (sessionId: string, messageId: string, binding: Pick<Message, 'commandId' | 'invocationId'>,
+    firstInput?: Message) => void;
   onRunRecovered?: (sessionId: string, invocationId: string) => void;
   onSessionCreated?: (sessionId: string, conversationId?: string, agentId?: string) => void;
   /** Stable owner before native creation. Omit for the legacy Hosted shell. */
@@ -263,6 +264,8 @@ export function useRunAgent(ctx: RunAgentContext) {
     // Capture the owner before the first await. Navigation can happen while a
     // legacy CreateSession or an attachment upload is still pending.
     const owner = getOwner();
+    const unbound = hostedDrafts && !owner.sessionId;
+    if (unbound && useStreamingStore.getState().isSessionStreaming(null)) return false;
     publishQueue(owner);
     const draft = {
       text: draftText, attachments: [...draftAttachments], responsesInput, previousResponseId, executionMode,
@@ -285,6 +288,10 @@ export function useRunAgent(ctx: RunAgentContext) {
       outboxRequestsRef.current.add(outboxEntry.requestId);
       ledger.setRuntimeAttachments(outboxEntry.requestId, draftAttachments);
     }
+    // Hosted has one unbound draft. Reserve it before waiting for a button-
+    // initiated CreateSession, just as the engine does for a welcome-page send.
+    const firstInput = unbound ? useMessageStore.getState().messages.at(-1) : undefined;
+    if (unbound) useStreamingStore.getState().setSessionStreaming(null, true);
     let pendingSessionId: string | null | undefined;
     try { pendingSessionId = await waitForPendingSessionCreation?.(); }
     catch (error) {
@@ -293,6 +300,8 @@ export function useRunAgent(ctx: RunAgentContext) {
         ledger.update(outboxEntry.requestId, { status: 'unknown', error: '创建会话的结果待确认。' });
       }
       throw error;
+    } finally {
+      if (unbound) useStreamingStore.getState().setSessionStreaming(null, false);
     }
     if (!owner.sessionId && pendingSessionId) bindNativeOwner(ownersRef.current, owner, pendingSessionId);
 
@@ -305,7 +314,7 @@ export function useRunAgent(ctx: RunAgentContext) {
       const messageId = draft.optimisticMessageId;
       if (!messageId) return;
       if (owner.sessionId && ctx.agentIdRef.current === owner.agentId) {
-        onUserInputBound?.(owner.sessionId, messageId, binding);
+        onUserInputBound?.(owner.sessionId, messageId, binding, owner.isVisible() ? undefined : firstInput);
       }
       if (owner.isVisible()) useMessageStore.getState().patchMessages(rows => bindSubmittedInput(rows, messageId, binding));
     };
