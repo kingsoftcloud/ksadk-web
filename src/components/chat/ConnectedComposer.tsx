@@ -21,6 +21,7 @@ import type { ApprovalPolicyCapability, ExecutionPolicyCapability } from '../../
 import type { RuntimeCapabilityMatrix } from '../../types/agent-control.js';
 import type { RuntimeExecutionMode } from '../../core/run/types.js';
 import type { RuntimeExecutionModeSupport } from './ExecutionModeMenu';
+import { HostedDrafts } from '../../core/conversation/hosted-drafts.js';
 import { DraftStore, type ConversationId } from '../../core/conversation/studio-controller.js';
 
 export type ConnectedComposerProps = {
@@ -86,6 +87,10 @@ export function ConnectedComposer({
   const attachments = useUIStore((s: UIStore) => s.attachments);
   const currentSessionId = useSessionStore((s: SessionStore) => s.currentSessionId);
   const isStreaming = useStreamingStore((s: StreamingStore) => s.isSessionStreaming(currentSessionId || draftKey));
+  // An unbound submission has no run to stop yet. Leave the editor usable,
+  // but prevent a second Enter/click from clearing or queuing its draft.
+  const unbound = !currentSessionId && draftStore instanceof HostedDrafts;
+  const creating = useStreamingStore(s => unbound && s.isSessionStreaming(null));
   const queuedDrafts = useUIStore((s: UIStore) => s.queuedDrafts);
   const contextUsage = useSessionStore(s => s.sessions.find(item => item.SessionId === currentSessionId)?.ContextUsage);
   const availableModels = useModelStore((s: ModelStore) => s.availableModels);
@@ -163,13 +168,14 @@ export function ConnectedComposer({
   const authorizationPending = Boolean(pendingInteractions?.some(item => item.extensions.mcpAuthorization));
   const handleSubmit = useCallback((draftText: string, draftAttachments: File[]) => {
     if (authorizationPending || (!draftText && draftAttachments.length === 0)) return;
+    if (unbound && useStreamingStore.getState().isSessionStreaming(null)) return;
     useUIStore.getState().setInput('');
     useUIStore.getState().setAttachments([]);
     void submitDraft(draftText, draftAttachments, undefined, undefined, executionMode);
     if (executionMode === 'goal') {
       setSelectedExecutionMode(undefined);
     }
-  }, [authorizationPending, executionMode, submitDraft]);
+  }, [authorizationPending, executionMode, submitDraft, unbound]);
 
   useEffect(() => {
     if (!textareaRef.current) return;
@@ -218,7 +224,7 @@ export function ConnectedComposer({
         />
       ) : null}
       <ChatComposer
-      submissionBlocked={authorizationPending}
+      submissionBlocked={authorizationPending || creating}
       headerSlot={showTransportNotice ? (
         <>
           {headerSlot}

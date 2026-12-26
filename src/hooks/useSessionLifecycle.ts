@@ -800,16 +800,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       // 只切换可见 transcript；每个 session 的 RunEngine 独立运行。
       // 切回时用历史快照和 afterSeqId 订阅追平遗漏内容。
       if (previousSessionId !== sessionId && (previousSessionId || hostedDrafts)) {
-        const leaving = useMessageStore.getState().messages;
-        if (previousSessionId) {
-          cacheTranscript(previousSessionId, leaving);
-        } else if (leaving.length) {
-          // A submitted draft can have a local echo before CreateSession
-          // returns. Never merge that echo into another session's history.
-          void sessionCreationPromiseRef.current?.then(id => {
-            if (id && id !== sessionId && !sessionTranscriptCacheRef.current.has(id)) cacheTranscript(id, leaving);
-          });
-        }
+        if (previousSessionId) cacheTranscript(previousSessionId, useMessageStore.getState().messages);
         useMessageStore.getState().setMessages(restoreResponsesTranscript(cachedHistory || [], cachedHistory || [],
           responsesStreamRef?.current?.(sessionId)));
         useSessionStore.getState().clearSessionMessageHistory(sessionId);
@@ -1366,11 +1357,17 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     void loadSession(sessionId, false, undefined, invocationId);
   }, [loadSession]);
 
-  const bindCachedUserInput = useCallback((sessionId: string, messageId: string, binding: Pick<Message, 'commandId' | 'invocationId'>) => {
+  const bindCachedUserInput = useCallback((sessionId: string, messageId: string,
+    binding: Pick<Message, 'commandId' | 'invocationId'>, firstInput?: Message) => {
     const cache = sessionTranscriptCacheRef.current;
     const transcript = cache.get(sessionId);
     if (transcript) {
       cache.set(sessionId, bindSubmittedInput(transcript, messageId, binding));
+    } else if (firstInput?.id === messageId) {
+      // Navigation before either kind of CreateSession has no session key
+      // to cache under yet. Seed only the submitted row, never another view.
+      rememberSessionCache(cache, sessionId, [{ ...firstInput, ...binding }],
+        currentSessionIdRef.current, SESSION_TRANSCRIPT_CACHE_SIZE);
     }
   }, []);
 
@@ -1604,6 +1601,10 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
   }, [isMobile]);
 
   const createNewSession = useCallback(async () => {
+    if (hostedDrafts && (sessionCreationPromiseRef.current || useStreamingStore.getState().isSessionStreaming(null))) {
+      useUIStore.getState().pushToast('正在创建会话，请稍后再新建。');
+      return;
+    }
     if (sessionCreationPromiseRef.current) {
       await sessionCreationPromiseRef.current;
       return;
@@ -1645,7 +1646,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         sessionCreationPromiseRef.current = null;
       }
     }
-  }, [adoptCreatedSession, agentId, api]);
+  }, [adoptCreatedSession, agentId, api, hostedDrafts]);
 
   const waitForPendingSessionCreation = useCallback(async () => {
     const pending = sessionCreationPromiseRef.current;
