@@ -579,6 +579,57 @@ for (const intent of ['text', 'file', 'enter', 'idle', 'saved']) {
   });
 }
 
+for (const saved of [false, true]) {
+  test(`directory failure retries in place with a ${saved ? 'selected session' : 'new draft'}`, async ({ page }) => {
+    const settings = bootstrap();
+    settings.Capabilities.Attachments = true;
+    Object.assign(settings.HostedChat.Transports[0].Capabilities, { InputDocument: true, InputFileReference: true });
+    const fixture = await installFixture(page, settings);
+    if (saved) {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.addInitScript(id => localStorage.setItem('ksadk:webui:selected-session:fixture-agent', id), SESSION_ID);
+    }
+    const attempts = [];
+    const failures = saved ? 1 : 3;
+    const other = { SessionId: 'other', AgentId: 'fixture-agent', Title: 'Other conversation', TitleSource: 'manual' };
+    await page.route('**/agentengine/api/v1/ListSessions', async route => {
+      attempts.push(route.request().postData());
+      if (attempts.length <= failures) {
+        return route.fulfill({ status: saved ? 503 : 429, headers: { 'Retry-After': '0' }, body: 'unavailable' });
+      }
+      await route.fulfill({ json: envelope({ Sessions: [other], Total: 1, Page: 1, PageSize: 30 }) });
+    });
+    await page.goto('/');
+    const editor = page.locator('textarea[placeholder^="发送消息"]');
+    const file = page.getByRole('button', { name: '移除附件 notes.txt' });
+    await editor.fill('Keep this draft');
+    await page.locator('input[type=file]').setInputFiles({
+      name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('notes'),
+    });
+    await expect(file).toBeVisible();
+    if (saved) await page.getByRole('button', { name: '打开历史记录' }).click();
+    await expect(page.getByText('会话列表加载失败')).toBeVisible();
+    await expect(page.getByText('没有匹配的会话')).toHaveCount(0);
+    expect(attempts).toHaveLength(failures);
+    await page.getByRole('button', { name: '重试加载会话列表' }).click();
+    await expect(page.getByText(other.Title, { exact: true })).toBeVisible();
+    expect(attempts).toHaveLength(failures + 1);
+    expect(new Set(attempts).size).toBe(1);
+    await expect(page.getByText('会话列表加载失败')).toHaveCount(0);
+    if (saved) await page.keyboard.press('Escape');
+    await expect(editor).toHaveValue('Keep this draft');
+    await expect(file).toBeVisible();
+    expect(fixture.created).toBe(false);
+    expect(fixture.aguiBodies).toHaveLength(0);
+    await editor.press('Enter');
+    await expect(page.getByTestId('interaction-tray')).toBeVisible();
+    expect(fixture.created).toBe(!saved);
+    expect(fixture.aguiBodies.map(body => body.threadId)).toEqual([SESSION_ID]);
+    expect(fixture.uploaded).toBe(1);
+    expect(fixture.runAgent).toBe(0);
+  });
+}
+
 test('keeps drafts and failed uploads with their originating session across navigation', async ({ page }) => {
   const settings = bootstrap();
   settings.Capabilities.Attachments = true;

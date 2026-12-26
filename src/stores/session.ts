@@ -36,6 +36,7 @@ export type SessionState = {
   loadedPages: Set<number>;
   hasMoreSessions: boolean;
   isLoadingSessions: boolean;
+  sessionListError: 'initial' | 'more' | null;
   pinnedSessionIds: string[];
   messageHistory: Record<string, SessionMessageHistory>;
 };
@@ -51,7 +52,7 @@ export type SessionActions = {
     replace?: boolean;
   }) => void;
   removeSession: (id: string) => void;
-  setLoadingSessions: (loading: boolean) => void;
+  setLoadingSessions: (loading: boolean, error?: SessionState['sessionListError']) => void;
   resetSessionPagination: (agentId: string) => void;
   togglePinnedSession: (id: string) => void;
   setSessionMessageHistory: (sessionId: string, history: Pick<SessionMessageHistory, 'nextCursor' | 'hasMore'> &
@@ -135,6 +136,7 @@ export const useSessionStore = create<SessionStore>()((set) => ({
   // transcript before the first list request completes makes persisted
   // approvals look as if they only appear after a manual refresh.
   isLoadingSessions: true,
+  sessionListError: null,
   pinnedSessionIds: readPinnedSessionIds(),
   messageHistory: {},
   setSessions: (sessions) =>
@@ -185,7 +187,7 @@ export const useSessionStore = create<SessionStore>()((set) => ({
         pinnedSessionIds: s.pinnedSessionIds.filter((pinnedId) => pinnedId !== id),
       };
     }),
-  setLoadingSessions: (loading) => set({ isLoadingSessions: loading }),
+  setLoadingSessions: (loading, error = null) => set({ isLoadingSessions: loading, sessionListError: error }),
   resetSessionPagination: (agentId) =>
     set((s) => ({
       sessionsGeneration: s.sessionsGeneration + 1,
@@ -196,6 +198,7 @@ export const useSessionStore = create<SessionStore>()((set) => ({
       loadedPages: new Set(),
       hasMoreSessions: false,
       isLoadingSessions: false,
+      sessionListError: null,
     })),
   togglePinnedSession: (id) =>
     set((s) => {

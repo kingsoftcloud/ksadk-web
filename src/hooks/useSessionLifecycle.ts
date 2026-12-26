@@ -1364,20 +1364,31 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     }
   }, []);
 
+  // A completion refresh and a manual retry can overlap, even for the same
+  // Agent. An older failure must not replace a more recent, successful page.
+  const listRequestRef = useRef(0);
+  const beginListRead = useCallback((targetAgentId: string) => {
+    const request = ++listRequestRef.current;
+    const store = useSessionStore.getState();
+    store.setLoadingSessions(true);
+    return () => request === listRequestRef.current
+      && useBootstrapStore.getState().agentId === targetAgentId
+      && useSessionStore.getState().sessionsGeneration === store.sessionsGeneration;
+  }, []);
+
   const fetchSessions = useCallback(
     async (
       targetAgentId = 'default-agent',
       preferredSessionId: string | null = null,
+      directoryOnly = false,
     ) => {
       const store = useSessionStore.getState();
       if (store.sessionsAgentId && store.sessionsAgentId !== targetAgentId) {
         store.resetSessionPagination(targetAgentId);
       }
-      const generation = useSessionStore.getState().sessionsGeneration;
-      const isCurrentList = () => useBootstrapStore.getState().agentId === targetAgentId
-        && useSessionStore.getState().sessionsGeneration === generation;
+      const isCurrentList = beginListRead(targetAgentId);
+      let failed = false;
       try {
-        useSessionStore.getState().setLoadingSessions(true);
         const data = await api.listSessions(targetAgentId, {
           page: 1,
           pageSize: SESSION_LIST_PAGE_SIZE,
@@ -1404,6 +1415,9 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
           pageSize: Number(data.PageSize ?? SESSION_LIST_PAGE_SIZE),
           replace: true,
         });
+        // Retrying a failed read must not navigate away from a blank draft,
+        // change a pending send's target, or rehydrate the current history.
+        if (directoryOnly) return;
         // A manual “new conversation” can overlap the initial ListSessions
         // request. Do not let that older response restore a previous session
         // while CreateSession is resolving or a local draft is selected: a
@@ -1432,14 +1446,13 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         }
       } catch (error) {
         if (error instanceof CancelledError) return;
+        failed = true;
         console.error('Failed to fetch sessions:', error);
       } finally {
-        if (isCurrentList()) {
-          useSessionStore.getState().setLoadingSessions(false);
-        }
+        if (isCurrentList()) useSessionStore.getState().setLoadingSessions(false, failed ? 'initial' : null);
       }
     },
-    [api, hostedDrafts, loadSession, restoreSession],
+    [api, beginListRead, hostedDrafts, loadSession, restoreSession],
   );
 
   const fetchInitialSessions = useCallback((targetAgentId: string, preferredSessionId: string | null) => {
@@ -1482,10 +1495,9 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     }
     const pageSize = store.sessionsPageSize || SESSION_LIST_PAGE_SIZE;
     const targetAgentId = store.sessionsAgentId || agentIdRef.current || 'default-agent';
-    const isCurrentList = () => useBootstrapStore.getState().agentId === targetAgentId
-      && useSessionStore.getState().sessionsGeneration === store.sessionsGeneration;
+    const isCurrentList = beginListRead(targetAgentId);
+    let failed = false;
     try {
-      useSessionStore.getState().setLoadingSessions(true);
       const data = await api.listSessions(targetAgentId, {
         page: nextPage,
         pageSize,
@@ -1501,11 +1513,19 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       });
     } catch (error) {
       if (error instanceof CancelledError) return;
+      failed = true;
       console.error('Failed to load more sessions:', error);
     } finally {
-      if (isCurrentList()) useSessionStore.getState().setLoadingSessions(false);
+      if (isCurrentList()) useSessionStore.getState().setLoadingSessions(false, failed ? 'more' : null);
     }
-  }, [api]);
+  }, [api, beginListRead]);
+
+  const retrySessionList = useCallback(async () => {
+    const { isLoadingSessions, sessionListError } = useSessionStore.getState();
+    if (isLoadingSessions || !sessionListError) return;
+    if (sessionListError === 'more') return loadMoreSessions();
+    await fetchSessions(agentIdRef.current, null, true);
+  }, [fetchSessions, loadMoreSessions]);
 
   useEffect(() => {
     loadSessionRef.current = loadSession;
@@ -2044,6 +2064,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     followAcceptedInteraction,
     fetchSessions,
     fetchInitialSessions,
+    retrySessionList,
     loadMoreSessions,
     loadSession: selectSession,
     recoverSessionRun,

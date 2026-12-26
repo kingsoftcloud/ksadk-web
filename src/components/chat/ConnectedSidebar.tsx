@@ -18,6 +18,7 @@ type ConnectedSidebarProps = {
   renameSession?: (sessionId: string, title: string) => Promise<void>;
   loadSession: (sessionId: string) => void;
   loadMoreSessions?: () => void;
+  retrySessionList?: () => void;
 };
 
 export function ConnectedSidebar({
@@ -28,11 +29,13 @@ export function ConnectedSidebar({
   renameSession,
   loadSession,
   loadMoreSessions,
+  retrySessionList,
 }: ConnectedSidebarProps) {
   const sessions = useSessionStore(s => s.sessions);
   const currentSessionId = useSessionStore(s => s.currentSessionId);
   const pinnedSessionIds = useSessionStore(s => s.pinnedSessionIds);
   const isLoadingSessions = useSessionStore(s => s.isLoadingSessions);
+  const sessionListError = useSessionStore(s => s.sessionListError);
   const hasMoreSessions = useSessionStore(s => s.hasMoreSessions);
   const sidebarOpen = useUIStore(s => s.sidebarOpen);
   const mobileSidebarOpen = useUIStore(s => s.mobileSidebarOpen);
@@ -72,6 +75,8 @@ export function ConnectedSidebar({
             useSessionStore.getState().togglePinnedSession(sessionId);
           }}
           onLoadMoreSessions={loadMoreSessions}
+          sessionListError={sessionListError}
+          onRetrySessionList={retrySessionList}
           sessionTitle={sessionTitle}
           pinnedSessionIds={pinnedSessionIds}
           hasMoreSessions={hasMoreSessions}
@@ -120,6 +125,8 @@ export function ConnectedSidebar({
             useSessionStore.getState().togglePinnedSession(sessionId);
           }}
           onLoadMoreSessions={loadMoreSessions}
+          sessionListError={sessionListError}
+          onRetrySessionList={retrySessionList}
           sessionTitle={sessionTitle}
           pinnedSessionIds={pinnedSessionIds}
           hasMoreSessions={hasMoreSessions}
