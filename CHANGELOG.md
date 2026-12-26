@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.3.28 - 2026-12-26
+
+- Keep drafts and attachments in the composer when Enter is pressed during a reply. Send the next message manually after the reply ends.
+- Keep early input in a new conversation while the initial session list loads. Retry failed session lists without losing the current draft or switching conversations.
+- Keep form and card values available for manual retry when the service rejects a submission. Preserve the original request identity on retry.
+
 ## 0.3.27
 
 - Bind AG-UI feedback to the confirmed reply. Show rejected or pending feedback on that reply and leave retries to the user.

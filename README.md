@@ -18,9 +18,11 @@ An older transport keeps the visible RunAgent compatibility notice. Plan and goa
 
 Run `npm run test:e2e:agui` for the browser contract. Set `KSADK_TEST_SDK_DIR` to a local Python checkout with the AG-UI extra and run `npm run build:ksadk` followed by `npm run test:e2e:a2ui-runtime` to exercise the real local runtime.
 
-## Upgrade to 0.3.27
+## Upgrade to 0.3.28
 
-Install with `npm install --save-exact @kingsoftcloud/ksadk-web@0.3.27`.
+Install with `npm install --save-exact @kingsoftcloud/ksadk-web@0.3.28`.
+
+While a reply is streaming, Enter keeps your text and attachments in the composer. Send the draft manually after the reply ends. If the session list fails to load, use Retry to keep your current conversation and draft. A rejected form or card submission keeps your changes for a manual retry.
 
 Rebuild the hosted app and refresh the embedded static bundle from the same reviewed package. Existing runtimes can keep using RunAgent for attachments. Enable native AG-UI uploads only when the runtime and the server both support the advertised file types. A transport change applies to new turns only. Finish pending approvals and forms on their original runtime before rolling it back.
 
