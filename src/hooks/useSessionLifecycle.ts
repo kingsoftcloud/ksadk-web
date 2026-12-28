@@ -383,8 +383,9 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
 
   const loadFeedbackForMessages = useCallback(
     async (targetAgentId: string, sessionId: string, history: Message[]) => {
+      const generation = loadSessionGenerationRef.current;
       const targets = history.filter((message) =>
-        shouldRenderFeedbackControls(message, false, false),
+        !message.feedback?.pending && shouldRenderFeedbackControls(message, false, false),
       );
       if (!targets.length) {
         return;
@@ -403,7 +404,9 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
             const feedbackData = rawData?.Feedback
               ? normalizeFeedback(rawData.Feedback)
               : null;
-            return feedbackData ? { messageId: message.id, feedback: feedbackData } : null;
+            return feedbackData
+              ? { responseId: message.responseId, previous: message.feedback, feedback: feedbackData }
+              : null;
           } catch (error) {
             console.error('Failed to load response feedback:', error);
             return null;
@@ -411,26 +414,19 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         }),
       );
 
-      if (currentSessionIdRef.current !== sessionId) {
-        return;
-      }
-      const feedbackByMessageId = new Map(
-        entries
-          .filter(
-            (entry): entry is { messageId: string; feedback: NonNullable<Message['feedback']> } =>
-              Boolean(entry),
-          )
-          .map((entry) => [entry.messageId, entry.feedback]),
-      );
-      if (!feedbackByMessageId.size) {
-        return;
-      }
+      if (currentSessionIdRef.current !== sessionId || agentIdRef.current !== targetAgentId
+        || generation !== loadSessionGenerationRef.current) return;
+      const feedbackByResponse = new Map(entries.flatMap(entry =>
+        entry ? [[entry.responseId, entry] as const] : [],
+      ));
+      if (!feedbackByResponse.size) return;
       useMessageStore.getState().patchMessages((prev) =>
-        prev.map((message) =>
-          feedbackByMessageId.has(message.id)
-            ? { ...message, feedback: feedbackByMessageId.get(message.id) }
-            : message,
-        ),
+        prev.map((message) => {
+          const entry = message.role === 'model' && feedbackByResponse.get(message.responseId);
+          // A later page may rebuild the row. Never overwrite a vote made during the read.
+          return entry && entry.previous === message.feedback
+            ? { ...message, feedback: entry.feedback } : message;
+        }),
       );
     },
     [api],
@@ -2005,7 +2001,11 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         preparing: false,
         error: detailWarning, retryOlderPage: Boolean(detailWarning),
       });
-      void loadFeedbackForMessages(agentIdRef.current, sessionId, olderMessages);
+      // Item pages rebuild the transcript from Items and can have no Messages.
+      // Only fetch ratings for newly visible replies, including a split turn.
+      const visibleResponses = new Set(current.filter(row => row.role === 'model').map(row => row.responseId));
+      void loadFeedbackForMessages(agentIdRef.current, sessionId,
+        mergedHistory.filter(row => row.responseId && !visibleResponses.has(row.responseId)));
     } catch (error) {
       if (isHistoryReloadRequired(error)
         && currentSessionIdRef.current === sessionId

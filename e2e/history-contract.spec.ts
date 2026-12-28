@@ -627,3 +627,39 @@ test('coalesced row shrink and stream growth preserve follow unless the reader s
   await expect(page.getByRole('button', { name: '回到底部' })).toBeInViewport();
   await expect.poll(gap).toBeGreaterThan(220);
 });
+
+test('restores a saved vote only for the newly revealed timeline reply', async ({ page }) => {
+  const calls = await intercept(page, (_body, index) => {
+    const turn = index === 1 ? 2 : 1;
+    const run = 'reply-' + turn;
+    const item = (offset: number, type: string, body: Json = {}) => {
+      const seq = (turn - 1) * 5 + offset;
+      const frame = { schema_version: 2, event_id: 'e' + seq, event_type: type, seq, run_id: run,
+        scope_id: 'root-' + turn, source: { framework: 'langgraph' }, ...body };
+      return { ItemId: frame.event_id, SeqId: seq, InvocationId: run, EventType: type,
+        Event: { SeqId: seq, SessionId: 's', EventId: frame.event_id, EventType: type, InvocationId: run,
+          Content: offset === 1 ? { parts: [{ text: 'question ' + turn }] } : { runtime_event: frame },
+          Metadata: offset === 4 ? { response_id: run } : {} } };
+    };
+    const answer = { item_kind: 'message', item_id: 'answer-' + turn };
+    return { body: ok({ HistoryView: 'timeline-v1', CursorSource: 'runtime', HistoryEpoch: 'epoch',
+      SnapshotSeqId: 10, LatestSeqId: 10, HasMore: index === 1, NextItemCursor: index === 1 ? 'before-6' : null,
+      NextCursor: null, Messages: [], Items: [item(1, 'user_message'), item(2, 'run.started'),
+        item(3, 'item.started', answer), item(4, 'item.completed', { ...answer,
+          snapshot: { parts: [{ content_type: 'text', part_id: 'text', text: 'answer ' + turn }] } }),
+        item(5, 'run.completed')] }) };
+  });
+  const votes: string[] = [];
+  await page.route('**/agentengine/api/v1/GetResponseFeedback', async route => {
+    const { ResponseId } = route.request().postDataJSON();
+    votes.push(ResponseId);
+    await route.fulfill({ json: ok({ Feedback: ResponseId === 'reply-1' ? { ResponseId, Rating: 'up' } : null }) });
+  });
+  await page.getByRole('button', { name: 'Open S' }).click();
+  await expect(page.getByText('answer 2')).toBeVisible();
+  await page.getByTestId('history-load-older').click();
+  await expect(page.getByText('answer 1')).toBeVisible();
+  await expect(page.getByRole('button', { name: '删除反馈' })).toHaveCount(1);
+  expect(votes).toEqual(['reply-2', 'reply-1']);
+  expect(calls.some(call => call.action === 'UpsertResponseFeedback')).toBe(false);
+});
