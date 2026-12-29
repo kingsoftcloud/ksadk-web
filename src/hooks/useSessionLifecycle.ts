@@ -38,7 +38,7 @@ import type { Message, Session } from '../components/chat/types.js';
 import type { SessionEventRecord } from '../types/session-events.js';
 import type { UiCapabilities } from '../types/capabilities.js';
 import type { ApiFacade } from '../core/api/types.js';
-import { catchUpSessionItems, itemPageRecords, prependItemHistory } from '../utils/session-items.js';
+import { catchUpSessionItems, itemPageRecords, prependItemHistory, projectRemoteWindow } from '../utils/session-items.js';
 import type { ListSessionMessagesOptions, ListSessionMessagesResponse } from '../api/messages.js';
 import { dispatchRunEventToStores } from '../core/run/dispatcher.js';
 import { cancelReaderOnAbort } from '../core/transport/abort-reader.js';
@@ -350,6 +350,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
   // Search must wait for stable canonical message identities, independently
   // of the loading skeleton (which should disappear as soon as text is ready).
   const historyHydrationGenerationRef = useRef<number | null>(null);
+  const remoteHistoryRef = useRef<{ generation: number; ready: ReturnType<typeof hydrateRemoteItemHistory> } | null>(null);
   const historyReadFailureRef = useRef<{ generation: number; message: string } | null>(null);
   const olderMessageRequestRef = useRef(new Map<string, symbol>());
   const olderPrefetchRef = useRef<OlderHistoryPrefetch | null>(null);
@@ -1028,13 +1029,19 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         // a compatibility fallback for runs without canonical item identity.
         if (items) {
           if (!pinned && profile === 'agent-block-v1' && capabilities.KernelSessionEventsByCommand === true) {
-            const hydrated = await hydrateRemoteItemHistory(api, sessionId, messagesData, history, isStillCurrentSession, signal);
+            const ready = hydrateRemoteItemHistory(api, sessionId, messagesData, history, isStillCurrentSession, signal);
+            remoteHistoryRef.current = { generation, ready };
+            let hydrated;
+            try {
+              hydrated = await ready;
+            } finally {
+              if (remoteHistoryRef.current?.ready === ready) remoteHistoryRef.current = null;
+            }
             if (!isStillCurrentSession()) return;
             if (hydrated) {
+              itemTranscript = projectRemoteWindow(hydrated, items[0].SeqId, api, sessionId, messagesData, profile);
               items = hydrated;
-              itemTranscript = prependItemHistory(items, api, sessionId, messagesData, profile);
               visibleItems = itemTranscript;
-              if (visited) visited.pages = [items];
               history = preserveRecoveredUserInput(restoreEarlierTurns(itemTranscript.messages, earlierTurns, items[0]?.InvocationId), recoveredInput);
               canonicalRunIds = itemTranscript.canonicalRunIds;
             }
@@ -1727,6 +1734,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     const projection = eventHistoryBySessionRef.current.get(sessionId)?.itemProjection;
     const cursor = prefetchHistoryCursor(history);
     if (currentSessionIdRef.current !== sessionId || !history || cursor === null
+      || remoteHistoryRef.current?.generation === loadSessionGenerationRef.current
       || history.isLoadingInitial || history.isLoadingOlder
       || (history.historyView === 'items-v1' && !projection)) return;
     const generation = loadSessionGenerationRef.current;
@@ -1751,6 +1759,14 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
 
   const loadOlderSessionMessages = useCallback(async (sessionId: string, signal?: AbortSignal) => {
     signal?.throwIfAborted();
+    // First paint precedes the remote projection. An early click must not
+    // compare an older page with an absent or previous-generation boundary.
+    const hydration = remoteHistoryRef.current;
+    if (hydration?.generation === loadSessionGenerationRef.current) {
+      try { await hydration.ready; } catch { return; } // initial load owns the error
+      signal?.throwIfAborted();
+      if (hydration.generation !== loadSessionGenerationRef.current || currentSessionIdRef.current !== sessionId) return;
+    }
     const historyState = useSessionStore.getState().messageHistory[sessionId];
     const cachedEvents = eventHistoryBySessionRef.current.get(sessionId);
     const canLoadOlderMessages = Boolean(historyState?.hasMore && (historyState.nextCursor !== null || historyState.nextItemCursor));
