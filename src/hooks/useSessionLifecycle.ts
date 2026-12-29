@@ -38,7 +38,7 @@ import type { Message, Session } from '../components/chat/types.js';
 import type { SessionEventRecord } from '../types/session-events.js';
 import type { UiCapabilities } from '../types/capabilities.js';
 import type { ApiFacade } from '../core/api/types.js';
-import { catchUpSessionItems, itemPageRecords, prependItemHistory } from '../utils/session-items.js';
+import { catchUpSessionItems, itemPageRecords, prependItemHistory, projectRemoteWindow } from '../utils/session-items.js';
 import type { ListSessionMessagesOptions, ListSessionMessagesResponse } from '../api/messages.js';
 import { dispatchRunEventToStores } from '../core/run/dispatcher.js';
 import { cancelReaderOnAbort } from '../core/transport/abort-reader.js';
@@ -340,6 +340,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
   const uiCapabilitiesRef = useRef(uiCapabilities);
   uiCapabilitiesRef.current = uiCapabilities;
   const runSubscriptionAbortRef = useRef<AbortController | null>(null);
+  const cancelRestoredRunRef = useRef<(() => boolean) | null>(null);
   const loadSessionGenerationRef = useRef(0);
   const kernelStatusAbortRef = useRef<AbortController | null>(null);
   useEffect(() => () => {
@@ -350,6 +351,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
   // Search must wait for stable canonical message identities, independently
   // of the loading skeleton (which should disappear as soon as text is ready).
   const historyHydrationGenerationRef = useRef<number | null>(null);
+  const remoteHistoryRef = useRef<{ generation: number; ready: ReturnType<typeof hydrateRemoteItemHistory> } | null>(null);
   const historyReadFailureRef = useRef<{ generation: number; message: string } | null>(null);
   const olderMessageRequestRef = useRef(new Map<string, symbol>());
   const olderPrefetchRef = useRef<OlderHistoryPrefetch | null>(null);
@@ -383,8 +385,9 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
 
   const loadFeedbackForMessages = useCallback(
     async (targetAgentId: string, sessionId: string, history: Message[]) => {
+      const generation = loadSessionGenerationRef.current;
       const targets = history.filter((message) =>
-        shouldRenderFeedbackControls(message, false, false),
+        !message.feedback?.pending && shouldRenderFeedbackControls(message, false, false),
       );
       if (!targets.length) {
         return;
@@ -403,7 +406,9 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
             const feedbackData = rawData?.Feedback
               ? normalizeFeedback(rawData.Feedback)
               : null;
-            return feedbackData ? { messageId: message.id, feedback: feedbackData } : null;
+            return feedbackData
+              ? { responseId: message.responseId, previous: message.feedback, feedback: feedbackData }
+              : null;
           } catch (error) {
             console.error('Failed to load response feedback:', error);
             return null;
@@ -411,26 +416,19 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         }),
       );
 
-      if (currentSessionIdRef.current !== sessionId) {
-        return;
-      }
-      const feedbackByMessageId = new Map(
-        entries
-          .filter(
-            (entry): entry is { messageId: string; feedback: NonNullable<Message['feedback']> } =>
-              Boolean(entry),
-          )
-          .map((entry) => [entry.messageId, entry.feedback]),
-      );
-      if (!feedbackByMessageId.size) {
-        return;
-      }
+      if (currentSessionIdRef.current !== sessionId || agentIdRef.current !== targetAgentId
+        || generation !== loadSessionGenerationRef.current) return;
+      const feedbackByResponse = new Map(entries.flatMap(entry =>
+        entry ? [[entry.responseId, entry] as const] : [],
+      ));
+      if (!feedbackByResponse.size) return;
       useMessageStore.getState().patchMessages((prev) =>
-        prev.map((message) =>
-          feedbackByMessageId.has(message.id)
-            ? { ...message, feedback: feedbackByMessageId.get(message.id) }
-            : message,
-        ),
+        prev.map((message) => {
+          const entry = message.role === 'model' && feedbackByResponse.get(message.responseId);
+          // A later page may rebuild the row. Never overwrite a vote made during the read.
+          return entry && entry.previous === message.feedback
+            ? { ...message, feedback: entry.feedback } : message;
+        }),
       );
     },
     [api],
@@ -441,6 +439,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       sessionId: string;
       invocationId: string;
       afterSeqId: number;
+      canCancel?: boolean;
     }) => {
       runSubscriptionAbortRef.current?.abort();
       const controller = new AbortController();
@@ -490,6 +489,31 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         runSubscriptionAbortRef.current === controller
         && currentSessionIdRef.current === options.sessionId
       );
+
+      // A restored stream has no local engine to cancel. Use only the run and
+      // cancel capability confirmed together by this session's status read.
+      const owner = agentIdRef.current;
+      let cancelling = false;
+      cancelRestoredRunRef.current = options.canCancel ? () => {
+        if (!isCurrentSubscription() || controller.signal.aborted || terminalStatusSeen
+          || owner !== agentIdRef.current) return false;
+        if (cancelling) return true;
+        cancelling = true;
+        const { sessionId, invocationId } = options;
+        useStreamingStore.getState().updateActivity({ sessionId, phase: '正在取消…', countEvent: false });
+        // Keep observing until the runtime confirms termination. A failed
+        // request must leave the active run visible and allow another try.
+        void api.cancelRun(owner, sessionId, invocationId).catch(() => {
+          cancelling = false;
+          if (isCurrentSubscription() && !controller.signal.aborted && !terminalStatusSeen
+            && owner === agentIdRef.current) {
+            useStreamingStore.getState().updateActivity({
+              sessionId, phase: '取消请求失败，请重试', countEvent: false,
+            });
+          }
+        });
+        return true;
+      } : null;
 
       // Envelope identity belongs to this subscription, including its session and epoch.
       const sessionCursor = createSessionEventCursor();
@@ -683,6 +707,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       } finally {
         const ownedCurrentSubscription = runSubscriptionAbortRef.current === controller;
         if (ownedCurrentSubscription) {
+          cancelRestoredRunRef.current = null;
           runSubscriptionAbortRef.current = null;
         }
         if (ownedCurrentSubscription && currentSessionIdRef.current === options.sessionId
@@ -883,7 +908,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         let onDeferredKernelStatus: (() => void) | undefined;
         const deferredKernelStatus = kernelRestore ? new Promise<void>(resolve => { onDeferredKernelStatus = resolve; }) : undefined;
         const liveRunState = (dshReplay || canResume || kernelRestore) ? (async (): Promise<{
-          session: SessionRunState; kernelSeq?: number;
+          session: SessionRunState; kernelSeq?: number; canCancel?: boolean;
         }> => {
           if (kernelRestore) {
             const statusController = new AbortController();
@@ -931,6 +956,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
                   ActiveInvocationId: status.active_run_id,
                   ActiveRunStatus: state === 'pending' ? 'starting' : state,
                 } : {},
+                canCancel: status.capability.cancel.supported,
                 kernelSeq: typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 ? seq : undefined,
               };
             } catch (error) {
@@ -1032,13 +1058,19 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         // a compatibility fallback for runs without canonical item identity.
         if (items) {
           if (!pinned && profile === 'agent-block-v1' && capabilities.KernelSessionEventsByCommand === true) {
-            const hydrated = await hydrateRemoteItemHistory(api, sessionId, messagesData, history, isStillCurrentSession, signal);
+            const ready = hydrateRemoteItemHistory(api, sessionId, messagesData, history, isStillCurrentSession, signal);
+            remoteHistoryRef.current = { generation, ready };
+            let hydrated;
+            try {
+              hydrated = await ready;
+            } finally {
+              if (remoteHistoryRef.current?.ready === ready) remoteHistoryRef.current = null;
+            }
             if (!isStillCurrentSession()) return;
             if (hydrated) {
+              itemTranscript = projectRemoteWindow(hydrated, items[0].SeqId, api, sessionId, messagesData, profile);
               items = hydrated;
-              itemTranscript = prependItemHistory(items, api, sessionId, messagesData, profile);
               visibleItems = itemTranscript;
-              if (visited) visited.pages = [items];
               history = preserveRecoveredUserInput(restoreEarlierTurns(itemTranscript.messages, earlierTurns, items[0]?.InvocationId), recoveredInput);
               canonicalRunIds = itemTranscript.canonicalRunIds;
             }
@@ -1263,6 +1295,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
               }
               if (!nativeOwner && responsesStreamRef?.current?.(sessionId)?.runId !== session.ActiveInvocationId) void subscribeRunEvents({
                 sessionId, invocationId: session.ActiveInvocationId!, afterSeqId: lastSeqId,
+                canCancel: result.canCancel,
               });
             } else {
               const store = useStreamingStore.getState();
@@ -1731,6 +1764,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     const projection = eventHistoryBySessionRef.current.get(sessionId)?.itemProjection;
     const cursor = prefetchHistoryCursor(history);
     if (currentSessionIdRef.current !== sessionId || !history || cursor === null
+      || remoteHistoryRef.current?.generation === loadSessionGenerationRef.current
       || history.isLoadingInitial || history.isLoadingOlder
       || (history.historyView === 'items-v1' && !projection)) return;
     const generation = loadSessionGenerationRef.current;
@@ -1755,6 +1789,14 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
 
   const loadOlderSessionMessages = useCallback(async (sessionId: string, signal?: AbortSignal) => {
     signal?.throwIfAborted();
+    // First paint precedes the remote projection. An early click must not
+    // compare an older page with an absent or previous-generation boundary.
+    const hydration = remoteHistoryRef.current;
+    if (hydration?.generation === loadSessionGenerationRef.current) {
+      try { await hydration.ready; } catch { return; } // initial load owns the error
+      signal?.throwIfAborted();
+      if (hydration.generation !== loadSessionGenerationRef.current || currentSessionIdRef.current !== sessionId) return;
+    }
     const historyState = useSessionStore.getState().messageHistory[sessionId];
     const cachedEvents = eventHistoryBySessionRef.current.get(sessionId);
     const canLoadOlderMessages = Boolean(historyState?.hasMore && (historyState.nextCursor !== null || historyState.nextItemCursor));
@@ -2005,7 +2047,11 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         preparing: false,
         error: detailWarning, retryOlderPage: Boolean(detailWarning),
       });
-      void loadFeedbackForMessages(agentIdRef.current, sessionId, olderMessages);
+      // Item pages rebuild the transcript from Items and can have no Messages.
+      // Only fetch ratings for newly visible replies, including a split turn.
+      const visibleResponses = new Set(current.filter(row => row.role === 'model').map(row => row.responseId));
+      void loadFeedbackForMessages(agentIdRef.current, sessionId,
+        mergedHistory.filter(row => row.responseId && !visibleResponses.has(row.responseId)));
     } catch (error) {
       if (isHistoryReloadRequired(error)
         && currentSessionIdRef.current === sessionId
@@ -2096,5 +2142,6 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     currentSessionIdRef,
     agentIdRef,
     runSubscriptionAbortRef,
+    cancelRestoredRunRef,
   };
 }

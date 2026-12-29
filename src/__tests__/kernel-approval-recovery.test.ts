@@ -253,3 +253,47 @@ it('honors a server-bound invocation alias while keeping native identities stabl
   expect(rows.filter(row => row.tools?.save_review)).toHaveLength(1);
   expect(rows.at(-1)?.content).toBe('已保留核对回执，未生成摘要。');
 });
+
+it.each([true, false])('pages through remote details without losing an older vote (early click: %s)', async early => {
+  useBootstrapStore.getState().setAgentId('agent');
+  useBootstrapStore.getState().setCapabilities(caps);
+  useSessionStore.getState().clearSessionMessageHistory();
+  useSessionStore.getState().setCurrentSessionId('session');
+  useStreamingStore.getState().resetRun();
+  useMessageStore.getState().setMessages([]);
+  const items = frames.map(frame => {
+    const seq = frame.seq + 2;
+    const Event = { EventId: frame.event_id, EventType: frame.event_type, SeqId: seq, SessionId: 'session',
+      InvocationId: frame.run_id, Content: { runtime_event: { ...frame, seq } } };
+    return { Event, ItemId: Event.EventId, SeqId: seq, InvocationId: frame.run_id, EventType: frame.event_type };
+  });
+  const earlier = ['user_message', 'assistant_message'].map((type, index) => ({
+    ItemId: 'old-' + index, EventType: type, InvocationId: 'prior', SeqId: index + 1,
+    Event: { EventId: 'old-' + index, EventType: type, SessionId: 'session', InvocationId: 'prior', SeqId: index + 1,
+      Content: { parts: [{ text: index ? 'previous answer' : 'previous question' }] }, Metadata: index ? { response_id: 'prior' } : {} },
+  }));
+  const source = { HistoryEpoch: 'epoch', CursorSource: 'runtime', SnapshotSeqId: items.at(-1)!.SeqId };
+  const head = { ...source, HistoryView: 'timeline-v1', LatestSeqId: source.SnapshotSeqId, Messages: [],
+    Items: items.slice(13), HasMore: true, NextItemCursor: 'tail' };
+  const read = vi.fn().mockResolvedValueOnce(head)
+    .mockResolvedValueOnce({ ...head, Items: items.slice(7, 13), NextItemCursor: 'overlap' })
+    .mockResolvedValueOnce({ ...head, Items: [...earlier, ...items.slice(0, 7)], HasMore: false, NextItemCursor: null });
+  const gate = Promise.withResolvers<void>();
+  const details = vi.fn().mockImplementationOnce(async () => {
+    await gate.promise;
+    return { ...source, Events: [items[0].Event] };
+  }).mockResolvedValueOnce({ ...source, Events: items.slice(0, 13).reverse().map(row => row.Event) });
+  const actions = lifecycle({ listSessionMessages: read, listSessionEvents: details,
+    getSession: vi.fn().mockResolvedValue({}), getResponseFeedback: vi.fn().mockResolvedValue({ Feedback: { Rating: 'up' } }) });
+  const loading = actions.loadSession('session');
+  await vi.waitFor(() => expect(details).toHaveBeenCalled());
+  const requested = early ? actions.loadOlderSessionMessages('session') : null;
+  gate.resolve();
+  await loading;
+  await (requested ?? actions.loadOlderSessionMessages('session'));
+  await vi.waitFor(() => expect(useMessageStore.getState().messages.find(row => row.role === 'model' && row.responseId === 'prior')?.feedback?.rating).toBe('up'));
+  const rows = useMessageStore.getState().messages;
+  expect(rows.filter(row => row.agentBlock)).toHaveLength(1);
+  expect(rows.filter(row => row.content === 'Root final answer')).toHaveLength(1);
+  expect(read.mock.calls.map(([, options]) => options.itemCursor)).toEqual([undefined, 'tail', 'overlap']);
+});

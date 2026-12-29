@@ -39,6 +39,72 @@ beforeEach(() => {
 });
 
 describe('history continuation and recovery', () => {
+  it.each(['timeline-v1', 'items-v1'])('restores only newly paged ratings across %s pages', async (view) => {
+    const page = (turn: number) => {
+      const run = 'run-' + turn;
+      const item = (offset: number, type: string, text: string) => {
+        const seq = turn * 10 + offset;
+        return { SeqId: seq, ItemId: 'e' + seq, InvocationId: run, EventType: type,
+          Event: { SessionId: 's', InvocationId: run, EventId: 'e' + seq, SeqId: seq, EventType: type,
+            Content: { parts: [{ text }] }, Metadata: offset === 2 ? { response_id: run } : {} } };
+      };
+      return { HistoryView: view, HistoryEpoch: 'epoch', SnapshotSeqId: 32, CursorSource: 'runtime',
+        LatestSeqId: 32, Messages: [], HasMore: turn > 1, NextCursor: null,
+        NextItemCursor: turn > 1 ? 'before-' + turn : null,
+        Items: [item(1, 'user_message', 'question-' + turn), item(2, 'assistant_message', 'answer-' + turn)] };
+    };
+    const read = vi.fn().mockResolvedValueOnce(page(3)).mockResolvedValueOnce(page(2)).mockResolvedValueOnce(page(1));
+    const getResponseFeedback = vi.fn().mockResolvedValueOnce({ Feedback: { Rating: 'up' } })
+      .mockResolvedValueOnce({ Feedback: { Rating: 'down' } }).mockResolvedValueOnce({ Feedback: null });
+    const actions = mount({ listSessionMessages: read, getResponseFeedback });
+    await actions.loadSession('s');
+    const replies = () => useMessageStore.getState().messages.filter(row => row.role === 'model')
+      .map(row => [row.content, row.feedback?.rating]);
+    await vi.waitFor(() => expect(replies()).toEqual([['answer-3', 'up']]));
+    await actions.loadOlderSessionMessages('s');
+    expect(getResponseFeedback.mock.calls.map(([payload]) => payload.ResponseId)).toEqual(['run-3', 'run-2']);
+    await vi.waitFor(() => expect(replies()).toEqual([['answer-2', 'down'], ['answer-3', 'up']]));
+    await actions.loadOlderSessionMessages('s');
+    expect(getResponseFeedback.mock.calls.map(([payload]) => payload.ResponseId)).toEqual(['run-3', 'run-2', 'run-1']);
+    expect(replies()).toEqual([['answer-1', undefined], ['answer-2', 'down'], ['answer-3', 'up']]);
+  });
+
+  it('preserves a newer vote when feedback for a legacy Messages page arrives late', async () => {
+    let resolve!: (value: unknown) => void;
+    const getResponseFeedback = vi.fn().mockImplementation(() => new Promise(done => { resolve = done; }));
+    const read = vi.fn().mockResolvedValueOnce({ Messages: first.Messages, HasMore: true, NextCursor: 8 })
+      .mockResolvedValueOnce({ Messages: [{ MessageId: 'prior', Role: 'assistant', ResponseId: 'earlier',
+        Content: { text: 'Earlier history' }, SeqId: 2 }], HasMore: false, NextCursor: null });
+    const actions = mount({ listSessionMessages: read, listSessionEvents: vi.fn().mockResolvedValue(events),
+      getResponseFeedback });
+    await actions.loadSession('s');
+    await actions.loadOlderSessionMessages('s');
+    expect(getResponseFeedback).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      AgentId: 'agent-a', SessionId: 's', ResponseId: 'earlier',
+    }));
+    useMessageStore.getState().patchMessages(rows => rows.map(row => row.responseId === 'earlier'
+      ? { ...row, feedback: { rating: 'up' } } : row));
+    resolve({ Feedback: { Rating: 'down' } });
+    await new Promise(done => setTimeout(done, 0));
+    expect(useMessageStore.getState().messages.find(row => row.responseId === 'earlier')?.feedback?.rating).toBe('up');
+  });
+
+  it('discards a stale feedback read after reopening the same session', async () => {
+    let resolve!: (value: unknown) => void;
+    const getResponseFeedback = vi.fn().mockImplementationOnce(() => new Promise(done => { resolve = done; }))
+      .mockResolvedValueOnce({ Feedback: null });
+    const read = vi.fn().mockResolvedValue({ Messages: [{ ...first.Messages[0], ResponseId: 'same' }],
+      HasMore: false, NextCursor: null });
+    const actions = mount({ listSessionMessages: read, listSessionEvents: vi.fn().mockResolvedValue(events),
+      getResponseFeedback });
+    await actions.loadSession('s');
+    await actions.loadSession('s');
+    expect(getResponseFeedback).toHaveBeenCalledTimes(2);
+    resolve({ Feedback: { Rating: 'up' } });
+    await new Promise(done => setTimeout(done, 0));
+    expect(useMessageStore.getState().messages[0].feedback).toBeUndefined();
+  });
+
   it('reassembles repeated legacy text deltas across an opaque page boundary and replaces them with the final snapshot on refresh', async () => {
     const delta = (seq: number, type = 'assistant_stream_delta', text = '哈') => ({
       ItemId: 'e' + seq, SeqId: seq, EventType: type, InvocationId: 'r',

@@ -309,6 +309,8 @@ type ProgressChunk = { events: SessionEventRecord[]; count: number; newer?: Prog
 
 type ItemProjection = {
   firstSeq?: number;
+  // Supplemental A2A records may predate the first actual timeline item.
+  remoteWindow?: SessionHistoryItem[];
   semanticItems: SessionHistoryItem[];
   hasOnlyPlainChatItems: boolean;
   progress: Map<string, ProgressChunk>;
@@ -351,6 +353,17 @@ function reusableChatSuffix(items: SessionHistoryItem[], olderCount: number): nu
   return split;
 }
 
+/** Keep the cursor boundary independent of the earliest hydrated event.
+ * Drop the temporary window as soon as normal pages cover that event. */
+export function projectRemoteWindow(
+  items: SessionHistoryItem[], firstSeq: number, api: ApiFacade, sessionId: string,
+  scope: PageScope, profile: 'flat-v1' | 'agent-block-v1',
+): ItemProjection {
+  const projection = prependItemHistory(items, api, sessionId, scope, profile);
+  return projection.firstSeq != null && projection.firstSeq < firstSeq
+    ? { ...projection, firstSeq, remoteWindow: items } : projection;
+}
+
 /** New pages precede the cached window. Plain v1 progress has no effect on
  * chat reducers, so retain its complete rows in per-invocation page chunks.
  * Consecutive v1 text deltas within a run are associative concatenations;
@@ -359,6 +372,14 @@ export function prependItemHistory(
   incoming: SessionHistoryItem[], api: ApiFacade, sessionId: string, scope: PageScope,
   profile: 'flat-v1' | 'agent-block-v1', previous?: ItemProjection,
 ): ItemProjection {
+  if (previous?.remoteWindow && incoming.length) {
+    // The opaque cursor advances over timeline items only. Hydration can
+    // supply the same sequence earlier, without lazy refs or annotations.
+    const bySeq = new Map(previous.remoteWindow.map(item => [item.SeqId, item]));
+    for (const item of incoming) bySeq.set(item.SeqId, item);
+    return projectRemoteWindow([...bySeq.values()].sort((a, b) => a.SeqId - b.SeqId),
+      incoming[0].SeqId, api, sessionId, scope, profile);
+  }
   const progress = new Map(previous?.progress);
   const newProgress = new Map<string, SessionEventRecord[]>();
   const semanticPage: SessionHistoryItem[] = [];

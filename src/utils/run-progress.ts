@@ -18,6 +18,7 @@ export function runProgressLabel({
   if (!isStreaming || (activity && ['completed', 'failed', 'stopped'].includes(activity.status))) return null;
 
   const phase = activity?.phase || '';
+  if (phase === '正在取消…' || phase === '取消请求失败，请重试') return phase;
   if (/重连|恢复连接|网络异常/.test(phase)) return '连接中断，正在重连…';
   const runId = activity?.runId;
   const currentInteractions = interactions.filter(item => !runId || item.runId === runId);

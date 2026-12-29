@@ -1367,3 +1367,65 @@ for (const state of ['open', 'closed', 'loading']) {
     expect(reads).toHaveLength(count);
   });
 }
+
+for (const scenario of ['supported', 'unsupported', 'retry']) {
+  const supported = scenario !== 'unsupported';
+  test(`restored kernel stop respects runtime cancellation with checkpoint stop off (${scenario})`, async ({ page }) => {
+    const fixture = await installReconnectFixture(page, { kernelAgui: true, holdSubscription: true });
+    const data = bootstrap(true);
+    data.Capabilities.StopRun = false;
+    await page.route('**/GetAgentUiBootstrap', route => route.fulfill({ json: envelope(data) }));
+    await page.route('**/GetAgentStatus', route => route.fulfill({ json: envelope({
+      schema_version: 1, agent_instance_id: 'fixture-instance', instance_state: 'ready',
+      session_id: SESSION_ID, active_run_id: INVOCATION_ID, active_run_state: 'running',
+      session_event_seq: 2, inbox_depth: 0,
+      capability: {
+        schema_version: 1, ...Object.fromEntries(['pause', 'resume', 'submit_interaction',
+          'attach', 'steer', 'inject', 'checkpoint', 'durable_restore'].map(k => [k, { supported: true, mode: 'native' }])),
+        cancel: supported ? { supported, mode: 'emulated', reason: 'stream_interrupt' } : { supported, mode: 'unavailable', reason: 'disabled' },
+      },
+    }) }));
+    const cancellations = [];
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    await page.route('**/CancelRun', async route => {
+      cancellations.push(route.request().postDataJSON());
+      if (scenario === 'retry' && cancellations.length === 1) {
+        await route.fulfill({ status: 400, json: { Code: 400, Message: 'Cancel failed' } });
+        return;
+      }
+      await gate;
+      await route.fulfill({ json: envelope({}) });
+    });
+    try {
+      await page.goto('/');
+      await expect.poll(() => fixture.subscriptionRequests.length).toBe(1);
+      const stop = page.getByRole('button', { name: '停止生成', exact: true });
+      if (scenario === 'retry') {
+        const failed = page.waitForResponse(response => response.url().endsWith('/CancelRun'));
+        await stop.click();
+        await (await failed).finished();
+        await expect(page.getByTestId('run-progress-indicator')).toHaveText('取消请求失败，请重试');
+        await expect(stop).toBeVisible();
+      }
+      const expected = scenario === 'retry' ? 2 : Number(supported);
+      await stop.click();
+      if (supported) {
+        await expect.poll(() => cancellations.length).toBe(expected);
+        await expect(page.getByTestId('run-progress-indicator')).toHaveText('正在取消…');
+        await stop.click();
+      } else {
+        await expect(stop).toHaveCount(0);
+      }
+      release();
+      fixture.releaseSubscription();
+      await expect(stop).toHaveCount(0);
+      expect(cancellations).toEqual(Array(expected).fill({
+        AgentId: 'fixture-agent', SessionId: SESSION_ID, InvocationId: INVOCATION_ID,
+      }));
+    } finally {
+      release();
+      fixture.releaseSubscription();
+    }
+  });
+}
