@@ -163,6 +163,7 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
     currentSessionIdRef,
     agentIdRef,
     runSubscriptionAbortRef,
+    cancelRestoredRunRef,
   } = useSessionLifecycle({
     hostedDrafts,
     agentId,
@@ -276,11 +277,12 @@ function AgentWorkbenchContent({ apiAdapter, initialSurface = 'chat', routeShell
         return;
       }
     }
+    if (cancelRestoredRunRef.current?.()) return;
     runSubscriptionAbortRef.current?.abort();
     useStreamingStore.getState().stopActivity();
     useStreamingStore.getState().stopSessionActivity(sessionId);
     stopGeneration();
-  }, [currentSessionIdRef, runSubscriptionAbortRef, stopGeneration, uiCapabilities.CancelSubmittedInteraction, handleCancelRemote]);
+  }, [currentSessionIdRef, runSubscriptionAbortRef, cancelRestoredRunRef, stopGeneration, uiCapabilities.CancelSubmittedInteraction, handleCancelRemote]);
 
   const { submitResponseFeedback, deleteResponseFeedback, respondToApproval } = useFeedback({
     agentId,

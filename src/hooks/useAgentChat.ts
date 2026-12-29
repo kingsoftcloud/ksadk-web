@@ -126,6 +126,7 @@ export function useAgentChat(options: AgentChatOptions = {}) {
     currentSessionIdRef,
     agentIdRef,
     runSubscriptionAbortRef,
+    cancelRestoredRunRef,
   } = useSessionLifecycle({
     agentId,
     currentSessionId,
@@ -197,11 +198,12 @@ export function useAgentChat(options: AgentChatOptions = {}) {
 
   const stop = useCallback(() => {
     const sessionId = currentSessionIdRef.current;
+    if (cancelRestoredRunRef.current?.()) return;
     runSubscriptionAbortRef.current?.abort();
     useStreamingStore.getState().stopActivity();
     useStreamingStore.getState().stopSessionActivity(sessionId);
     stopGeneration();
-  }, [currentSessionIdRef, runSubscriptionAbortRef, stopGeneration]);
+  }, [currentSessionIdRef, runSubscriptionAbortRef, cancelRestoredRunRef, stopGeneration]);
 
   const cancelRemote = useCallback(async () => {
     const sessionId = currentSessionIdRef.current;

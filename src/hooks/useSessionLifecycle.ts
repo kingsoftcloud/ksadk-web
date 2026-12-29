@@ -340,6 +340,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
   const uiCapabilitiesRef = useRef(uiCapabilities);
   uiCapabilitiesRef.current = uiCapabilities;
   const runSubscriptionAbortRef = useRef<AbortController | null>(null);
+  const cancelRestoredRunRef = useRef<(() => boolean) | null>(null);
   const loadSessionGenerationRef = useRef(0);
   const kernelStatusAbortRef = useRef<AbortController | null>(null);
   useEffect(() => () => {
@@ -438,6 +439,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       sessionId: string;
       invocationId: string;
       afterSeqId: number;
+      canCancel?: boolean;
     }) => {
       runSubscriptionAbortRef.current?.abort();
       const controller = new AbortController();
@@ -487,6 +489,31 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         runSubscriptionAbortRef.current === controller
         && currentSessionIdRef.current === options.sessionId
       );
+
+      // A restored stream has no local engine to cancel. Use only the run and
+      // cancel capability confirmed together by this session's status read.
+      const owner = agentIdRef.current;
+      let cancelling = false;
+      cancelRestoredRunRef.current = options.canCancel ? () => {
+        if (!isCurrentSubscription() || controller.signal.aborted || terminalStatusSeen
+          || owner !== agentIdRef.current) return false;
+        if (cancelling) return true;
+        cancelling = true;
+        const { sessionId, invocationId } = options;
+        useStreamingStore.getState().updateActivity({ sessionId, phase: '正在取消…', countEvent: false });
+        // Keep observing until the runtime confirms termination. A failed
+        // request must leave the active run visible and allow another try.
+        void api.cancelRun(owner, sessionId, invocationId).catch(() => {
+          cancelling = false;
+          if (isCurrentSubscription() && !controller.signal.aborted && !terminalStatusSeen
+            && owner === agentIdRef.current) {
+            useStreamingStore.getState().updateActivity({
+              sessionId, phase: '取消请求失败，请重试', countEvent: false,
+            });
+          }
+        });
+        return true;
+      } : null;
 
       // Envelope identity belongs to this subscription, including its session and epoch.
       const sessionCursor = createSessionEventCursor();
@@ -680,6 +707,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
       } finally {
         const ownedCurrentSubscription = runSubscriptionAbortRef.current === controller;
         if (ownedCurrentSubscription) {
+          cancelRestoredRunRef.current = null;
           runSubscriptionAbortRef.current = null;
         }
         if (ownedCurrentSubscription && currentSessionIdRef.current === options.sessionId
@@ -880,7 +908,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
         let onDeferredKernelStatus: (() => void) | undefined;
         const deferredKernelStatus = kernelRestore ? new Promise<void>(resolve => { onDeferredKernelStatus = resolve; }) : undefined;
         const liveRunState = (dshReplay || canResume || kernelRestore) ? (async (): Promise<{
-          session: SessionRunState; kernelSeq?: number;
+          session: SessionRunState; kernelSeq?: number; canCancel?: boolean;
         }> => {
           if (kernelRestore) {
             const statusController = new AbortController();
@@ -928,6 +956,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
                   ActiveInvocationId: status.active_run_id,
                   ActiveRunStatus: state === 'pending' ? 'starting' : state,
                 } : {},
+                canCancel: status.capability.cancel.supported,
                 kernelSeq: typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 ? seq : undefined,
               };
             } catch (error) {
@@ -1266,6 +1295,7 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
               }
               if (!nativeOwner && responsesStreamRef?.current?.(sessionId)?.runId !== session.ActiveInvocationId) void subscribeRunEvents({
                 sessionId, invocationId: session.ActiveInvocationId!, afterSeqId: lastSeqId,
+                canCancel: result.canCancel,
               });
             } else {
               const store = useStreamingStore.getState();
@@ -2112,5 +2142,6 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
     currentSessionIdRef,
     agentIdRef,
     runSubscriptionAbortRef,
+    cancelRestoredRunRef,
   };
 }
