@@ -34,6 +34,12 @@ See the [recovery checks](docs/长会话兼容验收.md) and [changelog](CHANGEL
 
 ## Hosted AG-UI feedback and history
 
+When history confirms that an approval was cancelled, the chat shows its status
+on the matching tool row. If a native approval has no matching row, the same
+turn shows one read-only cancellation label. Reloading the conversation does
+not reopen the decision. Both Hosted UI and the embedded UI need a rebuild
+with this change to display the label.
+
 For a successful text reply, the workbench reads `metadata.response_id` from
 the matching `RUN_FINISHED` and submits it as `ResponseId`. The hosted service
 and SDK must support this binding. Older replies without an ID stay readable
