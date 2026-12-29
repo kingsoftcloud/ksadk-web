@@ -123,9 +123,28 @@ describe('unprojected submitted node input history', () => {
     expect([...anchored.keys()]).toEqual(['final']);
     expect(anchored.get('final')?.map(r => r.interaction.interactionId)).toEqual(['first', 'second']);
     expect(missingSubmittedInputHistory(messages, [
-      { ...first, status: 'pending', outcome: null }, { ...second, status: 'cancelled', outcome: 'cancelled' },
+      { ...first, status: 'pending', outcome: null }, { ...interaction, status: 'cancelled', outcome: 'cancelled' },
       { ...first, requestSchema: null }, { ...first, runId: 'missing' },
     ]).size).toBe(0);
+  });
+
+  it('shows one read-only cancelled review on its run when no tool row carries it', () => {
+    const cancelled: Interaction = {
+      ...interaction, kind: 'approval', status: 'cancelled', outcome: 'cancelled', title: 'call_a2a_agent',
+      requestSchema: { properties: { decision: { enum: ['approve', 'reject'] } } },
+      message: 'private-preview',
+    };
+    const messages = [row('final'), row('other', 'unrelated')];
+    const records = [cancelled, cancelled];
+    const html = render(messages, records);
+    expect([...missingSubmittedInputHistory(messages, records).keys()]).toEqual(['final']);
+    expect(html.match(/已取消/g)).toHaveLength(1);
+    expect(html).toContain('call_a2a_agent');
+    expect(html).not.toMatch(/private-preview|accepted-resource|interaction-approve|interaction-reject|处理中…|等待确认/);
+    const bound = { ...row('tool'), blocks: [{ id: 'call', type: 'tool' as const, toolName: 'call_a2a_agent',
+      args: '{}', status: 'completed' as const, extra: { approvalRequestId: 'input' } }] };
+    expect(missingSubmittedInputHistory([bound], records).size).toBe(0);
+    expect(render([bound], records).match(/已取消/g)).toHaveLength(1);
   });
 
   it('does not duplicate a native decision already attached to a tool', () => {

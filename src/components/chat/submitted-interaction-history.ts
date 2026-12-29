@@ -103,8 +103,10 @@ export function missingSubmittedInputHistory(
   }
   const seen = new Set<string>();
   for (const interaction of interactions) {
-    const approvalHistory = ['resolved', 'expired'].includes(interaction.status)
-      && (hasRecordedDecision(interaction) || validatedApprovalA2ui(interaction, registry) || batchApproval(interaction));
+    const cancelledReview = interaction.status === 'cancelled' && interaction.kind === 'approval'
+      && !interaction.presentation?.a2ui && !interaction.extensions.mcpAuthorization;
+    const approvalHistory = cancelledReview || (['resolved', 'expired'].includes(interaction.status)
+      && (hasRecordedDecision(interaction) || validatedApprovalA2ui(interaction, registry) || batchApproval(interaction)));
     if (!interaction.runId || (!submittedResponse(interaction) && !approvalHistory) || seen.has(interaction.interactionId)) continue;
     seen.add(interaction.interactionId);
     const anchor = !anchors.has(interaction.interactionId);

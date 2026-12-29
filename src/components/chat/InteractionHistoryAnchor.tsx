@@ -34,13 +34,26 @@ function requestSchemaKeys(
  * into a fixed read-only snapshot (native details/summary — no buttons,
  * no inputs, nothing editable).
  */
-export function InteractionHistoryAnchor({ interaction }: { interaction: Interaction }) {
+export function InteractionHistoryAnchor({ interaction, standalone = false }: {
+  interaction: Interaction;
+  standalone?: boolean;
+}) {
   const registry = useA2uiCatalogRegistry();
-  // A cancellation is already reflected by the stopped tool row. Keeping a
-  // second full-width audit card here made feedback look like a failed or
-  // still-actionable approval after refresh.
+  // Bound tool rows show their own cancellation. A standalone review may
+  // have no corresponding tool row, even after the full run has loaded.
   if (interaction.outcome === 'cancelled' || interaction.status === 'cancelled') {
-    return null;
+    if (!standalone || interaction.kind !== 'approval') return null;
+    return (
+      <div
+        data-testid="interaction-history-anchor"
+        data-interaction-id={interaction.interactionId}
+        data-interaction-status="cancelled"
+        className="mt-2 flex flex-wrap items-center gap-2 text-xs text-text-secondary"
+      >
+        <span className="min-w-0 break-all font-medium">{interaction.title}</span>
+        <InteractionOutcomeLabel outcome="cancelled" />
+      </div>
+    );
   }
   const terminal =
     interaction.status === 'resolved'

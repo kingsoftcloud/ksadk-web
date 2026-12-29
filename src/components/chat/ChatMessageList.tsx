@@ -1372,7 +1372,7 @@ export function ChatMessageList({
                 )}
                 {unprojectedInputHistory.get(entry.item.id)?.map(({ interaction, anchor, surfaceIds }) => (
                   <div key={`submitted-input-${interaction.interactionId}`} className="mx-auto mb-3 w-full max-w-[60rem] px-2 sm:px-4">
-                    {anchor ? <InteractionHistoryAnchor interaction={interaction} /> : null}
+                    {anchor ? <InteractionHistoryAnchor interaction={interaction} standalone /> : null}
                     {surfaceIds.map(surfaceId => <A2UIActivityMessage
                       key={surfaceId} surfaceId={surfaceId} messages={interaction.presentation!.a2ui!.messages}
                       boundInteraction={interaction} disabled />)}
