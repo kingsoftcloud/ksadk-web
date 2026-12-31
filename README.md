@@ -10,6 +10,14 @@ the KSADK embedded static UI.
   and keeps private deployment shell files such as Docker, nginx, Helm, image
   tags, and runtime environment injection outside this repository.
 
+## Guest chat
+
+Hosted UI can mount `AgentShareChat` from `@kingsoftcloud/ksadk-web/runtime`
+on a dedicated share page. It reads the share token from the URL fragment
+and opens a fresh conversation without workbench credentials. The host
+must serve the same-origin guest endpoints for opening a visit, checking
+link status and sending messages. The embedded KSADK UI is unchanged.
+
 ## AG-UI attachments
 
 A LangGraph chat uses the selected AG-UI transport when every new attachment has the matching boolean capability, `InputImage` or `InputDocument`. Hosted deployments can also advertise `InputFileReference` to receive scoped handles from UploadFile. Local deployments receive ordered, inline image and document parts. Each AG-UI turn allows up to 16 files and 20,000,000 decoded bytes in total.
