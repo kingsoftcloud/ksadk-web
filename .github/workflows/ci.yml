@@ -46,5 +46,6 @@ jobs:
       - run: npm run test:e2e:demo
       - run: npm run test:e2e:interaction
       - run: npx playwright test --config playwright.a2ui-renderer.config.mjs
+      - run: npx playwright test --config playwright.share-chat.config.mjs
       - run: npm run test:e2e:reconnect
       - run: npm run test:e2e:run-owners

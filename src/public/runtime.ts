@@ -1,4 +1,5 @@
 export { AgentWorkbench } from '../App.js';
+export { AgentShareChat } from '../components/AgentShareChat.js';
 export { AgentAuthorizationBoundary } from '../components/AgentAuthorizationBoundary.js';
 export type { AgentAuthorizationBoundaryProps } from '../components/AgentAuthorizationBoundary.js';
 export type { AgentWorkbenchFeatureFlags, AgentWorkbenchProps } from '../App.js';
