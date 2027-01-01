@@ -1,4 +1,4 @@
-import { mcpUnknownMessage } from '../../utils/error.js';
+import { mcpReceiptKey, mcpReceiptMessage, mcpUnknownMessage, mcpUnknownOutcome } from '../../utils/error.js';
 import { safeRuntimeToolOutput, safeToolValue } from './safe-tool-value.js';
 import { validateAgentItem } from './agent.js';
 import { type LangGraphOutputRefs, langGraphTerminalRefs, selectedPartIds, selectedParts } from './langgraph-output.js';
@@ -48,7 +48,8 @@ export class RuntimeConversationIngress {
   private readonly descriptorItemIds = new Map<string, string>();
   private readonly descriptors = new Map<string, Record<string, unknown>>();
   private outputRefs?: LangGraphOutputRefs | null;
-  private unconfirmedMcp?: string;
+  private unconfirmedMcp?: { runId: string; key: string };
+  private readonly receiptKeys = new Map<string, string>();
   private rootScope = '';
   private runId = '';
   private readonly sessionId: string;
@@ -96,9 +97,9 @@ export class RuntimeConversationIngress {
     // typed MCP root failure. Only reconcile that exact receipt in this run.
     if (this.unconfirmedMcp) {
       for (const item of root.items) {
-        if (item.kind === 'tool_call' && item.nativeRef.framework === 'langgraph'
+        if (item.runId === this.unconfirmedMcp.runId && item.kind === 'tool_call' && item.nativeRef.framework === 'langgraph'
           && item.lifecycle === 'failed' && item.payload.sourceKind === 'tool_result'
-          && item.payload.output === this.unconfirmedMcp) item.payload.executionStatus = 'unknown';
+          && this.receiptKeys.get(item.itemId) === this.unconfirmedMcp.key) item.payload.executionStatus = 'unknown';
       }
     }
     if (this.feedbackTarget) root.feedbackTarget = { ...this.feedbackTarget };
@@ -190,9 +191,11 @@ export class RuntimeConversationIngress {
       if (['run.failed', 'run.canceled', 'run.cancelled'].includes(type)) {
         base.kind = 'error';
         base.payloadSchemaRef = 'conversation.item.error/v1';
-        const warning = mcpUnknownMessage(frame.error, sourceMetadata.mcp);
-        if (warning && type === 'run.failed' && base.visibility === 'public') this.unconfirmedMcp = warning;
-        base.payload.error = warning || record(frame.error).message || frame.reason || '';
+        const outcome = mcpUnknownOutcome(frame.error, sourceMetadata.mcp);
+        if (outcome?.key !== undefined && type === 'run.failed' && base.visibility === 'public') {
+          this.unconfirmedMcp = { runId: run, key: outcome.key };
+        }
+        base.payload.error = outcome?.message || record(frame.error).message || frame.reason || '';
       }
       base.lifecycle = ['run.completed', 'run.interrupted'].includes(type)
         ? 'completed'
@@ -358,6 +361,9 @@ export class RuntimeConversationIngress {
       ) {
         const call = values.find((p) => p.content_type === 'tool_call');
         const result = values.find((p) => p.content_type === 'tool_result');
+        const error = record(frame.error);
+        const receipt = failedCall && error.code === 'langgraph_tool_error' ? mcpReceiptKey(error.message) : undefined;
+        if (receipt !== undefined) this.receiptKeys.set(id, receipt);
         const warning = failedCall && mcpUnknownMessage(frame.error, sourceMetadata.mcp);
         base.kind = 'tool_call';
         base.capabilityRef = 'tool.inspect';
@@ -372,7 +378,7 @@ export class RuntimeConversationIngress {
             : {}),
           ...(failedCall ? { callId: failedCall, isError: true,
             output: warning
-              || String(record(frame.error).message || record(frame.error).code || 'Tool execution failed') } : {}),
+              || (receipt !== undefined ? mcpReceiptMessage(receipt) : String(error.message || error.code || 'Tool execution failed')) } : {}),
           ...(result
             ? {
                 callId: result.call_id,

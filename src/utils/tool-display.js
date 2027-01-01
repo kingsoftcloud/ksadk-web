@@ -108,8 +108,8 @@ function hasFailureMarker(value, depth = 0) {
 
   // AG-UI can carry a serialized MCP CallToolResult without an outer
   // status. Only the receipt itself can declare a failed tool call.
-  if (depth === 0 && value.isError === true && Array.isArray(value.content)) {
-    return true;
+  if (depth === 0 && typeof value.isError === 'boolean' && Array.isArray(value.content)) {
+    return value.isError;
   }
 
   if (isNonFailureIntermediateStatus(value)) {

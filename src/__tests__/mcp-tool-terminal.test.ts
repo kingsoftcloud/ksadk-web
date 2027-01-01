@@ -165,6 +165,51 @@ it.each([
   expect(messages.flatMap(row => Object.values(row.tools || {}).map(tool => tool.status))).toEqual(['error']);
 });
 
+it.each(['flat-v1', 'agent-block-v1'] as const)('correlates custom IDs without showing them on %s', profile => {
+  for (const id of ['caller.123', 'mcp-12345', 'e702accc-23ba-44f6-bc39-a702c5a34e85']) {
+    for (const matches of [true, false]) {
+      const records = frames(true).map(frame => ({
+        SeqId: frame.seq, SessionId: sessionId, InvocationId: 'r', EventType: frame.event_type,
+        EventId: frame.event_id, Content: { runtime_event: {
+          ...frame,
+          ...(frame.event_type === 'item.failed' && {
+            error: { code: 'langgraph_tool_error', message: hint + ' RequestId: ' + id },
+          }),
+          ...(frame.event_type === 'run.failed' && {
+            source: { framework: 'langgraph', metadata: { mcp: {
+              code, outcome_unknown: true, request_id: matches ? id : id + 'x',
+            } } },
+          }),
+        } },
+      }));
+      for (const page of [records, records.slice(1)]) {
+        const rows = rebuildPersistedSessionHistory([], page, sessionId, profile).messages;
+        const receipts = rows.flatMap(row => Object.values(row.tools || {}));
+        expect(receipts.map(t => t.status)).toEqual([matches ? 'unknown' : 'error']);
+        expect(JSON.stringify(receipts)).not.toContain(id);
+        expect(rows.filter(row => row.content.includes(hint))).toHaveLength(1);
+      }
+    }
+  }
+});
+
+it('keeps a custom receipt private across the live AG-UI failure and continuation', async () => {
+  const id = 'caller.123';
+  const text = hint + ' RequestId: ' + id;
+  const events = JSON.parse(JSON.stringify(frames(true)).replaceAll(requestId, id)) as ReturnType<typeof frames>;
+  const c = client([start('wire'), ...events.map(payload => ({ type: 'CUSTOM', name: 'ksadk.session_event',
+    value: { family: 'runtime', family_version: 2, session_id: sessionId, seq: payload.seq,
+      run_id: 'r', event_id: payload.event_id, event_type: payload.event_type, payload } })),
+    { type: 'RUN_ERROR', code, message: text },
+  ], [start('next'), { type: 'RUN_FINISHED', threadId: sessionId, runId: 'next', outcome: { type: 'success' } }]);
+  c.configure({ 'ksadk.presentation': { profile: 'agent-block-v1' } });
+  expect((await c.run('input', 'wire')).status).toBe('failed');
+  expect((await c.run('continue', 'next')).status).toBe('completed');
+  expect(tools().map(tool => tool.status)).toEqual(['unknown']);
+  expect(messages().filter(row => row.content.includes(hint))).toHaveLength(1);
+  expect(JSON.stringify(messages())).not.toContain(id);
+});
+
 it.each(['responses', 'flat-v1', 'agent-block-v1'] as const)('preserves unconfirmed RunAgent calls on %s', async profile => {
   const response = [
     { type: 'response.tool_call', call_id: 'id', name: 'lookup', args: '{}' },
@@ -196,6 +241,8 @@ it('honors only explicit top-level MCP failure receipts in AG-UI tool output', a
   const receipts = [
     JSON.stringify(error), JSON.stringify(JSON.stringify(error)),
     JSON.stringify({ ...error, isError: false }),
+    JSON.stringify({ ...error, isError: false, structuredContent: { ok: false, error: 'example' } }),
+    JSON.stringify({ ...error, isError: false, success: false }),
     JSON.stringify({ ...error, isError: 'true' }),
     JSON.stringify({ content: [error] }), JSON.stringify({ isError: true, value: 42 }),
   ];
@@ -204,7 +251,7 @@ it('honors only explicit top-level MCP failure receipts in AG-UI tool output', a
       messageId: 'out' + index, role: 'tool', content },
   ]), { type: 'RUN_FINISHED', threadId: sessionId, runId: 'wire', outcome: { type: 'success' } }]);
   expect((await c.run('input', 'wire')).status).toBe('completed');
-  const statuses = ['error', 'error', 'completed', 'completed', 'completed', 'completed'];
+  const statuses = ['error', 'error', ...receipts.slice(2).map(() => 'completed')];
   expect(tools().map(tool => tool.status)).toEqual(statuses);
   expect(messages().flatMap(row => row.blocks?.map(block => block.status) ?? [])).toEqual(statuses);
 });

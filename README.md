@@ -57,7 +57,10 @@ Custom block renderers still receive the original ordered blocks, including tool
 When AG-UI or RunAgent reports `MCP_TOOL_OUTCOME_UNKNOWN`, check the
 execution record before trying the operation again. The tool may already
 have run. The chat shows the unconfirmed outcome and, when available, a
-request ID for support. Starting a new turn keeps the earlier outcome
+request ID for support. Application-defined IDs are matched within the run
+without displaying them. For MCP tool results, an explicit boolean
+`isError` on the receipt determines the tool state. Nested business fields
+such as `ok` stay available to the application. Starting a new turn keeps the earlier outcome
 visible. Confirmed successes, explicit failures and pending approvals keep
 their own states. Hosted UI and the embedded static UI pick up this behavior
 when rebuilt with the updated Web package.

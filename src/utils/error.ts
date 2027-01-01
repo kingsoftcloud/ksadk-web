@@ -20,17 +20,36 @@ const MCP_UNKNOWN = 'MCP_TOOL_OUTCOME_UNKNOWN';
 const UNKNOWN_HINT = '工具可能已执行，暂未收到确认。请先查询执行记录，避免重复操作。';
 const ID_PREFIX = UNKNOWN_HINT + ' RequestId: ';
 
+// Keep application-selected IDs private. They can identify an exact receipt
+// within a run, but only SDK-generated IDs may be shown in the transcript.
+export function mcpReceiptKey(text: unknown): string | undefined {
+  if (text === UNKNOWN_HINT) return '';
+  if (typeof text !== 'string' || !text.startsWith(ID_PREFIX)) return;
+  const id = text.slice(ID_PREFIX.length);
+  return /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/.test(id) ? id : undefined;
+}
+
+export function mcpReceiptMessage(key: string): string {
+  return /^mcp-[0-9a-f]{32}$/.test(key) ? ID_PREFIX + key : UNKNOWN_HINT;
+}
+
 // Only protocol errors opt in. Never render arbitrary error text, or treat
 // text in an assistant answer or tool output as an execution receipt.
-export function mcpUnknownMessage(error: unknown, fact?: unknown): string | undefined {
+export function mcpUnknownOutcome(error: unknown, fact?: unknown) {
   if (!error || typeof error !== 'object' || !('code' in error) || error.code !== MCP_UNKNOWN) return;
-  let id: unknown;
+  let key: string | undefined;
   if (fact === undefined) {
     const text = 'message' in error ? error.message : undefined;
-    if (typeof text === 'string' && text.startsWith(ID_PREFIX)) id = text.slice(ID_PREFIX.length);
+    key = mcpReceiptKey(text);
   } else if (fact && typeof fact === 'object' && 'code' in fact && fact.code === MCP_UNKNOWN
     && 'outcome_unknown' in fact && fact.outcome_unknown === true && 'request_id' in fact) {
-    id = fact.request_id;
+    const id = fact.request_id;
+    if (id === null || id === '') key = '';
+    else if (typeof id === 'string') key = mcpReceiptKey(ID_PREFIX + id);
   }
-  return typeof id === 'string' && /^mcp-[0-9a-f]{32}$/.test(id) ? ID_PREFIX + id : UNKNOWN_HINT;
+  return { key, message: mcpReceiptMessage(key ?? '') };
+}
+
+export function mcpUnknownMessage(error: unknown, fact?: unknown): string | undefined {
+  return mcpUnknownOutcome(error, fact)?.message;
 }
