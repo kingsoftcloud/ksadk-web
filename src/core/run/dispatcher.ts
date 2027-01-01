@@ -631,12 +631,16 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
         countEvent: false,
       });
       if (!sessionIsOffscreen) {
-        useStreamingStore.getState().setBanner({
-          kind: 'error',
-          message: errorMessage,
-          sessionId: event.sessionId,
-          ...(event.unsentAttachments && { unsentAttachments: true }),
-        });
+        // An unconfirmed MCP call already has a transcript warning. Keep
+        // the separate banner for rejected submissions and unsent files.
+        if (!event.outcomeUnknown || event.unsentAttachments) {
+          useStreamingStore.getState().setBanner({
+            kind: 'error',
+            message: errorMessage,
+            sessionId: event.sessionId,
+            ...(event.unsentAttachments && { unsentAttachments: true }),
+          });
+        }
         settleRunningToolsForTerminalStatus(ms, event);
         if (event.unsentAttachments || event.transcriptOwned) break;
         ms.patchMessages((prev) => [

@@ -44,6 +44,7 @@ beforeEach(() => {
   resetDispatcherState();
   sharedInteractionStore.clearSession(sessionId);
   session().resetRun();
+  session().setBanner(null);
   useSessionStore.getState().setCurrentSessionId(sessionId);
   useMessageStore.getState().setMessages([]);
 });
@@ -72,7 +73,12 @@ it.each([
   expect(markup).toContain('已完成');
   expect(markup).toContain(status === 'unknown' ? '状态未知' : '执行失败');
   expect(markup).not.toContain('正在运行');
-  expect(session().banner?.message).toBe(expected);
+  if (status === 'unknown') {
+    expect(session().banner).toBeNull();
+    expect(messages().filter(row => row.content.includes(expected))).toHaveLength(1);
+  } else {
+    expect(session().banner?.message).toBe(expected);
+  }
   expect(JSON.stringify(messages())).not.toContain('private diagnostic');
   dispatchRunEventToStores({ type: 'stage_changed', stage: 'connecting', sessionId });
   expect(session().banner).toBeNull();
@@ -128,6 +134,7 @@ it.each([false, true])('renders the canonical AG-UI failure once live and after 
   ]);
   c.configure({ 'ksadk.presentation': { profile: 'agent-block-v1' } });
   expect((await c.run('input', 'wire')).status).toBe('failed');
+  expect(session().banner).toBeNull();
   const records = frames(withFailure).map(frame => ({
     SeqId: frame.seq, SessionId: sessionId, InvocationId: 'r', EventType: frame.event_type,
     EventId: frame.event_id, Content: { runtime_event: frame },
@@ -182,4 +189,22 @@ it.each(['responses', 'flat-v1', 'agent-block-v1'] as const)('preserves unconfir
   expect(tools().map(tool => tool.status)).toEqual(['unknown']);
   expect(messages().filter(row => row.content.includes(message))).toHaveLength(1);
   expect(JSON.stringify(messages())).not.toContain('private diagnostic');
+});
+
+it('honors only explicit top-level MCP failure receipts in AG-UI tool output', async () => {
+  const error = { isError: true, content: [{ type: 'text', text: 'unavailable' }] };
+  const receipts = [
+    JSON.stringify(error), JSON.stringify(JSON.stringify(error)),
+    JSON.stringify({ ...error, isError: false }),
+    JSON.stringify({ ...error, isError: 'true' }),
+    JSON.stringify({ content: [error] }), JSON.stringify({ isError: true, value: 42 }),
+  ];
+  const c = client([start('wire'), ...receipts.flatMap((content, index) => [
+    ...call('call' + index), { type: 'TOOL_CALL_RESULT', toolCallId: 'call' + index,
+      messageId: 'out' + index, role: 'tool', content },
+  ]), { type: 'RUN_FINISHED', threadId: sessionId, runId: 'wire', outcome: { type: 'success' } }]);
+  expect((await c.run('input', 'wire')).status).toBe('completed');
+  const statuses = ['error', 'error', 'completed', 'completed', 'completed', 'completed'];
+  expect(tools().map(tool => tool.status)).toEqual(statuses);
+  expect(messages().flatMap(row => row.blocks?.map(block => block.status) ?? [])).toEqual(statuses);
 });
