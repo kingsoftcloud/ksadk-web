@@ -250,7 +250,7 @@ describe('AguiRunClient', () => {
     });
     expect(projected).toContainEqual({ type: 'text_delta', messageId: 'message-1', delta: 'hello' });
     expect(projected).toContainEqual({ type: 'reasoning_delta', messageId: 'reasoning-1', itemId: 'reasoning-1', delta: 'plan' });
-    expect(projected).toContainEqual({ type: 'tool_result', messageId: 'message-1', name: 'lookup', output: 'ok' });
+    expect(projected).toContainEqual({ type: 'tool_result', messageId: 'message-1', callId: 'tool-1', name: 'lookup', output: 'ok' });
     expect(projected).toContainEqual({
       type: 'agui_activity',
       runId: 'run-1',
@@ -314,6 +314,7 @@ describe('AguiRunClient', () => {
     expect((await client.run('run command', 'run-1')).status).toBe('interrupted');
     expect(projected).toContainEqual({
       type: 'approval_requested',
+      runId: 'run-1',
       messageId: 'run-1:assistant',
       approvalRequestId: 'approval-1',
       protocol: 'ag-ui',

@@ -55,8 +55,14 @@ export class ResponsesProtocol implements StreamProtocol {
           previousResponseId?: string;
           serverLabel?: string;
         };
+        // output_item.done can close only the arguments. The execution
+        // receipt arrives separately, even when it shares the same packet.
+        const argumentsDone = (frame?.type ?? event.eventName) === 'response.output_item.done'
+          && (frame?.item as { type?: string } | undefined)?.type === 'function_call'
+          && rest.status === 'completed';
         return {
           ...rest,
+          ...(argumentsDone && { status: 'running' }),
           extra: {
             ...(approvalRequestId ? { approvalRequestId } : {}),
             ...(previousResponseId ? { previousResponseId } : {}),

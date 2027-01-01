@@ -52,6 +52,16 @@ The default renderer groups reasoning from a known run under one disclosure.
 History bodies load on expansion and stay open as earlier pages arrive.
 Custom block renderers still receive the original ordered blocks, including tools and interaction cards.
 
+## MCP tool outcomes
+
+When AG-UI or RunAgent reports `MCP_TOOL_OUTCOME_UNKNOWN`, check the
+execution record before trying the operation again. The tool may already
+have run. The chat shows the unconfirmed outcome and, when available, a
+request ID for support. Starting a new turn keeps the earlier outcome
+visible. Confirmed successes, explicit failures and pending approvals keep
+their own states. Hosted UI and the embedded static UI pick up this behavior
+when rebuilt with the updated Web package.
+
 ## Public Demo
 
 The GitHub Pages demo is published from the reviewed `build:demo` output and uses local sample data:

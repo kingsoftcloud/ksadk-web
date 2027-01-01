@@ -1,3 +1,5 @@
+import { mcpUnknownMessage } from './error.ts';
+
 // Identity-aware (schema v2) item operations live in the canonical core reducer.
 // Re-exported here so the Responses ingress and its tests share one source of truth.
 export {
@@ -460,9 +462,11 @@ export function normalizeResponsesStreamEvent({ eventName, data, state }) {
   }
 
   if (eventType === 'response.failed') {
+    const error = data?.error ?? data?.response?.error;
+    const hint = mcpUnknownMessage(error);
     return [
-      { type: 'failed', message: data?.error?.message || 'Agent 运行失败' },
-      { type: 'terminal', status: 'failed' },
+      { type: 'failed', message: hint || data?.error?.message || 'Agent 运行失败' },
+      { type: 'terminal', status: 'failed', ...(hint && { outcomeUnknown: true }) },
     ];
   }
 

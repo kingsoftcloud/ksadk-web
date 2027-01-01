@@ -1,5 +1,6 @@
 import { orderTranscript } from './transcript-order.js';
-import { isInputInterrupt } from './run-state.js';
+import { isInputInterrupt, isNonPublicRunFrame } from './run-state.js';
+import { mcpUnknownMessage } from './error.js';
 import { runtimePlanKind } from '../core/conversation/plan.js';
 import {
   type LangGraphOutputRefs, langGraphTerminalRefs, selectedLangGraphText, selectedPartIds, selectedParts,
@@ -119,9 +120,9 @@ function applyPersistedToolOutcomes(
   for (const frame of frames) {
     // Recovery can close the root under a different scope ID. A partial
     // page can also lack run.started. Do not settle resumable interrupts.
-    if (frame?.event_type === 'run.interrupted' && !frame.parent_scope_id
-      && !frame.interaction_id && typeof frame.run_id === 'string'
-      && (frame.reason === 'runtime_backend_timeout' || frame.reason === 'runtime_stream_failed')) {
+    if (frame && typeof frame.run_id === 'string' && !isNonPublicRunFrame(frame)
+      && (frame.event_type === 'run.failed' || (frame.event_type === 'run.interrupted' && !frame.interaction_id
+        && (frame.reason === 'runtime_backend_timeout' || frame.reason === 'runtime_stream_failed')))) {
       interruptedRuns.add(frame.run_id);
     }
     if (frame?.item_kind !== 'data' || frame.event_type !== 'item.completed'
@@ -168,7 +169,7 @@ function applyPersistedToolOutcomes(
       }
       // A transport failure says nothing about a suspended form or approval.
       if (status === 'running' && approval !== 'pending' && interruptedRuns.has(run)) return { status: 'unknown' as const };
-      if (status !== 'unknown' && terminalRunIds.has(run)) return { status: 'unknown' as const };
+      if (status !== 'unknown' && rejectedRuns.has(run) && terminalRunIds.has(run)) return { status: 'unknown' as const };
     };
     return { ...message,
       tools: message.tools && Object.fromEntries(Object.entries(message.tools).map(([name, tool]) =>
@@ -679,7 +680,10 @@ export function rebuildPersistedSessionHistory(
     const hasRootStart = frames.some(frame => frame.event_type === 'run.started' && !frame.parent_scope_id);
     const terminal = frames.find(frame => !frame.parent_scope_id && !isInputInterrupt(frame)
       && ['run.completed', 'run.failed', 'run.canceled', 'run.cancelled', 'run.interrupted'].includes(String(frame.event_type)));
-    const stopped = terminal && ['run.canceled', 'run.cancelled', 'run.interrupted'].includes(String(terminal.event_type));
+    // The newest page may include only the final receipt. Show the bounded
+    // MCP warning immediately without replaying a partial tool transcript.
+    const stopped = terminal && (['run.canceled', 'run.cancelled', 'run.interrupted'].includes(String(terminal.event_type))
+      || (terminal.event_type === 'run.failed' && !isNonPublicRunFrame(terminal) && mcpUnknownMessage(terminal.error)));
     const canReplay = remoteRuns.has(runId) || completeCanonicalRunIds.has(runId) || stopped
       || frames.some(frame => ['item.failed', 'run.failed'].includes(String(frame.event_type)));
     const starts = new Set<string>();

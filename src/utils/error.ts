@@ -15,3 +15,22 @@ export function publicRunFailure(message: string): string {
     ? '无法确认会话状态是否已保存，请先核对执行结果，避免重复操作。'
     : message;
 }
+
+const MCP_UNKNOWN = 'MCP_TOOL_OUTCOME_UNKNOWN';
+const UNKNOWN_HINT = '工具可能已执行，暂未收到确认。请先查询执行记录，避免重复操作。';
+const ID_PREFIX = UNKNOWN_HINT + ' RequestId: ';
+
+// Only protocol errors opt in. Never render arbitrary error text, or treat
+// text in an assistant answer or tool output as an execution receipt.
+export function mcpUnknownMessage(error: unknown, fact?: unknown): string | undefined {
+  if (!error || typeof error !== 'object' || !('code' in error) || error.code !== MCP_UNKNOWN) return;
+  let id: unknown;
+  if (fact === undefined) {
+    const text = 'message' in error ? error.message : undefined;
+    if (typeof text === 'string' && text.startsWith(ID_PREFIX)) id = text.slice(ID_PREFIX.length);
+  } else if (fact && typeof fact === 'object' && 'code' in fact && fact.code === MCP_UNKNOWN
+    && 'outcome_unknown' in fact && fact.outcome_unknown === true && 'request_id' in fact) {
+    id = fact.request_id;
+  }
+  return typeof id === 'string' && /^mcp-[0-9a-f]{32}$/.test(id) ? ID_PREFIX + id : UNKNOWN_HINT;
+}
