@@ -87,9 +87,11 @@ export type RunEvent =
   | { type: 'compaction'; phase: string; trigger?: string; compactedUntilSeqId?: number; sessionId?: string | null }
   | { type: 'system_message'; content: string; sessionId?: string | null }
   | { type: 'stream_ended'; sessionId?: string | null; runId?: string | null; notice?: string }
-  | { type: 'error'; error: Error; sessionId?: string | null; unsentAttachments?: boolean }
+  | { type: 'error'; error: Error; sessionId?: string | null; unsentAttachments?: boolean;
+      runId?: string; outcomeUnknown?: boolean; transcriptOwned?: boolean }
   | { type: 'rate_limited'; retryAfterSec?: number; message?: string; sessionId?: string | null }
-  | { type: 'terminal'; status: string; sessionId?: string | null }
+  | { type: 'terminal'; status: string; sessionId?: string | null;
+      runId?: string; messageId?: string; outcomeUnknown?: boolean }
   | { type: 'stream_event'; transcriptOwned?: boolean; event: import('../../types/session-events.js').SessionEventRecord; sessionId?: string | null }
   | { type: 'conversation_snapshot'; result: ConversationStreamResult; sessionId?: string | null; optimisticMessageId?: string; replacesInvocationId?: string; countEvent?: boolean }
   | { type: 'a2ui_surface_begin'; surfaceId: string; surface: import('../stream/types.js').A2UISurface; runId?: string; sessionId?: string | null }

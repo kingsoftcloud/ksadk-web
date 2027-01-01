@@ -259,6 +259,7 @@ test('untyped native input: plain text and explicit JSON resume without approval
     await page.getByText('a2ui-e2e', { exact: true }).first().waitFor();
     for (const [index, answer] of ['00123', 0, null].entries()) {
       await page.getByPlaceholder('发送消息…').fill(`请补充第 ${index + 1} 项信息`);
+      await expect(page.getByRole('button', { name: '发送消息', exact: true })).toBeEnabled();
       await page.getByPlaceholder('发送消息…').press('Enter');
       const form = page.getByTestId('interaction-schema-form');
       await expect(page.getByTestId('interaction-generic-input')).toBeVisible();
@@ -396,6 +397,7 @@ test('same session continues for three turns after canonical submits, with accep
         : page.getByTestId('interaction-a2ui-surface');
       if (round > 1) {
         await page.getByPlaceholder('发送消息…').fill(`继续查询第 ${round} 个资源`);
+        await expect(page.getByRole('button', { name: '发送消息', exact: true })).toBeEnabled();
         await page.getByPlaceholder('发送消息…').press('Enter');
         await expect(form).toHaveCount(1);
       }
@@ -487,6 +489,7 @@ for (const mode of ['schema', 'invalid-catalog']) {
       expect(executions(project).filter(row => row.phase === 'tool')).toHaveLength(1);
       verifyOriginalThread(before, checkpoints(project));
       await page.getByPlaceholder('发送消息…').fill('继续填写下一个资源');
+      await expect(page.getByRole('button', { name: '发送消息', exact: true })).toBeEnabled();
       await page.getByPlaceholder('发送消息…').press('Enter');
       await expect(input).toHaveCount(1);
       await input.fill('second-resource');

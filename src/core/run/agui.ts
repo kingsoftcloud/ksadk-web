@@ -10,12 +10,14 @@ import { a2uiAgentContext, normalizeA2uiOperations } from './a2ui.js';
 import { defaultA2uiCatalogRegistry, type A2uiCatalogRegistry } from '../a2ui/registry.js';
 import { isTerminalInteraction, type Interaction } from '../interaction/types.js';
 import { createRunReplay } from './replay.js';
+import { mcpUnknownMessage } from '../../utils/error.js';
 
 type AguiRunStatus = 'completed' | 'interrupted' | 'failed' | 'cancelled' | 'incomplete';
 
 type AguiRunResult = {
   status: AguiRunStatus;
   result: RunAgentResult;
+  logicalRunId: string;
   pendingInterruptIds: string[];
   emptyStream?: boolean;
 };
@@ -32,7 +34,7 @@ type AguiRunClientOptions = {
 
 type TextSnapshot = { messageId: string; content: string };
 
-type ToolState = { name: string; args: string };
+type ToolState = { name: string; args: string; messageId?: string };
 
 function eventType(event: BaseEvent): string {
   return String((event as { type?: unknown }).type || '').toUpperCase();
@@ -139,6 +141,7 @@ export class AguiRunClient {
   async run(text: UserMessage['content'], runId: string, signal?: AbortSignal, onAdmission?: (commandId: string) => void): Promise<AguiRunResult> {
     this.activeRunId = runId;
     this.logicalRunId = runId;
+    this.tools.clear();
     this.runtimeReplay = undefined;
     this.runtimeReplayRunId = '';
     this.agent.addMessage({
@@ -233,6 +236,7 @@ export class AguiRunClient {
     };
     let status = 'completed' as AguiRunStatus;
     let finished = false;
+    let projectedFailure = false;
     let receivedEvent = false;
     const subscriber: AgentSubscriber = {
       onEvent: ({ event, messages }) => {
@@ -291,10 +295,11 @@ export class AguiRunClient {
           // events remain available to HttpAgent without painting a second lane.
           this.runtimeReplay({ EventId: String(envelope.event_id || ''), EventType: String(envelope.event_type || ''),
             SessionId: this.threadId, InvocationId: envelope.run_id, SeqId: Number(envelope.seq),
-            Content: { runtime_event: frame } }, result => this.onEvent({
-              type: 'conversation_snapshot', sessionId: this.threadId, result,
-              replacesInvocationId: parameters.runId,
-            }));
+            Content: { runtime_event: frame } }, result => {
+            if (result.presentation.terminalReason === 'failed') projectedFailure = true;
+            this.onEvent({ type: 'conversation_snapshot', sessionId: this.threadId, result,
+              replacesInvocationId: parameters.runId });
+          });
           return;
         }
         if (eventType(event) === 'TEXT_MESSAGE_START') messageIds.add(eventMessageId(event, `${parameters.runId}:assistant`));
@@ -353,6 +358,9 @@ export class AguiRunClient {
           });
         }
         if (result.status) status = result.status;
+        if (projectedFailure) {
+          for (const item of result.events) if (item.type === 'error') item.transcriptOwned = true;
+        }
         result.events.filter(item => !this.runtimeReplay || ![
           'assistant_message_created', 'text_delta', 'text_replace', 'text_final',
           'reasoning_delta', 'reasoning_snapshot', 'tool_upsert', 'tool_result', 'agui_activity',
@@ -389,6 +397,7 @@ export class AguiRunClient {
     return {
       status: finished || status === 'failed' ? status : 'incomplete',
       result,
+      logicalRunId,
       pendingInterruptIds: pending.map(item => item.id),
       ...(!receivedEvent && { emptyStream: true }),
     };
@@ -420,25 +429,25 @@ export class AguiRunClient {
         itemId: messageId, delta: String(payload.delta || '') });
     } else if (type === 'TOOL_CALL_START') {
       const toolCallId = String(payload.toolCallId || 'tool');
-      this.tools.set(toolCallId, { name: String(payload.toolCallName || 'tool'), args: '' });
       const toolMessageId = this.runMessageIds.get(runId) || `${runId}:assistant`;
+      this.tools.set(toolCallId, { name: String(payload.toolCallName || 'tool'), args: '', messageId: toolMessageId });
       events.push(
         { type: 'assistant_message_created', messageId: toolMessageId, invocationId: logicalRunId },
-        { type: 'tool_upsert', messageId: toolMessageId, name: String(payload.toolCallName || 'tool'), args: '', status: 'running' },
+        { type: 'tool_upsert', messageId: toolMessageId, callId: toolCallId, name: String(payload.toolCallName || 'tool'), args: '', status: 'running' },
       );
     } else if (type === 'TOOL_CALL_ARGS') {
       const toolCallId = String(payload.toolCallId || 'tool');
       const tool = this.tools.get(toolCallId) || { name: 'tool', args: '' };
       tool.args += String(payload.delta || '');
       this.tools.set(toolCallId, tool);
-      events.push({ type: 'tool_upsert', messageId: this.runMessageIds.get(runId) || `${runId}:assistant`, name: tool.name, args: tool.args, status: 'running' });
+      events.push({ type: 'tool_upsert', callId: toolCallId, messageId: tool.messageId || this.runMessageIds.get(runId) || `${runId}:assistant`, name: tool.name, args: tool.args, status: 'running' });
     } else if (type === 'TOOL_CALL_RESULT') {
       const toolCallId = String(payload.toolCallId || 'tool');
       const tool = this.tools.get(toolCallId) || { name: 'tool', args: '' };
-      const toolMessageId = this.runMessageIds.get(runId) || `${runId}:assistant`;
+      const toolMessageId = tool.messageId || this.runMessageIds.get(runId) || `${runId}:assistant`;
       events.push(
         { type: 'assistant_message_created', messageId: toolMessageId, invocationId: logicalRunId },
-        { type: 'tool_result', messageId: toolMessageId, name: tool.name, output: String(payload.content || '') },
+        { type: 'tool_result', messageId: toolMessageId, callId: toolCallId, name: tool.name, output: String(payload.content || '') },
       );
     } else if (type === 'CUSTOM' && payload.name === 'ksadk.session_event') {
       const envelope = asObject(payload.value);
@@ -502,6 +511,7 @@ export class AguiRunClient {
           events.push({ type: 'assistant_message_created', messageId: approvalMessageId, invocationId: logicalRunId });
           events.push({
             type: 'approval_requested',
+            runId: logicalRunId,
             messageId: approvalMessageId,
             approvalRequestId: interrupt.id,
             protocol: 'ag-ui',
@@ -517,10 +527,16 @@ export class AguiRunClient {
       }
       // Resume consumption is confirmed by RunEngine before its terminal
       // frame closes unresolved cards. A new wait is not a terminal run.
-      if (!resuming) events.push({ type: 'terminal', status: outcome.type === 'cancelled' ? 'cancelled' : 'completed' });
+      if (!resuming) events.push({ type: 'terminal', runId: logicalRunId, status: outcome.type === 'cancelled' ? 'cancelled' : 'completed' });
       this.pendingByRun.set(runId, []);
     } else if (type === 'RUN_ERROR') {
-      events.push({ type: 'error', error: new Error('AG-UI 运行失败') });
+      const hint = mcpUnknownMessage(payload);
+      // A rejected answer does not end the original wait or its tool.
+      const rejected = payload.code === 'INPUT_RESPONSE_INVALID'
+        || payload.code === 'SUBMISSION_RECONCILIATION_REQUIRED';
+      events.push({ type: 'error', error: new Error(hint || 'AG-UI 运行失败'),
+        sessionId: this.threadId, ...(!rejected && { runId: logicalRunId }),
+        ...(hint && { outcomeUnknown: true }) });
       return { events, status: 'failed' };
     }
     return { events };

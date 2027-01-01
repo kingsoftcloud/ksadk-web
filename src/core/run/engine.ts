@@ -1311,7 +1311,7 @@ export class RunEngineImpl implements RunEngine {
         }
         this.setStage('completing');
         settlement = cancelled ? 'cancelled' : 'completed';
-        this.emit({ type: 'terminal', status: settlement });
+        this.emit({ type: 'terminal', status: settlement, runId: result.logicalRunId });
         this.emit({ type: 'activity', phase: cancelled ? '运行已取消' : '运行完成',
           status: cancelled ? 'stopped' : 'completed', countEvent: false });
         this.emit({ type: 'stream_ended' });
@@ -2079,7 +2079,8 @@ export class RunEngineImpl implements RunEngine {
         this.emit({ type: 'text_final', messageId, text: `生成失败：${action.message}` });
         break;
       case 'terminal':
-        this.emit({ type: 'terminal', status: action.status });
+        this.emit({ type: 'terminal', status: action.status, messageId,
+          ...(action.outcomeUnknown && { outcomeUnknown: true }) });
         break;
       case 'compaction':
         this.emit({ type: 'compaction', phase: action.phase, trigger: action.trigger, compactedUntilSeqId: action.compactedUntilSeqId });

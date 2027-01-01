@@ -104,29 +104,32 @@ function removeOptimisticAssistantMessages(messages: Message[]): Message[] {
   return messages.filter((message) => message.eventType !== 'optimistic_assistant_placeholder');
 }
 
-function settleRunningToolsForTerminalStatus(status: string) {
-  const normalizedStatus = String(status || '').trim().toLowerCase();
-  const nextStatus = TERMINAL_COMPLETE_STATUSES.has(normalizedStatus)
-    ? 'completed'
-    : TERMINAL_ERROR_STATUSES.has(normalizedStatus)
-      ? 'error'
-      : null;
+function settleRunningToolsForTerminalStatus(
+  store: MessageSink, event: Extract<RunEvent, { type: 'terminal' | 'error' }>,
+) {
+  const messageId = event.type === 'terminal' && event.messageId;
+  if (event.type === 'error' && !event.runId) return;
+  const status = event.type === 'error' ? 'failed' : event.status.trim().toLowerCase();
+  const nextStatus = event.outcomeUnknown ? 'unknown'
+    : TERMINAL_COMPLETE_STATUSES.has(status) ? 'completed'
+      : TERMINAL_ERROR_STATUSES.has(status) ? 'error' : null;
   if (!nextStatus) return;
+  const change = { status: nextStatus } as const;
 
-  useMessageStore.getState().patchMessages((prev) =>
-    prev.map((msg) => {
-      if (!msg.tools) return msg;
-      let changed = false;
-      const tools = Object.fromEntries(
-        Object.entries(msg.tools).map(([name, tool]) => {
-          if (tool.status !== 'running') return [name, tool];
-          changed = true;
-          return [name, { ...tool, status: nextStatus }];
-        }),
-      ) as NonNullable<Message['tools']>;
-      return changed ? { ...msg, tools } : msg;
-    }),
-  );
+  // A new turn never supplies receipts for an older one. A suspended approval
+  // and an explicit tool result also take precedence over the enclosing run.
+  const pending = (value: string, approval: unknown) =>
+    value === 'running' && approval !== 'pending';
+  store.patchMessages(rows => rows.map(msg => {
+    if (messageId ? msg.id !== messageId : (msg.runId || msg.invocationId) !== event.runId) return msg;
+    if (!msg.tools && !msg.blocks) return msg;
+    const tools = msg.tools && Object.fromEntries(Object.entries(msg.tools).map(([name, tool]) =>
+      [name, pending(tool.status, tool.approvalStatus) ? { ...tool, ...change } : tool]));
+    const blocks = msg.blocks?.map(block => block.type === 'tool'
+      && pending(block.status, block.extra?.approvalStatus)
+      ? { ...block, ...change } : block);
+    return { ...msg, tools, blocks };
+  }));
 }
 
 export function dispatchRunEventToStores(event: RunEvent, projection?: { visible: boolean; draftId?: string; wire?: import('./engine.js').ActiveResponsesStream }) {
@@ -137,7 +140,7 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
   const wire = projection?.wire;
   const owned = wire && 'messageId' in event && event.messageId === wire.messageId
     && ['assistant_message_created', 'text_delta', 'text_replace', 'text_final', 'reasoning_delta',
-      'reasoning_snapshot', 'tool_upsert', 'tool_result'].includes(event.type) ? wire : undefined;
+      'reasoning_snapshot', 'tool_upsert', 'tool_result', 'terminal'].includes(event.type) ? wire : undefined;
   // Text blocks belong to the visible transcript and must not leak across a
   // session switch. Lifecycle events are different: a Responses stream can
   // complete while its session is offscreen, and dropping that terminal event
@@ -563,7 +566,7 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
     case 'stage_changed':
       if (event.stage === 'streaming' || event.stage === 'connecting') {
         const streaming = useStreamingStore.getState();
-        if (!sessionIsOffscreen && streaming.banner?.unsentAttachments
+        if (!sessionIsOffscreen && streaming.banner?.kind === 'error'
           && streaming.banner.sessionId === event.sessionId) {
           streaming.setBanner(null);
         }
@@ -628,13 +631,18 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
         countEvent: false,
       });
       if (!sessionIsOffscreen) {
-        useStreamingStore.getState().setBanner({
-          kind: 'error',
-          message: errorMessage,
-          sessionId: event.sessionId,
-          ...(event.unsentAttachments && { unsentAttachments: true }),
-        });
-        if (event.unsentAttachments) break;
+        // An unconfirmed MCP call already has a transcript warning. Keep
+        // the separate banner for rejected submissions and unsent files.
+        if (!event.outcomeUnknown || event.unsentAttachments) {
+          useStreamingStore.getState().setBanner({
+            kind: 'error',
+            message: errorMessage,
+            sessionId: event.sessionId,
+            ...(event.unsentAttachments && { unsentAttachments: true }),
+          });
+        }
+        settleRunningToolsForTerminalStatus(ms, event);
+        if (event.unsentAttachments || event.transcriptOwned) break;
         ms.patchMessages((prev) => [
           ...removeOptimisticAssistantMessages(prev),
           {
@@ -678,11 +686,10 @@ export function dispatchRunEventToStores(event: RunEvent, projection?: { visible
         event.sessionId
         && String(event.status || '').trim().toLowerCase() !== 'incomplete'
       ) {
-        sharedInteractionStore.markSessionTerminal(event.sessionId);
+        if (event.runId) sharedInteractionStore.markRunTerminal(event.sessionId, event.runId);
+        else if (!event.outcomeUnknown) sharedInteractionStore.markSessionTerminal(event.sessionId);
       }
-      if (!sessionIsOffscreen) {
-        settleRunningToolsForTerminalStatus(event.status);
-      }
+      if (!sessionIsOffscreen || owned) settleRunningToolsForTerminalStatus(ms, event);
       break;
 
     case 'stream_event': {

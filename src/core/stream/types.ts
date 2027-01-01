@@ -58,7 +58,7 @@ export type StreamAction =
   | { type: 'compaction'; phase: 'start' | 'done' | 'failed'; trigger?: string; compactedUntilSeqId?: number }
   | { type: 'incomplete' }
   | { type: 'failed'; message: string }
-  | { type: 'terminal'; status: string; awaitingInput?: boolean };
+  | { type: 'terminal'; status: string; awaitingInput?: boolean; outcomeUnknown?: boolean };
 
 export interface StreamProtocol {
   createState(isApprovalClosed?: (id: string, runId?: string) => boolean): Record<string, unknown>;
