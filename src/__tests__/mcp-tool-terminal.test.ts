@@ -12,7 +12,7 @@ import { useMessageStore } from '../stores/message.js';
 import { useSessionStore } from '../stores/session.js';
 import { useStreamingStore } from '../stores/streaming.js';
 import { rebuildPersistedSessionHistory } from '../utils/persisted-session-history.js';
-import { mcpUnknownMessage } from '../utils/error.js';
+import { mcpUnknownMessage, mcpUnknownOutcome } from '../utils/error.js';
 
 const code = 'MCP_TOOL_OUTCOME_UNKNOWN';
 const hint = '工具可能已执行，暂未收到确认。请先查询执行记录，避免重复操作。';
@@ -51,6 +51,7 @@ beforeEach(() => {
 
 it.each([
   { error: { code, message }, expected: message, status: 'unknown' },
+  { error: { code, message: hint }, expected: hint, status: 'unknown' },
   { error: { code, message: 'private diagnostic RequestId: ' + requestId }, expected: hint, status: 'unknown' },
   { error: { code: 'RUNTIME_ERROR', message: 'private diagnostic' }, expected: 'AG-UI 运行失败', status: 'error' },
 ])('settles only the failed AG-UI turn, then keeps its status through a successful turn ($status)', async ({error, expected, status}) => {
@@ -126,26 +127,45 @@ function frames(withFailure = false) {
     scope_id: 'root', run_id: 'r', event_id: 'event' + index, seq: index + 1, source: { framework: 'langgraph' }, ...row }));
 }
 
-it.each([false, true])('renders the canonical AG-UI failure once live and after refresh with prior tool failure %s', async withFailure => {
-  const c = client([start('wire'), ...frames(withFailure).map(payload => ({ type: 'CUSTOM', name: 'ksadk.session_event',
+it.each([
+  { withFailure: false, redacted: false },
+  { withFailure: true, redacted: false },
+  { withFailure: true, redacted: true },
+])('renders one AG-UI warning live and after refresh (tool failure $withFailure, redacted $redacted)', async ({ withFailure, redacted }) => {
+  const expected = redacted ? hint : message;
+  const source = frames(withFailure).map(frame => ({
+    ...frame,
+    ...(redacted && frame.event_type === 'item.failed' && { error: { code: 'langgraph_tool_error', message: hint } }),
+    ...(redacted && frame.event_type === 'run.failed' && { error: { code, message: hint },
+      source: { framework: 'langgraph', metadata: { mcp: { code, outcome_unknown: true } } } }),
+  }));
+  const c = client([start('wire'), ...source.map(payload => ({ type: 'CUSTOM', name: 'ksadk.session_event',
     value: { family: 'runtime', family_version: 2, session_id: sessionId, seq: payload.seq,
       run_id: 'r', event_id: payload.event_id, event_type: payload.event_type, payload } })),
-    { type: 'RUN_ERROR', code, message },
+    { type: 'RUN_ERROR', code, message: expected },
   ]);
   c.configure({ 'ksadk.presentation': { profile: 'agent-block-v1' } });
   expect((await c.run('input', 'wire')).status).toBe('failed');
   expect(session().banner).toBeNull();
-  const records = frames(withFailure).map(frame => ({
+  const records = source.map(frame => ({
     SeqId: frame.seq, SessionId: sessionId, InvocationId: 'r', EventType: frame.event_type,
     EventId: frame.event_id, Content: { runtime_event: frame },
   }));
-  const restored = rebuildPersistedSessionHistory([], records, sessionId, 'agent-block-v1');
-  const partial = rebuildPersistedSessionHistory([], records.slice(1), sessionId, 'agent-block-v1');
-  for (const rows of [messages(), restored.messages, partial.messages]) {
+  const histories = (['flat-v1', 'agent-block-v1'] as const).flatMap(profile =>
+    [records, records.slice(1)].map(page => rebuildPersistedSessionHistory([], page, sessionId, profile).messages));
+  for (const rows of [messages(), ...histories]) {
     expect(rows.flatMap(row => Object.values(row.tools || {}).map(tool => tool.status))).toEqual(['unknown']);
-    expect(rows.filter(row => row.content.includes(message))).toHaveLength(1);
+    expect(rows.filter(row => row.content.includes(expected))).toHaveLength(1);
     expect(JSON.stringify(rows)).not.toContain('private diagnostic');
   }
+});
+
+it('does not fabricate a receipt from an omitted request ID', () => {
+  const fact = { code, outcome_unknown: true };
+  expect(mcpUnknownOutcome({ code, message }, fact)?.key).toBeUndefined();
+  expect(mcpUnknownOutcome({ code, message: 'private diagnostic' }, fact)?.key).toBeUndefined();
+  expect(mcpUnknownOutcome({ code, message: hint }, { ...fact, outcome_unknown: 1 })?.key).toBeUndefined();
+  expect(mcpUnknownOutcome({ code, message: hint }, { ...fact, request_id: 1 })?.key).toBeUndefined();
 });
 
 it.each([

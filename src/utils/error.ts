@@ -42,9 +42,12 @@ export function mcpUnknownOutcome(error: unknown, fact?: unknown) {
     const text = 'message' in error ? error.message : undefined;
     key = mcpReceiptKey(text);
   } else if (fact && typeof fact === 'object' && 'code' in fact && fact.code === MCP_UNKNOWN
-    && 'outcome_unknown' in fact && fact.outcome_unknown === true && 'request_id' in fact) {
-    const id = fact.request_id;
-    if (id === null || id === '') key = '';
+    && 'outcome_unknown' in fact && fact.outcome_unknown === true) {
+    const id = 'request_id' in fact ? fact.request_id : undefined;
+    // The SDK omits a redacted ID. Only its exact ID-less warning can
+    // match the corresponding LangGraph tool failure in this run.
+    if (id === undefined && 'message' in error && error.message === UNKNOWN_HINT) key = '';
+    else if (id === null || id === '') key = '';
     else if (typeof id === 'string') key = mcpReceiptKey(ID_PREFIX + id);
   }
   return { key, message: mcpReceiptMessage(key ?? '') };
