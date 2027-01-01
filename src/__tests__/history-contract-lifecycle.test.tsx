@@ -637,3 +637,28 @@ it.each(['different epoch', 'different snapshot', 'different run', 'different se
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(useMessageStore.getState().messages.filter(row => row.role === 'user')).toHaveLength(0);
   });
+
+it('continues the original Offset window after hydrating overlapping A2A events by sequence', async () => {
+  useBootstrapStore.setState({ agentId: 'agent-a', capabilities: {
+    KernelSessionEventsByCommand: true, RunLifecycle: { Enabled: false },
+  } as UiCapabilities });
+  const source = { CursorSource: 'runtime', HistoryEpoch: 'epoch', SnapshotSeqId: 6 };
+  const event = (seq: number) => ({ EventId: 'e' + seq, SessionId: 's', SeqId: seq,
+    InvocationId: 'target', EventType: seq === 3 ? 'run.started' : 'item.updated' });
+  const listSessionEvents = vi.fn()
+    .mockResolvedValueOnce({ ...source, Events: [event(6), event(5), event(3)], Total: 6, HasMore: true })
+    .mockResolvedValueOnce({ ...source, Events: [event(6), event(5), event(4), event(3)], HasMore: false })
+    .mockResolvedValueOnce({ ...source, Events: [event(4), event(2), event(1)], Total: 6, HasMore: false });
+  const actions = mount({ listSessionEvents, listSessionMessages: vi.fn().mockResolvedValue({
+    ...source, LatestSeqId: 6, HasMore: false, NextCursor: null,
+    Messages: [{ MessageId: 'answer', Role: 'assistant', InvocationId: 'target', SeqId: 6,
+      ToolEvents: [{ Name: 'call_a2a_agent', ToolCallId: 'call', Status: 'completed', Result: 1 }],
+      Content: { text: 'Done' } }],
+  }) });
+  await actions.loadSession('s');
+  expect(listSessionEvents).toHaveBeenNthCalledWith(2, 's', expect.objectContaining({
+    beforeSeqId: 7, afterSeqId: 2, snapshotSeqId: 6,
+  }));
+  await actions.loadOlderSessionMessages('s');
+  expect(listSessionEvents).toHaveBeenNthCalledWith(3, 's', expect.objectContaining({ offset: 3, snapshotSeqId: 6 }));
+});

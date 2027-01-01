@@ -1105,7 +1105,9 @@ export function useSessionLifecycle(ctx: SessionLifecycleContext) {
           }
           const eventHistory = {
             events: compatible ? hydratedEvents : [],
-            loadedCount: compatible ? hydratedEvents.length : 0,
+            // Offset belongs to the original time-ordered page. Extra A2A
+            // events were read by sequence and may overlap its next page.
+            loadedCount: compatible ? eventPage.Events.length : 0,
             total: compatible ? Math.max(0, Number(eventPage.Total ?? eventPage.Events?.length ?? 0) || 0) : 0,
             cursorSource: compatible ? eventPage.CursorSource : undefined,
             historyEpoch: compatible ? eventPage.HistoryEpoch : undefined,
